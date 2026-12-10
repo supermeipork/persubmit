@@ -1,0 +1,1127 @@
+[
+ {
+  "sid": "6b10de5985ad43bbe0e08e1b",
+  "account": "m",
+  "status": "Pass",
+  "phase": "calibration",
+  "key": "D=20",
+  "score": 44.46,
+  "vis_avg": 4.056,
+  "norm": null,
+  "level": "20",
+  "nfiles": 38,
+  "src": [
+   {
+    "path": "build.sh",
+    "h": "6eb47b142b8f18ad",
+    "len": 4668
+   },
+   {
+    "path": "CMakeLists.txt",
+    "h": "0690776b76283cf5",
+    "len": 875
+   },
+   {
+    "path": "examples/CMakeLists.txt",
+    "h": "3f1c711bbf85df6f",
+    "len": 728
+   },
+   {
+    "path": "examples/run.sh",
+    "h": "efbd7ad0c47c295c",
+    "len": 762
+   },
+   {
+    "path": "examples/sample_support.h",
+    "h": "b201ee934670a896",
+    "len": 3051
+   },
+   {
+    "path": "examples/test_aclnn_confusion_transpose_d.cpp",
+    "h": "20050d22906cc6fd",
+    "len": 2070
+   },
+   {
+    "path": "op_host/CMakeLists.txt",
+    "h": "80972ca1f8c7ac74",
+    "len": 3609
+   },
+   {
+    "path": "op_host/confusion_transpose_d_def.cpp",
+    "h": "13c769efbb98596d",
+    "len": 2979
+   },
+   {
+    "path": "op_host/confusion_transpose_d_infershape.cpp",
+    "h": "5078d7ceaaa33e8f",
+    "len": 1872
+   },
+   {
+    "path": "op_host/confusion_transpose_d_tiling.cpp",
+    "h": "4981a38253d8dd0a",
+    "len": 39167
+   },
+   {
+    "path": "op_kernel/CMakeLists.txt",
+    "h": "c2b4e35426cba4f1",
+    "len": 377
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d_tiling_data.h",
+    "h": "f4b46c0cb8aaa2cb",
+    "len": 5610
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d_tiling_key.h",
+    "h": "b581e0bb9b1f0263",
+    "len": 1281
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d.cpp",
+    "h": "3ed3543c7295ab82",
+    "len": 8986
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d.h",
+    "h": "f724e7a13f06a1e9",
+    "len": 81432
+   },
+   {
+    "path": "README.md",
+    "h": "f99eea724d02c92d",
+    "len": 911
+   },
+   {
+    "path": "samples/case.json",
+    "h": "d7805a6a8312fa5b",
+    "len": 1097
+   },
+   {
+    "path": "samples/reference.py",
+    "h": "8ddc2e6c12870c22",
+    "len": 6168
+   },
+   {
+    "path": "samples/sample.py",
+    "h": "0a10af159aac1307",
+    "len": 3215
+   },
+   {
+    "path": "tests/ut/cmake/BuildGoogleTest.cmake",
+    "h": "cf1351853d10f638",
+    "len": 662
+   },
+   {
+    "path": "tests/ut/CMakeLists.txt",
+    "h": "9c0421a119991a22",
+    "len": 2118
+   },
+   {
+    "path": "tests/ut/common/any_value.h",
+    "h": "8e302be5e7ff8b32",
+    "len": 3093
+   },
+   {
+    "path": "tests/ut/common/infershape_case_executor.cpp",
+    "h": "1ea174e597c885e2",
+    "len": 10151
+   },
+   {
+    "path": "tests/ut/common/infershape_case_executor.h",
+    "h": "9bbe90e9e35fa3f4",
+    "len": 473
+   },
+   {
+    "path": "tests/ut/common/infershape_context_faker.cpp",
+    "h": "4715cb818db6add3",
+    "len": 1469
+   },
+   {
+    "path": "tests/ut/common/infershape_context_faker.h",
+    "h": "8b3a125fb6efadcf",
+    "len": 5293
+   },
+   {
+    "path": "tests/ut/common/tiling_case_executor.cpp",
+    "h": "6da5ecda88df4ddc",
+    "len": 44090
+   },
+   {
+    "path": "tests/ut/common/tiling_case_executor.h",
+    "h": "4998838eb5470693",
+    "len": 1119
+   },
+   {
+    "path": "tests/ut/common/tiling_context_faker.cpp",
+    "h": "8ea94d8d227e7034",
+    "len": 2046
+   },
+   {
+    "path": "tests/ut/common/tiling_context_faker.h",
+    "h": "ab0dd78a1dd9930e",
+    "len": 7386
+   },
+   {
+    "path": "tests/ut/op_host/CMakeLists.txt",
+    "h": "f8fa435f67705b2e",
+    "len": 2602
+   },
+   {
+    "path": "tests/ut/op_host/test_confusion_transpose_d_tiling.cpp",
+    "h": "81fab9a97383bb02",
+    "len": 3366
+   },
+   {
+    "path": "tests/ut/op_host/test_op_host_main.cpp",
+    "h": "92086cbefdc852e1",
+    "len": 1697
+   },
+   {
+    "path": "tests/ut/op_kernel/CMakeLists.txt",
+    "h": "5741adb7cfc05fdb",
+    "len": 3042
+   },
+   {
+    "path": "tests/ut/op_kernel/confusion_transpose_d_data/README.md",
+    "h": "24f2af3bbf15ff45",
+    "len": 55
+   },
+   {
+    "path": "tests/ut/op_kernel/confusion_transpose_d_tiling.h",
+    "h": "774262a6b8b3057a",
+    "len": 1093
+   },
+   {
+    "path": "tests/ut/op_kernel/test_confusion_transpose_d.cpp",
+    "h": "daa5eb5a60c7265f",
+    "len": 3230
+   },
+   {
+    "path": "tests/ut/run.sh",
+    "h": "8aefbf6cb22b5b46",
+    "len": 867
+   }
+  ],
+  "vis_time": [
+   4.283333,
+   4.03,
+   3.986667,
+   4.023333,
+   3.956667
+  ],
+  "vis_prec": [
+   1,
+   1,
+   1,
+   1,
+   1
+  ],
+  "hidden_status": [
+   "Hidden",
+   "Hidden",
+   "Hidden",
+   "Hidden",
+   "Hidden"
+  ]
+ },
+ {
+  "sid": "6b10df5e85ad43bbe0e3e58a",
+  "account": "m",
+  "status": "Pass",
+  "phase": "calibration",
+  "key": "D=31",
+  "score": 40.13,
+  "vis_avg": 4.063,
+  "norm": null,
+  "level": "31",
+  "nfiles": 38,
+  "src": [
+   {
+    "path": "build.sh",
+    "h": "6eb47b142b8f18ad",
+    "len": 4668
+   },
+   {
+    "path": "CMakeLists.txt",
+    "h": "0690776b76283cf5",
+    "len": 875
+   },
+   {
+    "path": "examples/CMakeLists.txt",
+    "h": "3f1c711bbf85df6f",
+    "len": 728
+   },
+   {
+    "path": "examples/run.sh",
+    "h": "efbd7ad0c47c295c",
+    "len": 762
+   },
+   {
+    "path": "examples/sample_support.h",
+    "h": "b201ee934670a896",
+    "len": 3051
+   },
+   {
+    "path": "examples/test_aclnn_confusion_transpose_d.cpp",
+    "h": "20050d22906cc6fd",
+    "len": 2070
+   },
+   {
+    "path": "op_host/CMakeLists.txt",
+    "h": "80972ca1f8c7ac74",
+    "len": 3609
+   },
+   {
+    "path": "op_host/confusion_transpose_d_def.cpp",
+    "h": "13c769efbb98596d",
+    "len": 2979
+   },
+   {
+    "path": "op_host/confusion_transpose_d_infershape.cpp",
+    "h": "5078d7ceaaa33e8f",
+    "len": 1872
+   },
+   {
+    "path": "op_host/confusion_transpose_d_tiling.cpp",
+    "h": "ccf10d23f5db5cd9",
+    "len": 39167
+   },
+   {
+    "path": "op_kernel/CMakeLists.txt",
+    "h": "c2b4e35426cba4f1",
+    "len": 377
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d_tiling_data.h",
+    "h": "f4b46c0cb8aaa2cb",
+    "len": 5610
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d_tiling_key.h",
+    "h": "b581e0bb9b1f0263",
+    "len": 1281
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d.cpp",
+    "h": "3ed3543c7295ab82",
+    "len": 8986
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d.h",
+    "h": "f724e7a13f06a1e9",
+    "len": 81432
+   },
+   {
+    "path": "README.md",
+    "h": "f99eea724d02c92d",
+    "len": 911
+   },
+   {
+    "path": "samples/case.json",
+    "h": "d7805a6a8312fa5b",
+    "len": 1097
+   },
+   {
+    "path": "samples/reference.py",
+    "h": "8ddc2e6c12870c22",
+    "len": 6168
+   },
+   {
+    "path": "samples/sample.py",
+    "h": "0a10af159aac1307",
+    "len": 3215
+   },
+   {
+    "path": "tests/ut/cmake/BuildGoogleTest.cmake",
+    "h": "cf1351853d10f638",
+    "len": 662
+   },
+   {
+    "path": "tests/ut/CMakeLists.txt",
+    "h": "9c0421a119991a22",
+    "len": 2118
+   },
+   {
+    "path": "tests/ut/common/any_value.h",
+    "h": "8e302be5e7ff8b32",
+    "len": 3093
+   },
+   {
+    "path": "tests/ut/common/infershape_case_executor.cpp",
+    "h": "1ea174e597c885e2",
+    "len": 10151
+   },
+   {
+    "path": "tests/ut/common/infershape_case_executor.h",
+    "h": "9bbe90e9e35fa3f4",
+    "len": 473
+   },
+   {
+    "path": "tests/ut/common/infershape_context_faker.cpp",
+    "h": "4715cb818db6add3",
+    "len": 1469
+   },
+   {
+    "path": "tests/ut/common/infershape_context_faker.h",
+    "h": "8b3a125fb6efadcf",
+    "len": 5293
+   },
+   {
+    "path": "tests/ut/common/tiling_case_executor.cpp",
+    "h": "6da5ecda88df4ddc",
+    "len": 44090
+   },
+   {
+    "path": "tests/ut/common/tiling_case_executor.h",
+    "h": "4998838eb5470693",
+    "len": 1119
+   },
+   {
+    "path": "tests/ut/common/tiling_context_faker.cpp",
+    "h": "8ea94d8d227e7034",
+    "len": 2046
+   },
+   {
+    "path": "tests/ut/common/tiling_context_faker.h",
+    "h": "ab0dd78a1dd9930e",
+    "len": 7386
+   },
+   {
+    "path": "tests/ut/op_host/CMakeLists.txt",
+    "h": "f8fa435f67705b2e",
+    "len": 2602
+   },
+   {
+    "path": "tests/ut/op_host/test_confusion_transpose_d_tiling.cpp",
+    "h": "81fab9a97383bb02",
+    "len": 3366
+   },
+   {
+    "path": "tests/ut/op_host/test_op_host_main.cpp",
+    "h": "92086cbefdc852e1",
+    "len": 1697
+   },
+   {
+    "path": "tests/ut/op_kernel/CMakeLists.txt",
+    "h": "5741adb7cfc05fdb",
+    "len": 3042
+   },
+   {
+    "path": "tests/ut/op_kernel/confusion_transpose_d_data/README.md",
+    "h": "24f2af3bbf15ff45",
+    "len": 55
+   },
+   {
+    "path": "tests/ut/op_kernel/confusion_transpose_d_tiling.h",
+    "h": "774262a6b8b3057a",
+    "len": 1093
+   },
+   {
+    "path": "tests/ut/op_kernel/test_confusion_transpose_d.cpp",
+    "h": "daa5eb5a60c7265f",
+    "len": 3230
+   },
+   {
+    "path": "tests/ut/run.sh",
+    "h": "8aefbf6cb22b5b46",
+    "len": 867
+   }
+  ],
+  "vis_time": [
+   4.383333,
+   4.070167,
+   4.037,
+   3.950167,
+   3.873667
+  ],
+  "vis_prec": [
+   1,
+   1,
+   1,
+   1,
+   1
+  ],
+  "hidden_status": [
+   "Hidden",
+   "Hidden",
+   "Hidden",
+   "Hidden",
+   "Hidden"
+  ]
+ },
+ {
+  "sid": "6b10e08f85ad43bbe0e7d90c",
+  "account": "m",
+  "status": "Pass",
+  "phase": "calibration",
+  "key": "D=7",
+  "score": 53.99,
+  "vis_avg": 3.884,
+  "norm": null,
+  "level": "7",
+  "nfiles": 38,
+  "src": [
+   {
+    "path": "build.sh",
+    "h": "6eb47b142b8f18ad",
+    "len": 4668
+   },
+   {
+    "path": "CMakeLists.txt",
+    "h": "0690776b76283cf5",
+    "len": 875
+   },
+   {
+    "path": "examples/CMakeLists.txt",
+    "h": "3f1c711bbf85df6f",
+    "len": 728
+   },
+   {
+    "path": "examples/run.sh",
+    "h": "efbd7ad0c47c295c",
+    "len": 762
+   },
+   {
+    "path": "examples/sample_support.h",
+    "h": "b201ee934670a896",
+    "len": 3051
+   },
+   {
+    "path": "examples/test_aclnn_confusion_transpose_d.cpp",
+    "h": "20050d22906cc6fd",
+    "len": 2070
+   },
+   {
+    "path": "op_host/CMakeLists.txt",
+    "h": "80972ca1f8c7ac74",
+    "len": 3609
+   },
+   {
+    "path": "op_host/confusion_transpose_d_def.cpp",
+    "h": "13c769efbb98596d",
+    "len": 2979
+   },
+   {
+    "path": "op_host/confusion_transpose_d_infershape.cpp",
+    "h": "5078d7ceaaa33e8f",
+    "len": 1872
+   },
+   {
+    "path": "op_host/confusion_transpose_d_tiling.cpp",
+    "h": "19727718db55956b",
+    "len": 39166
+   },
+   {
+    "path": "op_kernel/CMakeLists.txt",
+    "h": "c2b4e35426cba4f1",
+    "len": 377
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d_tiling_data.h",
+    "h": "f4b46c0cb8aaa2cb",
+    "len": 5610
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d_tiling_key.h",
+    "h": "b581e0bb9b1f0263",
+    "len": 1281
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d.cpp",
+    "h": "3ed3543c7295ab82",
+    "len": 8986
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d.h",
+    "h": "f724e7a13f06a1e9",
+    "len": 81432
+   },
+   {
+    "path": "README.md",
+    "h": "f99eea724d02c92d",
+    "len": 911
+   },
+   {
+    "path": "samples/case.json",
+    "h": "d7805a6a8312fa5b",
+    "len": 1097
+   },
+   {
+    "path": "samples/reference.py",
+    "h": "8ddc2e6c12870c22",
+    "len": 6168
+   },
+   {
+    "path": "samples/sample.py",
+    "h": "0a10af159aac1307",
+    "len": 3215
+   },
+   {
+    "path": "tests/ut/cmake/BuildGoogleTest.cmake",
+    "h": "cf1351853d10f638",
+    "len": 662
+   },
+   {
+    "path": "tests/ut/CMakeLists.txt",
+    "h": "9c0421a119991a22",
+    "len": 2118
+   },
+   {
+    "path": "tests/ut/common/any_value.h",
+    "h": "8e302be5e7ff8b32",
+    "len": 3093
+   },
+   {
+    "path": "tests/ut/common/infershape_case_executor.cpp",
+    "h": "1ea174e597c885e2",
+    "len": 10151
+   },
+   {
+    "path": "tests/ut/common/infershape_case_executor.h",
+    "h": "9bbe90e9e35fa3f4",
+    "len": 473
+   },
+   {
+    "path": "tests/ut/common/infershape_context_faker.cpp",
+    "h": "4715cb818db6add3",
+    "len": 1469
+   },
+   {
+    "path": "tests/ut/common/infershape_context_faker.h",
+    "h": "8b3a125fb6efadcf",
+    "len": 5293
+   },
+   {
+    "path": "tests/ut/common/tiling_case_executor.cpp",
+    "h": "6da5ecda88df4ddc",
+    "len": 44090
+   },
+   {
+    "path": "tests/ut/common/tiling_case_executor.h",
+    "h": "4998838eb5470693",
+    "len": 1119
+   },
+   {
+    "path": "tests/ut/common/tiling_context_faker.cpp",
+    "h": "8ea94d8d227e7034",
+    "len": 2046
+   },
+   {
+    "path": "tests/ut/common/tiling_context_faker.h",
+    "h": "ab0dd78a1dd9930e",
+    "len": 7386
+   },
+   {
+    "path": "tests/ut/op_host/CMakeLists.txt",
+    "h": "f8fa435f67705b2e",
+    "len": 2602
+   },
+   {
+    "path": "tests/ut/op_host/test_confusion_transpose_d_tiling.cpp",
+    "h": "81fab9a97383bb02",
+    "len": 3366
+   },
+   {
+    "path": "tests/ut/op_host/test_op_host_main.cpp",
+    "h": "92086cbefdc852e1",
+    "len": 1697
+   },
+   {
+    "path": "tests/ut/op_kernel/CMakeLists.txt",
+    "h": "5741adb7cfc05fdb",
+    "len": 3042
+   },
+   {
+    "path": "tests/ut/op_kernel/confusion_transpose_d_data/README.md",
+    "h": "24f2af3bbf15ff45",
+    "len": 55
+   },
+   {
+    "path": "tests/ut/op_kernel/confusion_transpose_d_tiling.h",
+    "h": "774262a6b8b3057a",
+    "len": 1093
+   },
+   {
+    "path": "tests/ut/op_kernel/test_confusion_transpose_d.cpp",
+    "h": "daa5eb5a60c7265f",
+    "len": 3230
+   },
+   {
+    "path": "tests/ut/run.sh",
+    "h": "8aefbf6cb22b5b46",
+    "len": 867
+   }
+  ],
+  "vis_time": [
+   4.156667,
+   3.970167,
+   3.766667,
+   3.763333,
+   3.763333
+  ],
+  "vis_prec": [
+   1,
+   1,
+   1,
+   1,
+   1
+  ],
+  "hidden_status": [
+   "Hidden",
+   "Hidden",
+   "Hidden",
+   "Hidden",
+   "Hidden"
+  ]
+ },
+ {
+  "sid": "6b113cc285ad43bbe02e0e86",
+  "account": "l",
+  "status": "Pass",
+  "phase": "calibration",
+  "key": "D=100",
+  "score": 34.02,
+  "vis_avg": 4.032,
+  "norm": null,
+  "level": "100",
+  "nfiles": 38,
+  "src": [
+   {
+    "path": "build.sh",
+    "h": "6eb47b142b8f18ad",
+    "len": 4668
+   },
+   {
+    "path": "CMakeLists.txt",
+    "h": "0690776b76283cf5",
+    "len": 875
+   },
+   {
+    "path": "examples/CMakeLists.txt",
+    "h": "3f1c711bbf85df6f",
+    "len": 728
+   },
+   {
+    "path": "examples/run.sh",
+    "h": "efbd7ad0c47c295c",
+    "len": 762
+   },
+   {
+    "path": "examples/sample_support.h",
+    "h": "b201ee934670a896",
+    "len": 3051
+   },
+   {
+    "path": "examples/test_aclnn_confusion_transpose_d.cpp",
+    "h": "20050d22906cc6fd",
+    "len": 2070
+   },
+   {
+    "path": "op_host/CMakeLists.txt",
+    "h": "80972ca1f8c7ac74",
+    "len": 3609
+   },
+   {
+    "path": "op_host/confusion_transpose_d_def.cpp",
+    "h": "13c769efbb98596d",
+    "len": 2979
+   },
+   {
+    "path": "op_host/confusion_transpose_d_infershape.cpp",
+    "h": "5078d7ceaaa33e8f",
+    "len": 1872
+   },
+   {
+    "path": "op_host/confusion_transpose_d_tiling.cpp",
+    "h": "6804b8ab79facaae",
+    "len": 39168
+   },
+   {
+    "path": "op_kernel/CMakeLists.txt",
+    "h": "c2b4e35426cba4f1",
+    "len": 377
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d_tiling_data.h",
+    "h": "f4b46c0cb8aaa2cb",
+    "len": 5610
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d_tiling_key.h",
+    "h": "b581e0bb9b1f0263",
+    "len": 1281
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d.cpp",
+    "h": "3ed3543c7295ab82",
+    "len": 8986
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d.h",
+    "h": "f724e7a13f06a1e9",
+    "len": 81432
+   },
+   {
+    "path": "README.md",
+    "h": "f99eea724d02c92d",
+    "len": 911
+   },
+   {
+    "path": "samples/case.json",
+    "h": "d7805a6a8312fa5b",
+    "len": 1097
+   },
+   {
+    "path": "samples/reference.py",
+    "h": "8ddc2e6c12870c22",
+    "len": 6168
+   },
+   {
+    "path": "samples/sample.py",
+    "h": "0a10af159aac1307",
+    "len": 3215
+   },
+   {
+    "path": "tests/ut/cmake/BuildGoogleTest.cmake",
+    "h": "cf1351853d10f638",
+    "len": 662
+   },
+   {
+    "path": "tests/ut/CMakeLists.txt",
+    "h": "9c0421a119991a22",
+    "len": 2118
+   },
+   {
+    "path": "tests/ut/common/any_value.h",
+    "h": "8e302be5e7ff8b32",
+    "len": 3093
+   },
+   {
+    "path": "tests/ut/common/infershape_case_executor.cpp",
+    "h": "1ea174e597c885e2",
+    "len": 10151
+   },
+   {
+    "path": "tests/ut/common/infershape_case_executor.h",
+    "h": "9bbe90e9e35fa3f4",
+    "len": 473
+   },
+   {
+    "path": "tests/ut/common/infershape_context_faker.cpp",
+    "h": "4715cb818db6add3",
+    "len": 1469
+   },
+   {
+    "path": "tests/ut/common/infershape_context_faker.h",
+    "h": "8b3a125fb6efadcf",
+    "len": 5293
+   },
+   {
+    "path": "tests/ut/common/tiling_case_executor.cpp",
+    "h": "6da5ecda88df4ddc",
+    "len": 44090
+   },
+   {
+    "path": "tests/ut/common/tiling_case_executor.h",
+    "h": "4998838eb5470693",
+    "len": 1119
+   },
+   {
+    "path": "tests/ut/common/tiling_context_faker.cpp",
+    "h": "8ea94d8d227e7034",
+    "len": 2046
+   },
+   {
+    "path": "tests/ut/common/tiling_context_faker.h",
+    "h": "ab0dd78a1dd9930e",
+    "len": 7386
+   },
+   {
+    "path": "tests/ut/op_host/CMakeLists.txt",
+    "h": "f8fa435f67705b2e",
+    "len": 2602
+   },
+   {
+    "path": "tests/ut/op_host/test_confusion_transpose_d_tiling.cpp",
+    "h": "81fab9a97383bb02",
+    "len": 3366
+   },
+   {
+    "path": "tests/ut/op_host/test_op_host_main.cpp",
+    "h": "92086cbefdc852e1",
+    "len": 1697
+   },
+   {
+    "path": "tests/ut/op_kernel/CMakeLists.txt",
+    "h": "5741adb7cfc05fdb",
+    "len": 3042
+   },
+   {
+    "path": "tests/ut/op_kernel/confusion_transpose_d_data/README.md",
+    "h": "24f2af3bbf15ff45",
+    "len": 55
+   },
+   {
+    "path": "tests/ut/op_kernel/confusion_transpose_d_tiling.h",
+    "h": "774262a6b8b3057a",
+    "len": 1093
+   },
+   {
+    "path": "tests/ut/op_kernel/test_confusion_transpose_d.cpp",
+    "h": "daa5eb5a60c7265f",
+    "len": 3230
+   },
+   {
+    "path": "tests/ut/run.sh",
+    "h": "8aefbf6cb22b5b46",
+    "len": 867
+   }
+  ],
+  "vis_time": [
+   4.266667,
+   3.99,
+   3.793333,
+   4.153333,
+   3.956667
+  ],
+  "vis_prec": [
+   1,
+   1,
+   1,
+   1,
+   1
+  ],
+  "hidden_status": [
+   "Hidden",
+   "Hidden",
+   "Hidden",
+   "Hidden",
+   "Hidden"
+  ]
+ },
+ {
+  "sid": "6b113dc085ad43bbe03200c5",
+  "account": "l",
+  "status": "Pass",
+  "phase": "calibration",
+  "key": "D=4",
+  "score": 55.39,
+  "vis_avg": 4.078,
+  "norm": null,
+  "level": "4",
+  "nfiles": 38,
+  "src": [
+   {
+    "path": "build.sh",
+    "h": "6eb47b142b8f18ad",
+    "len": 4668
+   },
+   {
+    "path": "CMakeLists.txt",
+    "h": "0690776b76283cf5",
+    "len": 875
+   },
+   {
+    "path": "examples/CMakeLists.txt",
+    "h": "3f1c711bbf85df6f",
+    "len": 728
+   },
+   {
+    "path": "examples/run.sh",
+    "h": "efbd7ad0c47c295c",
+    "len": 762
+   },
+   {
+    "path": "examples/sample_support.h",
+    "h": "b201ee934670a896",
+    "len": 3051
+   },
+   {
+    "path": "examples/test_aclnn_confusion_transpose_d.cpp",
+    "h": "20050d22906cc6fd",
+    "len": 2070
+   },
+   {
+    "path": "op_host/CMakeLists.txt",
+    "h": "80972ca1f8c7ac74",
+    "len": 3609
+   },
+   {
+    "path": "op_host/confusion_transpose_d_def.cpp",
+    "h": "13c769efbb98596d",
+    "len": 2979
+   },
+   {
+    "path": "op_host/confusion_transpose_d_infershape.cpp",
+    "h": "5078d7ceaaa33e8f",
+    "len": 1872
+   },
+   {
+    "path": "op_host/confusion_transpose_d_tiling.cpp",
+    "h": "73cf57d8e2b5b5c8",
+    "len": 39166
+   },
+   {
+    "path": "op_kernel/CMakeLists.txt",
+    "h": "c2b4e35426cba4f1",
+    "len": 377
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d_tiling_data.h",
+    "h": "f4b46c0cb8aaa2cb",
+    "len": 5610
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d_tiling_key.h",
+    "h": "b581e0bb9b1f0263",
+    "len": 1281
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d.cpp",
+    "h": "3ed3543c7295ab82",
+    "len": 8986
+   },
+   {
+    "path": "op_kernel/confusion_transpose_d.h",
+    "h": "f724e7a13f06a1e9",
+    "len": 81432
+   },
+   {
+    "path": "README.md",
+    "h": "f99eea724d02c92d",
+    "len": 911
+   },
+   {
+    "path": "samples/case.json",
+    "h": "d7805a6a8312fa5b",
+    "len": 1097
+   },
+   {
+    "path": "samples/reference.py",
+    "h": "8ddc2e6c12870c22",
+    "len": 6168
+   },
+   {
+    "path": "samples/sample.py",
+    "h": "0a10af159aac1307",
+    "len": 3215
+   },
+   {
+    "path": "tests/ut/cmake/BuildGoogleTest.cmake",
+    "h": "cf1351853d10f638",
+    "len": 662
+   },
+   {
+    "path": "tests/ut/CMakeLists.txt",
+    "h": "9c0421a119991a22",
+    "len": 2118
+   },
+   {
+    "path": "tests/ut/common/any_value.h",
+    "h": "8e302be5e7ff8b32",
+    "len": 3093
+   },
+   {
+    "path": "tests/ut/common/infershape_case_executor.cpp",
+    "h": "1ea174e597c885e2",
+    "len": 10151
+   },
+   {
+    "path": "tests/ut/common/infershape_case_executor.h",
+    "h": "9bbe90e9e35fa3f4",
+    "len": 473
+   },
+   {
+    "path": "tests/ut/common/infershape_context_faker.cpp",
+    "h": "4715cb818db6add3",
+    "len": 1469
+   },
+   {
+    "path": "tests/ut/common/infershape_context_faker.h",
+    "h": "8b3a125fb6efadcf",
+    "len": 5293
+   },
+   {
+    "path": "tests/ut/common/tiling_case_executor.cpp",
+    "h": "6da5ecda88df4ddc",
+    "len": 44090
+   },
+   {
+    "path": "tests/ut/common/tiling_case_executor.h",
+    "h": "4998838eb5470693",
+    "len": 1119
+   },
+   {
+    "path": "tests/ut/common/tiling_context_faker.cpp",
+    "h": "8ea94d8d227e7034",
+    "len": 2046
+   },
+   {
+    "path": "tests/ut/common/tiling_context_faker.h",
+    "h": "ab0dd78a1dd9930e",
+    "len": 7386
+   },
+   {
+    "path": "tests/ut/op_host/CMakeLists.txt",
+    "h": "f8fa435f67705b2e",
+    "len": 2602
+   },
+   {
+    "path": "tests/ut/op_host/test_confusion_transpose_d_tiling.cpp",
+    "h": "81fab9a97383bb02",
+    "len": 3366
+   },
+   {
+    "path": "tests/ut/op_host/test_op_host_main.cpp",
+    "h": "92086cbefdc852e1",
+    "len": 1697
+   },
+   {
+    "path": "tests/ut/op_kernel/CMakeLists.txt",
+    "h": "5741adb7cfc05fdb",
+    "len": 3042
+   },
+   {
+    "path": "tests/ut/op_kernel/confusion_transpose_d_data/README.md",
+    "h": "24f2af3bbf15ff45",
+    "len": 55
+   },
+   {
+    "path": "tests/ut/op_kernel/confusion_transpose_d_tiling.h",
+    "h": "774262a6b8b3057a",
+    "len": 1093
+   },
+   {
+    "path": "tests/ut/op_kernel/test_confusion_transpose_d.cpp",
+    "h": "daa5eb5a60c7265f",
+    "len": 3230
+   },
+   {
+    "path": "tests/ut/run.sh",
+    "h": "8aefbf6cb22b5b46",
+    "len": 867
+   }
+  ],
+  "vis_time": [
+   4.3935,
+   4.153333,
+   3.9535,
+   3.9435,
+   3.946667
+  ],
+  "vis_prec": [
+   1,
+   1,
+   1,
+   1,
+   1
+  ],
+  "hidden_status": [
+   "Hidden",
+   "Hidden",
+   "Hidden",
+   "Hidden",
+   "Hidden"
+  ]
+ }
+]
