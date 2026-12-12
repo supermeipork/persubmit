@@ -1,0 +1,71 @@
+/*!
+ * \file p_relu_grad_update.cpp
+ * \brief PReluGradUpdate 算子 kernel 入口
+ */
+
+#include "p_relu_grad_update.h"
+
+enum class PReluGradUpdateTilingKey : uint32_t
+{
+    TILING_KEY_PRELUGRADUPDATE_MODE_0 = 0,
+    TILING_KEY_PRELUGRADUPDATE_MODE_1 = 1,
+    TILING_KEY_PRELUGRADUPDATE_MODE_2 = 2,
+};
+
+// R54：tiling 六个 int64 字段逐个 GM 标量读 ≈86ns/次（合计 ~0.5us），是每个 block 都要
+// 付的固定税。host 把它们压进追加的 cfgPack0/cfgPack1 两个 int64；这里先读 cfgPack0，
+// magic 命中就只读 2 个 int64，否则回退到 GET_TILING_DATA_WITH_STRUCT 全量读
+// （CPU UT 只填前 6 个字段时 magic 自然不命中，行为与改动前逐字段等价）。
+#define PR_TILING_MAGIC 0x5A
+#define PR_TILING_TOTAL_MASK 0xFFFFFFFLL
+#define PR_TILING_CHAN_MASK 0xFFFFLL
+#define PR_TILING_SEG_MASK 0xFFFFFFLL
+
+template <uint32_t schMode>
+__global__ __aicore__ void p_relu_grad_update(GM_ADDR grads, GM_ADDR features, GM_ADDR weights, GM_ADDR dx, GM_ADDR update, GM_ADDR workspace, GM_ADDR tiling)
+{
+    REGISTER_TILING_DEFAULT(PReluGradUpdateTilingData);
+    __gm__ int64_t* tp = reinterpret_cast<__gm__ int64_t*>(tiling);
+    int64_t pk0 = tp[6];
+    PReluGradUpdateTilingData tdLocal;
+    if ((pk0 >> 56) == PR_TILING_MAGIC) {
+        int64_t pk1 = tp[7];
+        tdLocal.totalNum = pk0 & PR_TILING_TOTAL_MASK;
+        tdLocal.blockFactor = (pk0 >> 28) & PR_TILING_TOTAL_MASK;
+        tdLocal.ubFactor = pk1 & PR_TILING_CHAN_MASK;
+        tdLocal.channelNum = (pk1 >> 16) & PR_TILING_CHAN_MASK;
+        tdLocal.chanSegNum = (pk1 >> 32) & PR_TILING_SEG_MASK;
+        tdLocal.weightsDtype = (pk1 >> 56) & 0x3;
+    } else {
+        GET_TILING_DATA_WITH_STRUCT(PReluGradUpdateTilingData, tilingData, tiling);
+        tdLocal.totalNum = tilingData.totalNum;
+        tdLocal.blockFactor = tilingData.blockFactor;
+        tdLocal.ubFactor = tilingData.ubFactor;
+        tdLocal.channelNum = tilingData.channelNum;
+        tdLocal.chanSegNum = tilingData.chanSegNum;
+        tdLocal.weightsDtype = tilingData.weightsDtype;
+    }
+    if constexpr (schMode == static_cast<uint32_t>(PReluGradUpdateTilingKey::TILING_KEY_PRELUGRADUPDATE_MODE_0)) {
+        NsPReluGradUpdate::Lean::PReluGradUpdate<half> op;   // [v4] f16-only lean op;
+        op.Init(grads, features, weights, dx, update, &tdLocal);
+        op.Process();
+    }
+    if constexpr (schMode == static_cast<uint32_t>(PReluGradUpdateTilingKey::TILING_KEY_PRELUGRADUPDATE_MODE_1)) {
+        // [v8] 小通道段（chanSegNum<=4）走精简类，其余保持基线
+        if (tdLocal.chanSegNum <= 4) {
+            NsPReluGradUpdate::Lean::PReluGradUpdate<float> op;
+            op.Init(grads, features, weights, dx, update, &tdLocal);
+            op.Process();
+        } else {
+            NsPReluGradUpdate::PReluGradUpdate<float> op;
+            op.Init(grads, features, weights, dx, update, &tdLocal);
+            op.Process();
+        }
+    }
+    if constexpr (schMode == static_cast<uint32_t>(PReluGradUpdateTilingKey::TILING_KEY_PRELUGRADUPDATE_MODE_2)) {
+        // bf16 标量类型名统一由 PRELUGRADUPDATE_BF16_TYPE 宏给出（见 p_relu_grad_update.h）
+        NsPReluGradUpdate::PReluGradUpdate<PRELUGRADUPDATE_BF16_TYPE> op;
+        op.Init(grads, features, weights, dx, update, &tdLocal);
+        op.Process();
+    }
+}

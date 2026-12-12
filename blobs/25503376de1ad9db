@@ -1,0 +1,1351 @@
+#ifndef CONFUSIONTRANSPOSED_H
+#define CONFUSIONTRANSPOSED_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "confusion_transpose_d_tiling_data.h"
+#include "confusion_transpose_d_tiling_key.h"
+#include "kernel_operator_vec_transpose_intf.h"
+#include "adv_api/transpose/confusion_transpose.h"
+
+namespace NsConfusionTransposeD {
+using namespace AscendC;
+
+// The operation is a pure permutation of bytes. Using uint8_t preserves all
+// supported dtypes, including 64-bit integers and bfloat16, without conversion.
+__aicore__ inline int64_t EngGcd(int64_t a, int64_t b) { while (b != 0) { int64_t t = a % b; a = b; b = t; } return a; }
+
+class ConfusionTransposeD {
+public:
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR y, const ConfusionTransposeDTilingData* td)
+    {
+        total_ = td->totalNum;
+        blockFactor_ = td->blockFactor;
+        ubFactor_ = td->ubFactor;
+        transposeUbFactor_ = td->transposeUbFactor;
+        elemBytes_ = td->elemBytes;
+        engCandidateHost_ = td->engineMode != 0;
+        smallGatherOnly_ = total_ > 0 && total_ <= 8192 && (elemBytes_ == 2 || elemBytes_ == 4);
+        x_.SetGlobalBuffer((__gm__ uint8_t*)x, total_ * elemBytes_);
+        y_.SetGlobalBuffer((__gm__ uint8_t*)y, total_ * elemBytes_);
+        if (elemBytes_ == 1) {
+            y16_.SetGlobalBuffer((__gm__ uint16_t*)y, total_ / 2);
+        }
+        if (!smallGatherOnly_) {
+            x16_.SetGlobalBuffer((__gm__ uint16_t*)x, total_ * elemBytes_ / 2);
+            x32_.SetGlobalBuffer((__gm__ uint32_t*)x, total_ * elemBytes_ / 4);
+            x64_.SetGlobalBuffer((__gm__ uint64_t*)x, total_ * elemBytes_ / 8);
+        }
+        const bool transposeFirst = td->transposeFirst != 0;
+        rank_ = transposeFirst ? td->inputRank : td->shapeRank;
+        int64_t sourceDims[16] = {};
+        for (int i = 0; i < rank_; ++i) {
+            sourceDims[i] = transposeFirst ? td->inputDims[i] : td->reshapeDims[i];
+        }
+        int64_t sourceStrides[16] = {};
+        int64_t stride = 1;
+        for (int i = rank_ - 1; i >= 0; --i) {
+            sourceStrides[i] = stride;
+            stride *= sourceDims[i];
+        }
+        for (int i = 0; i < rank_; ++i) {
+            int axis = static_cast<int>(td->perm[i]);
+            mappedDims_[i] = sourceDims[axis];
+            mappedStrides_[i] = sourceStrides[axis];
+        }
+        // Identity permutations are a pure memcpy.  This avoids the generic
+        // row-block / transpose machinery for cases such as [8, 4096].
+        copyMode_ = false;
+        if (td->engineMode == 7 && total_ >= 8192) {
+            bool identity = true;
+            for (int64_t i = 0; i < rank_; ++i) {
+                if (mappedDims_[i] != sourceDims[i] || mappedStrides_[i] != sourceStrides[i]) {
+                    identity = false;
+                }
+            }
+            if (identity) {
+                copyMode_ = true;
+                pipe_.InitBuffer(rowBuf_, 16384);
+                return;
+            }
+        }
+        // The output's final dimension is contiguous in the source exactly when
+        // its source stride is one. Larger tensors then use burst copies instead
+        // of scalar GM loads and UB stores.
+        contiguousRun_ = rank_ > 0 && mappedStrides_[rank_ - 1] == 1 ? mappedDims_[rank_ - 1] : 1;
+        // Row-block path: output last dim contiguous in source, preceding dim is
+        // a uniform-stride row.  One DataCopyPad moves the whole (rows x run)
+        // block; groups are distributed over AIV blocks.
+        rowBlockEligible_ = false;
+        if (rank_ >= 2 && mappedStrides_[rank_ - 1] == 1) {
+            const int64_t rows = mappedDims_[rank_ - 2];
+            const int64_t run = mappedDims_[rank_ - 1];
+            const int64_t rowStride = mappedStrides_[rank_ - 2];
+            const int64_t gap = rowStride - run;
+            const int64_t groupElems = rows * run;
+            if (rows > 0 && rows <= 4095 && run > 0 && run * elemBytes_ <= 65535 &&
+                (run * elemBytes_) % 32 == 0 &&
+                gap >= 0 && gap * elemBytes_ <= 0xFFFFFFFFLL && (gap * elemBytes_) % 32 == 0 &&
+                groupElems > 0 && groupElems * elemBytes_ <= 65535 && total_ % groupElems == 0) {
+                rowRows_ = rows;
+                rowRunBytes_ = run * elemBytes_;
+                rowGapBytes_ = gap * elemBytes_;
+                rowGroupElems_ = groupElems;
+                rowGroupBytes_ = groupElems * elemBytes_;
+                rowGroupCount_ = total_ / groupElems;
+                rowBlockEligible_ = true;
+            }
+        }
+        // Generic DMA blocked-transpose engine (round 3 P1). The host tiling
+        // selects engineMode; the kernel re-validates the geometry and falls
+        // back to the legacy paths if anything is out of range.
+        //   mode 4: tiled hardware transpose (official AscendC
+        //           Transpose(TRANSPOSE_ND2ND_ONLY) API) over [Hb][Wb]
+        //           windows; edges are covered by clamped overlapping
+        //           windows rewriting identical bytes.
+        // Terminology per group: source matrix is [cols][rows] (row length =
+        // rows), output matrix is [rows][cols]; out(j, i) = src(i, j).
+        engMode_ = 0;
+        if (!smallGatherOnly_ && !rowBlockEligible_ && engCandidateHost_ && td->engineMode == 4 &&
+            rank_ >= 2 && mappedStrides_[rank_ - 2] == 1 &&
+            mappedDims_[rank_ - 2] > 0 && mappedDims_[rank_ - 1] > 0) {
+            engRows_ = mappedDims_[rank_ - 2];
+            engCols_ = mappedDims_[rank_ - 1];
+            const int64_t groupElems = engRows_ * engCols_;
+            engGroups_ = groupElems > 0 ? total_ / groupElems : 0;
+            dHb_ = td->engineHb;
+            dWb_ = td->engineWb;
+            const int64_t esz = elemBytes_;
+            const int64_t bsz = 32 / esz;
+            bool outerContig = true;
+            int64_t s = groupElems;
+            for (int64_t i = rank_ - 3; i >= 0 && outerContig; --i) {
+                if (mappedStrides_[i] != s) outerContig = false;
+                s *= mappedDims_[i];
+            }
+            if (mappedStrides_[rank_ - 1] == engRows_ && engGroups_ * groupElems == total_ &&
+                (esz == 2 || esz == 4) && outerContig &&
+                dHb_ >= 16 && dHb_ <= 64 && dHb_ % 16 == 0 && dHb_ <= engCols_ &&
+                dWb_ >= bsz && dWb_ <= engRows_ && dWb_ % bsz == 0 &&
+                engRows_ * esz <= 0xFFFFFFFFLL && engCols_ * esz <= 0xFFFFFFFFLL) {
+                engMode_ = 4;
+            }
+        }
+        // Variant E: 1-byte inner swap.  The source row is reinterpreted as
+        // u16 pairs (two adjacent source rows), the u16 matrix is transposed
+        // by the same hardware path, then V gathers even/odd u16 elements to
+        // split low/high bytes into the two real byte rows.  This avoids the
+        // scalar/Gather uint8 fallback for large i8 tensors.
+        if (!smallGatherOnly_ && !rowBlockEligible_ && engCandidateHost_ && td->engineMode == 5 &&
+            rank_ >= 2 && mappedStrides_[rank_ - 2] == 1 &&
+            mappedDims_[rank_ - 2] > 0 && mappedDims_[rank_ - 1] > 0) {
+            const int64_t R = mappedDims_[rank_ - 2];
+            const int64_t C = mappedDims_[rank_ - 1];
+            const int64_t groupElems = R * C;
+            const int64_t groups = groupElems > 0 ? total_ / groupElems : 0;
+            const int64_t Wb = td->engineWb;
+            bool outerContig = true;
+            int64_t s = groupElems;
+            for (int64_t i = rank_ - 3; i >= 0 && outerContig; --i) {
+                if (mappedStrides_[i] != s) outerContig = false;
+                s *= mappedDims_[i];
+            }
+            if (elemBytes_ == 1 && mappedStrides_[rank_ - 1] == R && groups * groupElems == total_ &&
+                outerContig && R % 32 == 0 && C % 16 == 0 && C >= 32 && C <= 1024 &&
+                Wb >= 16 && Wb % 16 == 0 && Wb <= R / 2 && C * Wb * 2 <= 65536 &&
+                td->engineHb == C) {
+                engRows_ = R;
+                engCols_ = C;
+                engGroups_ = groups;
+                dHb_ = C;
+                dWb_ = Wb;
+                engMode_ = 5;
+            }
+        }
+        f16TileEligible_ = false;
+        if (elemBytes_ == 2 && rank_ >= 2 && !smallGatherOnly_ && !rowBlockEligible_ && engMode_ == 0) {
+            const int64_t rows = mappedDims_[rank_ - 2];
+            const int64_t cols = mappedDims_[rank_ - 1];
+            const int64_t batchElems = rows * cols;
+            const int64_t batchBytes = batchElems * 2;
+            if (rows > 0 && cols > 0 && rows % 16 == 0 && cols % 16 == 0 &&
+                mappedStrides_[rank_ - 2] == 1 && mappedStrides_[rank_ - 1] == rows &&
+                batchBytes <= 96 * 1024 && total_ % batchElems == 0) {
+                f16Rows_ = rows;
+                f16Cols_ = cols;
+                f16BatchElems_ = batchElems;
+                f16BatchBytes_ = batchBytes;
+                f16Batches_ = total_ / batchElems;
+                f16TileEligible_ = true;
+            }
+        }
+        if (rank_ >= 2 && !smallGatherOnly_ && !rowBlockEligible_ && engMode_ == 0 && !f16TileEligible_) {
+            const int64_t rows = mappedDims_[rank_ - 2];
+            const int64_t cols = mappedDims_[rank_ - 1];
+            const int64_t gatherLimit = elemBytes_ == 4 && transposeUbFactor_ > 0
+                ? transposeUbFactor_ : ubFactor_ / (elemBytes_ == 8 ? 2 : 1);
+            const int64_t alignElems = 32 / elemBytes_;
+            int64_t tileRows = cols > 0 ? gatherLimit / cols : 0;
+            tileRows = (tileRows / alignElems) * alignElems;
+            bool outerAligned = true;
+            for (int i = 0; i < rank_ - 2; ++i) {
+                if ((mappedStrides_[i] * elemBytes_) % 32 != 0) outerAligned = false;
+            }
+            transposeTileEligible_ = rows > 0 && cols > 0 && tileRows >= alignElems && cols <= 4095 &&
+                mappedStrides_[rank_ - 2] == 1 && mappedStrides_[rank_ - 1] == rows &&
+                (rows * elemBytes_) % 32 == 0 && (cols * elemBytes_) % 32 == 0 && outerAligned;
+            if (transposeTileEligible_) transposeTileRows_ = tileRows;
+            if (transposeTileEligible_ && elemBytes_ == 4 && transposeUbFactor_ > 0 && total_ > 8192) {
+                const int64_t groupCount = total_ / (rows * cols);
+                const int64_t tileCount = groupCount * ((rows + tileRows - 1) / tileRows);
+                transposeDoubleBuffer_ = tileCount > GetBlockNum();
+                if (!transposeDoubleBuffer_) {
+                    int64_t regularRows = ubFactor_ / cols;
+                    regularRows = (regularRows / alignElems) * alignElems;
+                    if (regularRows > rows) regularRows = rows;
+                    transposeTileRows_ = regularRows;
+                }
+            }
+        }
+        if (rowBlockEligible_) {
+            pipe_.InitBuffer(rowBuf_, static_cast<uint32_t>(rowGroupBytes_));
+            return;
+        }
+        if (smallGatherOnly_) {
+            smallRegionBytes_ = ((total_ * elemBytes_ + 31) / 32) * 32;
+            const int64_t offsetBytes = ((total_ * (int64_t)sizeof(uint32_t) + 31) / 32) * 32;
+            pipe_.InitBuffer(smallBuf_, 2 * smallRegionBytes_ + offsetBytes);
+            return;
+        }
+        if (engMode_ == 4) {
+            const int64_t winBytes = dHb_ * dWb_ * elemBytes_;
+            // Deep software pipeline: the TransData pass costs roughly an
+            // element/4 cycles, so loads, transposes and stores of several
+            // windows must overlap. Depth scales with window size against a
+            // ~144KB UB budget for the engine queues.
+            int64_t depth = static_cast<int64_t>(147456 / (2 * winBytes));
+            if (depth < 2) depth = 2;
+            if (depth > 6) depth = 6;
+            pipe_.InitBuffer(inputQ_, static_cast<uint8_t>(depth), static_cast<uint32_t>(winBytes));
+            pipe_.InitBuffer(q_, static_cast<uint8_t>(depth), static_cast<uint32_t>(winBytes));
+            pipe_.InitBuffer(indexBuf_, 32);
+            return;
+        }
+        if (engMode_ == 5) {
+            const int64_t winBytes = dHb_ * dWb_ * 2;   // u16 view of the i8 window
+            int64_t depth = static_cast<int64_t>(131072 / (2 * winBytes));
+            if (depth < 2) depth = 2;
+            if (depth > 4) depth = 4;
+            pipe_.InitBuffer(inputQ_, static_cast<uint8_t>(depth), static_cast<uint32_t>(winBytes));
+            pipe_.InitBuffer(q_, static_cast<uint8_t>(depth), static_cast<uint32_t>(winBytes));
+            pipe_.InitBuffer(indexBuf_, 32);
+            // Scratch for the two byte-plane gathers and their packed rows.
+            // Each of the four u16 buffers is winRows*C bytes; the two offset
+            // tables hold winRows*C/2 u32 entries each.
+            int64_t qmax = 4096 / dHb_;
+            if (qmax < 1) qmax = 1;
+            if (qmax > 64) qmax = 64;
+            if (qmax > dWb_) qmax = dWb_;
+            const int64_t maxN = qmax * dHb_;
+            const int64_t offBytes = ((maxN / 2 * (int64_t)sizeof(uint32_t) + 31) / 32) * 32;
+            const int64_t bufBytes = ((maxN + 31) / 32) * 32;
+            pipe_.InitBuffer(i8Scratch_, static_cast<uint32_t>(2 * offBytes + 6 * bufBytes));
+            return;
+        }
+        if (f16TileEligible_) {
+            pipe_.InitBuffer(f16Src_, static_cast<uint32_t>(f16BatchBytes_));
+            pipe_.InitBuffer(f16Dst_, static_cast<uint32_t>(f16BatchBytes_));
+            return;
+        }
+        int64_t queueFactor = transposeDoubleBuffer_ ? transposeUbFactor_ : ubFactor_;
+        // Small tensors never need the full UB tile; shrinking the queues cuts
+        // the per-launch InitBuffer/TPipe footprint of the tiny paths.
+        if (total_ > 0) {
+            const int64_t ubAlignElems = 32 / elemBytes_;
+            int64_t smallFactor = ((total_ + ubAlignElems - 1) / ubAlignElems) * ubAlignElems;
+            if (smallFactor < queueFactor) queueFactor = smallFactor;
+        }
+        pipe_.InitBuffer(inputQ_, transposeDoubleBuffer_ ? 2 : 1, queueFactor * elemBytes_);
+        pipe_.InitBuffer(q_, 1, queueFactor * elemBytes_);
+        pipe_.InitBuffer(indexBuf_, queueFactor * sizeof(uint32_t));
+    }
+
+    __aicore__ inline void Process()
+    {
+        if (total_ == 0) return;
+        if (copyMode_) {
+            const int64_t totalBytes = total_ * elemBytes_;
+            const int64_t blockNum = (int64_t)GetBlockNum();
+            const int64_t per = (totalBytes + blockNum - 1) / blockNum;
+            int64_t start = (int64_t)GetBlockIdx() * per;
+            if (start >= totalBytes) return;
+            int64_t count = totalBytes - start;
+            if (count > per) count = per;
+            LocalTensor<uint8_t> buf = rowBuf_.Get<uint8_t>();
+            DataCopyPadExtParams<uint8_t> padIn{false, 0, 0, 0};
+            for (int64_t off = 0; off < count; off += 16384) {
+                int64_t chunk = count - off;
+                if (chunk > 16384) chunk = 16384;
+                const bool aligned = ((chunk & 31) == 0) && (((start + off) & 31) == 0);
+                DataCopyExtParams p{1, static_cast<uint32_t>(chunk), 0, 0, 0};
+                if (aligned) {
+                    DataCopy(buf, x_[start + off], static_cast<uint32_t>(chunk));
+                } else {
+                    DataCopyPad(buf, x_[start + off], p, padIn);
+                }
+                SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+                if (aligned) {
+                    DataCopy(y_[start + off], buf, static_cast<uint32_t>(chunk));
+                } else {
+                    DataCopyPad(y_[start + off], buf, p);
+                }
+                if (off + chunk < count) PipeBarrier<PIPE_ALL>();
+            }
+            return;
+        }
+        if (rowBlockEligible_) {
+            ProcessRowBlocks();
+            return;
+        }
+        if (smallGatherOnly_) {
+            ProcessSmallGather();
+            return;
+        }
+        if (engMode_ == 4) {
+            ProcessEngineD();
+            return;
+        }
+        if (engMode_ == 5) {
+            ProcessEngineE();
+            return;
+        }
+        if (f16TileEligible_) {
+            ProcessF16Tiles();
+            return;
+        }
+        if (transposeTileEligible_) {
+            ProcessTransposedInnerAxes();
+            return;
+        }
+        if (contiguousRun_ > 1 && contiguousRun_ <= ubFactor_) {
+            ProcessContiguousRuns();
+            return;
+        }
+        int64_t start = (int64_t)GetBlockIdx() * blockFactor_;
+        int64_t count = total_ - start;
+        if (count > blockFactor_) count = blockFactor_;
+        for (int64_t off = 0; off < count; off += ubFactor_) {
+            int64_t n = count - off;
+            if (n > ubFactor_) n = ubFactor_;
+            int64_t byteCount = n * elemBytes_;
+            int64_t dstByte = (start + off) * elemBytes_;
+            int64_t coord[16] = {};
+            int64_t src = 0;
+            InitOutputCursor(start + off, coord, src);
+            LocalTensor<uint8_t> buf = q_.AllocTensor<uint8_t>();
+            if (elemBytes_ == 1) {
+                for (int64_t i = 0; i < n; ++i) {
+                    buf.SetValue(i, x_.GetValue(src));
+                    AdvanceOutputCursor(coord, src);
+                }
+            } else if (elemBytes_ == 2) {
+                LocalTensor<uint16_t> out16 = buf.ReinterpretCast<uint16_t>();
+                for (int64_t i = 0; i < n; ++i) {
+                    out16.SetValue(i, x16_.GetValue(src));
+                    AdvanceOutputCursor(coord, src);
+                }
+            } else if (elemBytes_ == 4) {
+                LocalTensor<uint32_t> out32 = buf.ReinterpretCast<uint32_t>();
+                for (int64_t i = 0; i < n; ++i) {
+                    out32.SetValue(i, x32_.GetValue(src));
+                    AdvanceOutputCursor(coord, src);
+                }
+            } else {
+                LocalTensor<uint64_t> out64 = buf.ReinterpretCast<uint64_t>();
+                for (int64_t i = 0; i < n; ++i) {
+                    out64.SetValue(i, x64_.GetValue(src));
+                    AdvanceOutputCursor(coord, src);
+                }
+            }
+            q_.EnQue(buf);
+            buf = q_.DeQue<uint8_t>();
+            if ((byteCount & 31) == 0) {
+                DataCopy(y_[dstByte], buf, static_cast<uint32_t>(byteCount));
+            } else {
+                DataCopyExtParams p = {1, static_cast<uint32_t>(byteCount), 0, 0, 0};
+                DataCopyPad(y_[dstByte], buf, p);
+            }
+            q_.FreeTensor(buf);
+        }
+    }
+
+private:
+
+    __aicore__ inline void LoadTransposeTile(int64_t tileId, int64_t rows, int64_t cols,
+                                            int64_t tilesPerGroup, LocalTensor<uint8_t>& input)
+    {
+        const int64_t group = tileId / tilesPerGroup;
+        const int64_t tileInGroup = tileId - group * tilesPerGroup;
+        const int64_t rowStart = tileInGroup * transposeTileRows_;
+        int64_t tileRows = rows - rowStart;
+        if (tileRows > transposeTileRows_) tileRows = transposeTileRows_;
+        const int64_t sourceRowBytes = tileRows * elemBytes_;
+        int64_t groupCoord = group;
+        int64_t outerSource = 0;
+        for (int i = rank_ - 3; i >= 0; --i) {
+            int64_t c = groupCoord % mappedDims_[i];
+            groupCoord /= mappedDims_[i];
+            outerSource += c * mappedStrides_[i];
+        }
+        const int64_t sourceByte = (outerSource + rowStart) * elemBytes_;
+        const int64_t sourceGapBytes = (rows - tileRows) * elemBytes_;
+        if ((sourceGapBytes & 31) == 0 && sourceGapBytes / 32 <= UINT16_MAX) {
+            DataCopyParams p{static_cast<uint16_t>(cols), static_cast<uint16_t>(sourceRowBytes / 32),
+                             static_cast<uint16_t>(sourceGapBytes / 32), 0};
+            DataCopy(input, x_[sourceByte], p);
+        } else {
+            for (int64_t c = 0; c < cols; ++c) {
+                LocalTensor<uint8_t> dst = input[c * tileRows * elemBytes_];
+                DataCopy(dst, x_[sourceByte + c * rows * elemBytes_],
+                         static_cast<uint32_t>(sourceRowBytes));
+            }
+        }
+    }
+
+    __aicore__ inline void ProcessTransposedInnerAxes()
+    {
+        const int64_t rows = mappedDims_[rank_ - 2];
+        const int64_t cols = mappedDims_[rank_ - 1];
+        const int64_t groupSize = rows * cols;
+        const int64_t groupCount = total_ / groupSize;
+        const int64_t tilesPerGroup = (rows + transposeTileRows_ - 1) / transposeTileRows_;
+        const int64_t tileCount = groupCount * tilesPerGroup;
+        const int64_t block = GetBlockIdx();
+        const int64_t blockNum = GetBlockNum();
+        int64_t cachedTileRows = -1;
+        bool inputPrefetched = false;
+        LocalTensor<uint8_t> prefetchedInput;
+        for (int64_t tileId = block; tileId < tileCount; tileId += blockNum) {
+            const int64_t group = tileId / tilesPerGroup;
+            const int64_t tileInGroup = tileId - group * tilesPerGroup;
+            const int64_t rowStart = tileInGroup * transposeTileRows_;
+            int64_t tileRows = rows - rowStart;
+            if (tileRows > transposeTileRows_) tileRows = transposeTileRows_;
+            const int64_t tileElems = tileRows * cols;
+            LocalTensor<uint8_t> input;
+            if (inputPrefetched) {
+                input = inputQ_.DeQue<uint8_t>();
+                inputPrefetched = false;
+            } else {
+                input = inputQ_.AllocTensor<uint8_t>();
+                LoadTransposeTile(tileId, rows, cols, tilesPerGroup, input);
+                PipeBarrier<PIPE_MTE2>();
+                inputQ_.EnQue(input);
+                input = inputQ_.DeQue<uint8_t>();
+            }
+
+            const bool hasNextTile = transposeDoubleBuffer_ && tileId + blockNum < tileCount;
+            if (hasNextTile) {
+                prefetchedInput = inputQ_.AllocTensor<uint8_t>();
+                LoadTransposeTile(tileId + blockNum, rows, cols, tilesPerGroup, prefetchedInput);
+            }
+
+            LocalTensor<uint8_t> output = q_.AllocTensor<uint8_t>();
+            LocalTensor<uint32_t> offsets = indexBuf_.Get<uint32_t>();
+            uint32_t gatherCount = static_cast<uint32_t>(tileElems);
+            if (elemBytes_ == 8) gatherCount *= 2;
+            if (cachedTileRows != tileRows) {
+                if (elemBytes_ == 1) {
+                    const int64_t pairCols = cols / 2;
+                    for (int64_t c = 0; c < pairCols; ++c) {
+                        offsets.SetValue(c, static_cast<uint32_t>(2 * c * tileRows));
+                        offsets.SetValue(pairCols + c, static_cast<uint32_t>((2 * c + 1) * tileRows));
+                    }
+                } else if (elemBytes_ == 8) {
+                    for (int64_t r = 0; r < tileRows; ++r) {
+                        for (int64_t c = 0; c < cols; ++c) {
+                            const uint32_t srcByte = static_cast<uint32_t>((c * tileRows + r) * elemBytes_);
+                            const uint32_t dstIndex = static_cast<uint32_t>(r * cols + c);
+                            offsets.SetValue(dstIndex * 2, srcByte);
+                            offsets.SetValue(dstIndex * 2 + 1, srcByte + 4);
+                        }
+                    }
+                } else {
+                    LocalTensor<int32_t> baseOffsets = output.ReinterpretCast<int32_t>();
+                    Arange(baseOffsets, 0, static_cast<int32_t>(tileRows * elemBytes_), static_cast<int32_t>(cols));
+                    for (int64_t r = 0; r < tileRows; ++r) {
+                        LocalTensor<int32_t> rowOffsets = offsets[r * cols].ReinterpretCast<int32_t>();
+                        Adds(rowOffsets, baseOffsets, static_cast<int32_t>(r * elemBytes_),
+                             static_cast<int32_t>(cols));
+                    }
+                }
+                PipeBarrier<PIPE_V>();
+                cachedTileRows = tileRows;
+            }
+
+            if (elemBytes_ == 1) {
+                const int64_t pairCols = cols / 2;
+                LocalTensor<uint16_t> outputPairs = output.ReinterpretCast<uint16_t>();
+                LocalTensor<uint16_t> inputPairs = input.ReinterpretCast<uint16_t>();
+                LocalTensor<uint32_t> evenOffsets = offsets;
+                LocalTensor<uint32_t> oddOffsets = offsets[pairCols];
+                LocalTensor<uint16_t> scratch = indexBuf_.Get<uint16_t>()[cols * 2];
+                LocalTensor<uint16_t> evenValues = scratch;
+                LocalTensor<uint16_t> oddValues = scratch[pairCols];
+                LocalTensor<uint16_t> highValues = scratch[pairCols * 2];
+                LocalTensor<uint16_t> lowByteMask = scratch[pairCols * 3];
+                Duplicate(lowByteMask, static_cast<uint16_t>(0x00ff), static_cast<int32_t>(pairCols));
+                CopyRepeatParams copyParams{1, 1, 8, 8};
+                for (int64_t r = 0; r < tileRows; r += 2) {
+                    const uint32_t rowBase = static_cast<uint32_t>(r);
+                    Gather(evenValues, inputPairs, evenOffsets, rowBase, static_cast<uint32_t>(pairCols));
+                    Gather(oddValues, inputPairs, oddOffsets, rowBase, static_cast<uint32_t>(pairCols));
+                    LocalTensor<uint16_t> rowEven = outputPairs[r * pairCols];
+                    LocalTensor<uint16_t> rowOdd = outputPairs[(r + 1) * pairCols];
+                    Copy(rowOdd, evenValues, static_cast<uint64_t>(pairCols), 1, copyParams);
+                    ShiftRight(rowOdd, rowOdd, static_cast<uint16_t>(8), static_cast<int32_t>(pairCols));
+                    Copy(highValues, oddValues, static_cast<uint64_t>(pairCols), 1, copyParams);
+                    ShiftRight(highValues, highValues, static_cast<uint16_t>(8), static_cast<int32_t>(pairCols));
+                    ShiftLeft(highValues, highValues, static_cast<uint16_t>(8), static_cast<int32_t>(pairCols));
+                    Or(rowOdd, rowOdd, highValues, static_cast<int32_t>(pairCols));
+                    Copy(rowEven, evenValues, static_cast<uint64_t>(pairCols), 1, copyParams);
+                    And(rowEven, rowEven, lowByteMask, static_cast<int32_t>(pairCols));
+                    And(oddValues, oddValues, lowByteMask, static_cast<int32_t>(pairCols));
+                    ShiftLeft(oddValues, oddValues, static_cast<uint16_t>(8), static_cast<int32_t>(pairCols));
+                    Or(rowEven, rowEven, oddValues, static_cast<int32_t>(pairCols));
+                }
+            } else if (elemBytes_ == 2) {
+                Gather(output.ReinterpretCast<uint16_t>(), input.ReinterpretCast<uint16_t>(),
+                       offsets, 0, gatherCount);
+            } else {
+                Gather(output.ReinterpretCast<uint32_t>(), input.ReinterpretCast<uint32_t>(),
+                       offsets, 0, gatherCount);
+            }
+            PipeBarrier<PIPE_V>();
+            if (hasNextTile) {
+                // MTE2 loads the next tile while VEC gathers the current tile.
+                PipeBarrier<PIPE_MTE2>();
+                inputQ_.EnQue(prefetchedInput);
+                inputPrefetched = true;
+            }
+            q_.EnQue(output);
+            output = q_.DeQue<uint8_t>();
+            const int64_t outputStart = group * groupSize + rowStart * cols;
+            CopyUbToOutput(outputStart, tileElems, output);
+            PipeBarrier<PIPE_MTE3>();
+            q_.FreeTensor(output);
+            inputQ_.FreeTensor(input);
+        }
+    }
+
+    __aicore__ static inline int64_t AlignUp32(int64_t v) { return (v + 31) / 32 * 32; }
+
+    // Variant D: tiled hardware transpose over the official AscendC
+    // Transpose(TRANSPOSE_ND2ND_ONLY) high-level API. A window is an
+    // [Hb][Wb] element sub-matrix of the group: Hb % 16 == 0 rows, Wb * esz
+    // a multiple of 32B. One multi-block pad descriptor loads it packed into
+    // UB, one TransData pass flips it in place (hardware tile transpose, no
+    // per-element Gather), and one strided pad descriptor writes the Wb
+    // output rows of Hb elements each. The last window of an axis is clamped
+    // so it overlaps the previous one; the overlap rewrites identical bytes,
+    // which is idempotent across cores and removes all ragged-edge handling.
+    __aicore__ inline void ProcessEngineD()
+    {
+        const int64_t esz = elemBytes_;
+        const int64_t bsz = 32 / esz;
+        const int64_t Hb = dHb_;
+        const int64_t Wb = dWb_;
+        const int64_t rows = engRows_;
+        const int64_t cols = engCols_;
+        const int64_t groupElems = rows * cols;
+        const int64_t iWins = (cols + Hb - 1) / Hb;
+        const int64_t jWins = (rows + Wb - 1) / Wb;
+        const int64_t winsPerGroup = iWins * jWins;
+        const int64_t units = engGroups_ * winsPerGroup;
+        LocalTensor<uint8_t> dummyTmp = indexBuf_.Get<uint8_t>();
+        for (int64_t u = (int64_t)GetBlockIdx(); u < units; u += (int64_t)GetBlockNum()) {
+            const int64_t g = u / winsPerGroup;
+            const int64_t ij = u - g * winsPerGroup;
+            const int64_t iw = ij / jWins;
+            const int64_t jw = ij - iw * jWins;
+            int64_t i0 = iw * Hb;
+            int64_t j0 = jw * Wb;
+            if (i0 > cols - Hb) i0 = cols - Hb;
+            if (j0 > rows - Wb) j0 = rows - Wb;
+            LocalTensor<uint8_t> in = inputQ_.AllocTensor<uint8_t>();
+            const int64_t inByte = g * groupElems * esz + (i0 * rows + j0) * esz;
+            if ((rows - Wb) == 0 && (Wb * esz % 32) == 0) {
+                DataCopy(in, x_[inByte], static_cast<uint32_t>(Wb * esz * Hb));
+            } else {
+                DataCopyExtParams lp{static_cast<uint16_t>(Hb), static_cast<uint32_t>(Wb * esz),
+                                     static_cast<uint32_t>((rows - Wb) * esz), 0, 0};
+                DataCopyPadExtParams<uint8_t> padIn{false, 0, 0, 0};
+                DataCopyPad(in, x_[inByte], lp, padIn);
+            }
+            inputQ_.EnQue(in);
+            in = inputQ_.DeQue<uint8_t>();
+            LocalTensor<uint8_t> out = q_.AllocTensor<uint8_t>();
+            {
+                ConfusionTransposeTiling ct;
+                ct.param0 = static_cast<uint32_t>(bsz);
+                ct.param1 = static_cast<uint32_t>(Hb);
+                ct.param2 = static_cast<uint32_t>(Wb);
+                ct.param3 = static_cast<uint32_t>(Hb / 16);
+                ct.param4 = static_cast<uint32_t>(Hb);   // dst row pitch in 32B blocks is Hb*esz/32
+                ct.param5 = static_cast<uint32_t>(Wb / bsz);
+                if (esz == 2) {
+                    Transpose(out.ReinterpretCast<float16_t>(), in.ReinterpretCast<float16_t>(),
+                              dummyTmp, TransposeType::TRANSPOSE_ND2ND_ONLY, ct);
+                } else {
+                    Transpose(out.ReinterpretCast<float>(), in.ReinterpretCast<float>(),
+                              dummyTmp, TransposeType::TRANSPOSE_ND2ND_ONLY, ct);
+                }
+            }
+            q_.EnQue(out);
+            out = q_.DeQue<uint8_t>();
+            const int64_t outByte = g * groupElems * esz + (j0 * cols + i0) * esz;
+            if ((cols - Hb) == 0 && (Hb * esz % 32) == 0) {
+                DataCopy(y_[outByte], out, static_cast<uint32_t>(Hb * esz * Wb));
+            } else {
+                DataCopyExtParams sp{static_cast<uint16_t>(Wb), static_cast<uint32_t>(Hb * esz), 0,
+                                     static_cast<uint32_t>((cols - Hb) * esz), 0};
+                DataCopyPad(y_[outByte], out, sp);
+            }
+            q_.FreeTensor(out);
+            inputQ_.FreeTensor(in);
+        }
+    }
+
+    // Variant E: large 1-byte inner swap.  A source row of R bytes is viewed
+    // as R/2 u16 pairs; a [C][Wb] u16 window (C source rows, Wb row-pairs) is
+    // hardware-transposed to [Wb][C].  Each transposed u16 holds two adjacent
+    // output elements for one byte row (low) and its odd neighbour (high), so
+    // two plane gathers plus mask/shift/merge produce both byte rows.  Rows
+    // are written with a strided pad descriptor, avoiding any per-byte work.
+    __aicore__ inline void ProcessEngineE()
+    {
+        const int64_t C = dHb_;             // source rows = output row length
+        const int64_t Wb = dWb_;            // u16 source row-pairs per window
+        const int64_t R = engRows_;         // bytes per source row
+        const int64_t R2 = R / 2;
+        const int64_t groups = engGroups_;
+        const int64_t jWins = (R2 + Wb - 1) / Wb;
+        const int64_t units = groups * jWins;
+        int64_t qmax = 4096 / C;
+        if (qmax < 1) qmax = 1;
+        if (qmax > 64) qmax = 64;
+        if (qmax > Wb) qmax = Wb;
+        const int64_t maxN = qmax * C;
+        const int64_t offBytes = ((maxN / 2 * (int64_t)sizeof(uint32_t) + 31) / 32) * 32;
+        const int64_t bufBytes = ((maxN + 31) / 32) * 32;
+        LocalTensor<uint8_t> scratch = i8Scratch_.Get<uint8_t>();
+        LocalTensor<uint32_t> evenOff = scratch.ReinterpretCast<uint32_t>();
+        LocalTensor<uint32_t> oddOff = scratch[offBytes].ReinterpretCast<uint32_t>();
+        LocalTensor<uint16_t> eBuf = scratch[2 * offBytes].ReinterpretCast<uint16_t>();
+        LocalTensor<uint16_t> oBuf = scratch[2 * offBytes + bufBytes].ReinterpretCast<uint16_t>();
+        LocalTensor<uint16_t> lowBuf = scratch[2 * offBytes + 2 * bufBytes].ReinterpretCast<uint16_t>();
+        LocalTensor<uint16_t> highBuf = scratch[2 * offBytes + 3 * bufBytes].ReinterpretCast<uint16_t>();
+        LocalTensor<uint16_t> lowMask = scratch[2 * offBytes + 4 * bufBytes].ReinterpretCast<uint16_t>();
+        LocalTensor<uint16_t> highMask = scratch[2 * offBytes + 5 * bufBytes].ReinterpretCast<uint16_t>();
+        Arange(evenOff.ReinterpretCast<int32_t>(), 0, 4, static_cast<int32_t>(maxN / 2));
+        Adds(oddOff.ReinterpretCast<int32_t>(), evenOff.ReinterpretCast<int32_t>(), 2,
+             static_cast<int32_t>(maxN / 2));
+        Duplicate(lowMask, static_cast<uint16_t>(0x00ff), static_cast<int32_t>(maxN / 2));
+        Duplicate(highMask, static_cast<uint16_t>(0xff00), static_cast<int32_t>(maxN / 2));
+        PipeBarrier<PIPE_V>();
+        LocalTensor<uint8_t> dummyTmp = indexBuf_.Get<uint8_t>();
+        for (int64_t u = (int64_t)GetBlockIdx(); u < units; u += (int64_t)GetBlockNum()) {
+            const int64_t g = u / jWins;
+            const int64_t jw = u - g * jWins;
+            int64_t q0 = jw * Wb;
+            if (q0 > R2 - Wb) q0 = R2 - Wb;
+            const int64_t srcByte = g * R * C + q0 * 2;
+            LocalTensor<uint8_t> in = inputQ_.AllocTensor<uint8_t>();
+            DataCopyExtParams lp{static_cast<uint16_t>(C), static_cast<uint32_t>(Wb * 2),
+                                 static_cast<uint32_t>(R - 2 * Wb), 0, 0};
+            DataCopyPadExtParams<uint8_t> padIn{false, 0, 0, 0};
+            DataCopyPad(in, x_[srcByte], lp, padIn);
+            inputQ_.EnQue(in);
+            in = inputQ_.DeQue<uint8_t>();
+            LocalTensor<uint8_t> out = q_.AllocTensor<uint8_t>();
+            {
+                ConfusionTransposeTiling ct;
+                ct.param0 = 16;                         // 32B / sizeof(uint16_t)
+                ct.param1 = static_cast<uint32_t>(C);
+                ct.param2 = static_cast<uint32_t>(Wb);
+                ct.param3 = static_cast<uint32_t>(C / 16);
+                ct.param4 = static_cast<uint32_t>(C);
+                ct.param5 = static_cast<uint32_t>(Wb / 16);
+                Transpose(out.ReinterpretCast<uint16_t>(), in.ReinterpretCast<uint16_t>(),
+                          dummyTmp, TransposeType::TRANSPOSE_ND2ND_ONLY, ct);
+            }
+            LocalTensor<uint16_t> t = out.ReinterpretCast<uint16_t>();
+            for (int64_t t0 = 0; t0 < Wb; t0 += qmax) {
+                int64_t q = Wb - t0;
+                if (q > qmax) q = qmax;
+                const int64_t n = q * C;                 // u16 elements
+                const int64_t pairs = n / 2;
+                LocalTensor<uint16_t> src = t[t0 * C];
+                Gather(eBuf, src, evenOff, 0, static_cast<uint32_t>(pairs));
+                Gather(oBuf, src, oddOff, 0, static_cast<uint32_t>(pairs));
+                And(lowBuf, eBuf, lowMask, static_cast<int32_t>(pairs));
+                And(highBuf, oBuf, highMask, static_cast<int32_t>(pairs));
+                ShiftRight(eBuf, eBuf, static_cast<uint16_t>(8), static_cast<int32_t>(pairs));
+                Or(highBuf, highBuf, eBuf, static_cast<int32_t>(pairs));
+                And(oBuf, oBuf, lowMask, static_cast<int32_t>(pairs));
+                ShiftLeft(oBuf, oBuf, static_cast<uint16_t>(8), static_cast<int32_t>(pairs));
+                Or(lowBuf, lowBuf, oBuf, static_cast<int32_t>(pairs));
+                PipeBarrier<PIPE_V>();
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+                const int64_t row0 = q0 + t0;            // u16 row index (source row pair)
+                const int64_t outBase = g * R * C + 2 * row0 * C;
+                DataCopyExtParams spLow{static_cast<uint16_t>(q), static_cast<uint32_t>(C), 0,
+                                        static_cast<uint32_t>(C), 0};
+                DataCopyPad(y_[outBase], lowBuf.ReinterpretCast<uint8_t>(), spLow);
+                DataCopyExtParams spHigh{static_cast<uint16_t>(q), static_cast<uint32_t>(C), 0,
+                                         static_cast<uint32_t>(C), 0};
+                DataCopyPad(y_[outBase + C], highBuf.ReinterpretCast<uint8_t>(), spHigh);
+                SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+                WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+            }
+            q_.FreeTensor(out);
+            inputQ_.FreeTensor(in);
+        }
+    }
+
+    // T[k] = (k % period) * initStep + (k / period) * stepPer, k < count.
+    // The first `period` entries come from Arange; the rest is a doubling
+    // copy-add, so a full byte-offset table costs log2(count/period)
+    // vector instructions instead of a per-element scalar loop.
+    __aicore__ inline void BuildEngineTable(LocalTensor<int32_t> tb, int64_t count,
+                                            int64_t period, int64_t initStep, int64_t stepPer)
+    {
+        Arange(tb, 0, static_cast<int32_t>(initStep), static_cast<int32_t>(period));
+        int64_t c = period;
+        while (c < count) {
+            int64_t n = (count - c) < c ? (count - c) : c;
+            Adds(tb[c], tb, static_cast<int32_t>((c / period) * stepPer), static_cast<int32_t>(n));
+            c += n;
+        }
+        PipeBarrier<PIPE_V>();
+    }
+
+    // Variant A: aligned inner-swap transpose. One 32B-aligned burst loads R
+    // source rows, Gather re-packs them into (row-length) 32B output chunks and
+    // a single strided DataCopy writes them into all output rows.
+    __aicore__ inline void ProcessEngineA()
+    {
+        const int64_t esz = elemBytes_;
+        const int64_t R = engR_;
+        const int64_t rows = engRows_;
+        const int64_t cols = engCols_;
+        const int64_t count = engCount_;
+        const int64_t tpr = cols / R;
+        LocalTensor<uint32_t> tab = indexBuf_.Get<uint32_t>();
+        BuildEngineTable(tab.ReinterpretCast<int32_t>(), count, R, rows * esz, esz);
+        const int64_t gapBlocks = (cols * esz - 64) / 32;
+        for (int64_t b = (int64_t)GetBlockIdx(); b < engBlocks_; b += (int64_t)GetBlockNum()) {
+            const int64_t g = b / tpr;
+            const int64_t i0 = (b - g * tpr) * R;
+            const int64_t srcByte = (g * cols * rows + i0 * rows) * esz;
+            LocalTensor<uint8_t> in = inputQ_.AllocTensor<uint8_t>();
+            DataCopy(in, x_[srcByte], static_cast<uint32_t>(count * esz));
+            inputQ_.EnQue(in);
+            in = inputQ_.DeQue<uint8_t>();
+            LocalTensor<uint8_t> out = q_.AllocTensor<uint8_t>();
+            if (esz == 4) {
+                Gather(out.ReinterpretCast<uint32_t>(), in.ReinterpretCast<uint32_t>(),
+                       tab, 0, static_cast<uint32_t>(count));
+            } else {
+                Gather(out.ReinterpretCast<uint16_t>(), in.ReinterpretCast<uint16_t>(),
+                       tab, 0, static_cast<uint32_t>(count));
+            }
+            q_.EnQue(out);
+            out = q_.DeQue<uint8_t>();
+            DataCopyParams sp{static_cast<uint16_t>(rows), 2, 0, static_cast<uint16_t>(gapBlocks)};
+            const int64_t dstByte = (g * rows * cols + i0) * esz;
+            DataCopy(y_[dstByte], out, sp);
+            PipeBarrier<PIPE_MTE3>();
+            q_.FreeTensor(out);
+            inputQ_.FreeTensor(in);
+        }
+    }
+
+    // Variant B: odd output rows (e.g. 127x129, 1023x1025 f32). A column block
+    // of R source columns x all source rows is pad-loaded with one strided
+    // byte-granular DataCopyPad (32B blocks land aligned in UB), Gather flips
+    // it into R complete contiguous output rows, and one unaligned DataCopyPad
+    // writes the whole merged run. Byte-granular dstStride is what plain
+    // 32B-granular strided copies cannot express on odd shapes.
+    __aicore__ inline void ProcessEngineB()
+    {
+        const int64_t esz = elemBytes_;
+        const int64_t R = engR_;
+        const int64_t rows = engRows_;   // output rows = source columns
+        const int64_t cols = engCols_;   // output row length = source rows
+        LocalTensor<uint32_t> tab = indexBuf_.Get<uint32_t>();
+        const int64_t count = engCount_;
+        {
+            // T[k] = (k % cols) * 32 + (k / cols) * esz for an odd `cols` period:
+            // row-wise table builds would start on unaligned UB addresses, so
+            // compute the whole table vectorially with a magic reciprocal
+            // (exact because count = cols * R and k < count).
+            LocalTensor<uint32_t> kvec = tab[count];
+            const int32_t m = static_cast<int32_t>(((1LL << 26) + cols - 1) / cols);
+            Arange(kvec.ReinterpretCast<int32_t>(), 0, 1, static_cast<int32_t>(count));
+            Muls(tab.ReinterpretCast<int32_t>(), kvec.ReinterpretCast<int32_t>(), m, static_cast<int32_t>(count));
+            ShiftRight(tab.ReinterpretCast<int32_t>(), tab.ReinterpretCast<int32_t>(),
+                       static_cast<int32_t>(26), static_cast<int32_t>(count));
+            Muls(tab.ReinterpretCast<int32_t>(), tab.ReinterpretCast<int32_t>(),
+                 static_cast<int32_t>(esz - 32 * cols), static_cast<int32_t>(count));
+            Muls(kvec.ReinterpretCast<int32_t>(), kvec.ReinterpretCast<int32_t>(),
+                 static_cast<int32_t>(32), static_cast<int32_t>(count));
+            Add(kvec.ReinterpretCast<int32_t>(), kvec.ReinterpretCast<int32_t>(),
+                tab.ReinterpretCast<int32_t>(), static_cast<int32_t>(count));
+            DataCopy(tab, kvec, static_cast<uint32_t>(count));
+            PipeBarrier<PIPE_ALL>();
+        }
+        const int64_t chunk = engChunkB_;
+        const int64_t nBlocks = engBlocks_;
+        const int64_t step = (int64_t)GetBlockNum() * chunk;
+        for (int64_t b0 = (int64_t)GetBlockIdx() * chunk; b0 < nBlocks; b0 += step) {
+            for (int64_t t = 0; t < chunk && b0 + t < nBlocks; ++t) {
+                const int64_t j0 = (b0 + t) * R;
+                int64_t rt = rows - j0;
+                if (rt > R) rt = R;
+                const int64_t count = cols * rt;
+                LocalTensor<uint8_t> in = inputQ_.AllocTensor<uint8_t>();
+                DataCopyExtParams lp{static_cast<uint16_t>(cols), static_cast<uint32_t>(R * esz),
+                                     static_cast<uint32_t>((rows - R) * esz), 0, 0};
+                DataCopyPadExtParams<uint8_t> pad{false, 0, 0, 0};
+                DataCopyPad(in, x_[j0 * esz], lp, pad);
+                inputQ_.EnQue(in);
+                in = inputQ_.DeQue<uint8_t>();
+                LocalTensor<uint8_t> out = q_.AllocTensor<uint8_t>();
+                if (esz == 4) {
+                    Gather(out.ReinterpretCast<uint32_t>(), in.ReinterpretCast<uint32_t>(),
+                           tab, 0, static_cast<uint32_t>(count));
+                } else {
+                    Gather(out.ReinterpretCast<uint16_t>(), in.ReinterpretCast<uint16_t>(),
+                           tab, 0, static_cast<uint32_t>(count));
+                }
+                q_.EnQue(out);
+                out = q_.DeQue<uint8_t>();
+                DataCopyExtParams sp{1, static_cast<uint32_t>(count * esz), 0, 0, 0};
+                DataCopyPad(y_[j0 * cols * esz], out, sp);
+                PipeBarrier<PIPE_MTE3>();
+                q_.FreeTensor(out);
+                inputQ_.FreeTensor(in);
+            }
+        }
+    }
+
+    // Variant C: 1-byte dtype inner swap with even inner dims. Bytes are
+    // transposed in u16-pair space (a column pair of the byte matrix becomes a
+    // u16 element), then every transposed u16 row pair is de-interleaved back
+    // into two byte rows with mask/gather/shift/merge, staged into the exact
+    // output image of one group and stored as a single aligned burst.
+    __aicore__ inline void ProcessEngineC()
+    {
+        const int64_t rows = engRows_;      // output rows (source row length)
+        const int64_t cols = engCols_;      // output row length (source rows)
+        const int64_t count = engCount_;    // u16 elements per block = 32 * rows/2?? (see Init)
+        const int64_t half = count / 2;     // merged words per block = 16 * rows/2
+        const int64_t jRows = rows / 2;     // u16 output rows per i-block
+        const int64_t blocksPerGroup = cols / engR_;
+        LocalTensor<uint32_t> tab = indexBuf_.Get<uint32_t>();
+        LocalTensor<uint32_t> etab = tab[count];
+        LocalTensor<uint32_t> otab = tab[count + half];
+        BuildEngineTable(tab.ReinterpretCast<int32_t>(), count, engR_, rows, 2);
+        BuildEngineTable(etab.ReinterpretCast<int32_t>(), half, engR_ / 2, 4, engR_ * 2);
+        Adds(otab.ReinterpretCast<int32_t>(), etab.ReinterpretCast<int32_t>(), 2, static_cast<int32_t>(half));
+        PipeBarrier<PIPE_V>();
+        LocalTensor<uint8_t> mergeBuf = engMerge_.Get<uint8_t>();
+        LocalTensor<uint16_t> aval = mergeBuf.ReinterpretCast<uint16_t>();
+        LocalTensor<uint16_t> t1 = aval[count];
+        LocalTensor<uint16_t> t2 = aval[count + half];
+        LocalTensor<uint16_t> msk = aval[count + count];
+        Duplicate(msk, (uint16_t)0x00ff, static_cast<int32_t>(count));
+        PipeBarrier<PIPE_V>();
+        // merged row = engR_ bytes -> engR_/2 words = 32B; output row stride 2*cols
+        DataCopyParams cp{static_cast<uint16_t>(jRows), 2, 0, static_cast<uint16_t>(2 * cols / 32 - 2)};
+        for (int64_t b = (int64_t)GetBlockIdx(); b < engBlocks_; b += (int64_t)GetBlockNum()) {
+            const int64_t g = b / blocksPerGroup;
+            const int64_t i0 = (b - g * blocksPerGroup) * engR_;
+            const int64_t gbase = g * rows * cols;
+            LocalTensor<uint8_t> in = inputQ_.AllocTensor<uint8_t>();
+            DataCopy(in, x_[gbase + i0 * rows], static_cast<uint32_t>(count * 2));
+            inputQ_.EnQue(in);
+            in = inputQ_.DeQue<uint8_t>();
+            LocalTensor<uint8_t> out = q_.AllocTensor<uint8_t>();
+            Gather(out.ReinterpretCast<uint16_t>(), in.ReinterpretCast<uint16_t>(),
+                   tab, 0, static_cast<uint32_t>(count));
+            q_.EnQue(out);
+            out = q_.DeQue<uint8_t>();
+            LocalTensor<uint16_t> o16 = out.ReinterpretCast<uint16_t>();
+            And(aval, o16, msk, static_cast<int32_t>(count));
+            ShiftRight(o16, o16, (uint16_t)8, static_cast<uint32_t>(count));
+            // even output rows (2jj) from low bytes
+            Gather(t1, aval, etab, 0, static_cast<uint32_t>(half));
+            Gather(t2, aval, otab, 0, static_cast<uint32_t>(half));
+            ShiftLeft(t2, t2, (uint16_t)8, static_cast<uint32_t>(half));
+            Or(t1, t1, t2, static_cast<uint32_t>(half));
+            PipeBarrier<PIPE_V>();
+            DataCopy(y16_[(gbase + i0) / 2], t1, cp);
+            PipeBarrier<PIPE_MTE3>();
+            // odd output rows (2jj+1) from high bytes
+            Gather(t1, o16, etab, 0, static_cast<uint32_t>(half));
+            Gather(t2, o16, otab, 0, static_cast<uint32_t>(half));
+            ShiftLeft(t2, t2, (uint16_t)8, static_cast<uint32_t>(half));
+            Or(t1, t1, t2, static_cast<uint32_t>(half));
+            PipeBarrier<PIPE_V>();
+            DataCopy(y16_[(gbase + cols + i0) / 2], t1, cp);
+            PipeBarrier<PIPE_MTE3>();
+            q_.FreeTensor(out);
+            inputQ_.FreeTensor(in);
+        }
+    }
+
+    __aicore__ inline void ProcessContiguousRuns()
+    {
+        int64_t start = (int64_t)GetBlockIdx() * blockFactor_;
+        int64_t count = total_ - start;
+        if (count > blockFactor_) count = blockFactor_;
+        if (count <= 0) return;
+
+        for (int64_t off = 0; off < count; off += ubFactor_) {
+            int64_t n = count - off;
+            if (n > ubFactor_) n = ubFactor_;
+            int64_t coord[16] = {};
+            int64_t src = 0;
+            InitOutputCursor(start + off, coord, src);
+            LocalTensor<uint8_t> buf = inputQ_.AllocTensor<uint8_t>();
+            int64_t filled = 0;
+            while (filled < n) {
+                // A worker may start in the middle of an output row. Only the
+                // suffix of this row is contiguous in the source tensor.
+                int64_t run = mappedDims_[rank_ - 1] - coord[rank_ - 1];
+                if (run > n - filled) run = n - filled;
+                int64_t srcByte = src * elemBytes_;
+                uint32_t bytes = static_cast<uint32_t>(run * elemBytes_);
+                int64_t dstByte = filled * elemBytes_;
+                bool copiedRows = false;
+                if (rank_ > 1 && coord[rank_ - 1] == 0 && run == mappedDims_[rank_ - 1] &&
+                    (n - filled) >= run && (bytes & 31) == 0 && (srcByte & 31) == 0 && (dstByte & 31) == 0) {
+                    // Gather consecutive output rows with one strided GM burst.
+                    // Their GM addresses may be far apart, while UB rows remain packed.
+                    int64_t rows = (n - filled) / run;
+                    int64_t rowsLeft = mappedDims_[rank_ - 2] - coord[rank_ - 2];
+                    if (rows > rowsLeft) rows = rowsLeft;
+                    if (rows > 4095) rows = 4095;
+                    int64_t rowStride = mappedStrides_[rank_ - 2];
+                    int64_t gapBytes = (rowStride - run) * elemBytes_;
+                    if (rows > 1 && gapBytes >= 0 && (gapBytes & 31) == 0 && gapBytes / 32 <= UINT16_MAX &&
+                        bytes / 32 <= UINT16_MAX) {
+                        LocalTensor<uint8_t> dst = buf[dstByte];
+                        DataCopyParams p{static_cast<uint16_t>(rows), static_cast<uint16_t>(bytes / 32),
+                                         static_cast<uint16_t>(gapBytes / 32), 0};
+                        DataCopy(dst, x_[srcByte], p);
+                        for (int64_t r = 0; r < rows; ++r) AdvanceContiguousRun(coord, src, run);
+                        filled += rows * run;
+                        copiedRows = true;
+                    }
+                }
+                if (copiedRows) continue;
+                if ((bytes & 31) == 0 && (srcByte & 31) == 0 && (dstByte & 31) == 0) {
+                    LocalTensor<uint8_t> dst = buf[dstByte];
+                    DataCopy(dst, x_[srcByte], bytes);
+                } else {
+                    // DataCopyPad rounds short/unaligned bursts to its transfer
+                    // granularity. Such bursts can overlap the next segment in
+                    // UB, so copy only those boundary elements scalarly.
+                    for (int64_t i = 0; i < run; ++i) {
+                        CopyScalarToUb(buf, filled + i, src);
+                        AdvanceOutputCursor(coord, src);
+                    }
+                    filled += run;
+                    continue;
+                }
+                AdvanceContiguousRun(coord, src, run);
+                filled += run;
+            }
+            // Multiple GM-to-UB bursts fill this tile. Make them visible before
+            // the UB-to-GM store reads the same local buffer.
+            PipeBarrier<PIPE_MTE2>();
+            inputQ_.EnQue(buf);
+            buf = inputQ_.DeQue<uint8_t>();
+            LocalTensor<uint8_t> out = q_.AllocTensor<uint8_t>();
+            // CANN 9.1 exposes the five-argument vector Copy API on 910B.
+            // Copy full 256-byte vectors and mask only the final partial vector.
+            const uint32_t totalBytes = static_cast<uint32_t>(n * elemBytes_);
+            const uint32_t totalWords = totalBytes / sizeof(uint32_t);
+            LocalTensor<uint32_t> outWords = out.ReinterpretCast<uint32_t>();
+            LocalTensor<uint32_t> inWords = buf.ReinterpretCast<uint32_t>();
+            CopyRepeatParams copyParams{1, 1, 8, 8};
+            uint32_t copiedWords = 0;
+            uint32_t fullRepeats = totalWords / 64;
+            while (fullRepeats > 0) {
+                uint8_t repeats = static_cast<uint8_t>(fullRepeats > 255 ? 255 : fullRepeats);
+                Copy(outWords[copiedWords], inWords[copiedWords], uint64_t(64), repeats, copyParams);
+                uint32_t copied = static_cast<uint32_t>(repeats) * 64;
+                copiedWords += copied;
+                fullRepeats -= repeats;
+            }
+            if (copiedWords < totalWords) {
+                Copy(outWords[copiedWords], inWords[copiedWords], uint64_t(totalWords - copiedWords), 1, copyParams);
+            }
+            uint32_t copiedBytes = totalWords * sizeof(uint32_t);
+            if (copiedBytes < totalBytes) {
+                // Vector Copy requires a 32-byte-aligned UB base address.
+                // Round the base down to a 32-byte word boundary and copy the
+                // final partial 32-bit lane from there; the GM store stays exact.
+                const uint32_t alignedBase = totalWords & ~7U;
+                const uint32_t tailWords = totalWords - alignedBase + 1U;
+                Copy(outWords[alignedBase], inWords[alignedBase], uint64_t(tailWords), 1, copyParams);
+            }
+            PipeBarrier<PIPE_V>();
+            q_.EnQue(out);
+            out = q_.DeQue<uint8_t>();
+            CopyUbToOutput(start + off, n, out);
+            PipeBarrier<PIPE_MTE3>();
+            q_.FreeTensor(out);
+            inputQ_.FreeTensor(buf);
+        }
+    }
+
+    __aicore__ inline void CopyScalarToUb(LocalTensor<uint8_t>& buf, int64_t index, int64_t src)
+    {
+        if (elemBytes_ == 1) buf.SetValue(index, x_.GetValue(src));
+        else if (elemBytes_ == 2) buf.ReinterpretCast<uint16_t>().SetValue(index, x16_.GetValue(src));
+        else if (elemBytes_ == 4) buf.ReinterpretCast<uint32_t>().SetValue(index, x32_.GetValue(src));
+        else buf.ReinterpretCast<uint64_t>().SetValue(index, x64_.GetValue(src));
+    }
+
+    __aicore__ inline void CopyUbToOutput(int64_t startElem, int64_t elems, LocalTensor<uint8_t>& buf)
+    {
+        int64_t bytes = elems * elemBytes_;
+        int64_t offset = startElem * elemBytes_;
+        if ((bytes & 31) == 0) DataCopy(y_[offset], buf, static_cast<uint32_t>(bytes));
+        else {
+            DataCopyExtParams p = {1, static_cast<uint32_t>(bytes), 0, 0, 0};
+            DataCopyPad(y_[offset], buf, p);
+        }
+    }
+
+    __aicore__ inline void ProcessRowBlocks()
+    {
+        LocalTensor<uint8_t> buf = rowBuf_.Get<uint8_t>();
+        int64_t coord[16] = {};
+        int64_t src = 0;
+        const int64_t step = (int64_t)GetBlockNum();
+        for (int64_t g = (int64_t)GetBlockIdx(); g < rowGroupCount_; g += step) {
+            InitOutputCursor(g * rowGroupElems_, coord, src);
+            if (rowGapBytes_ == 0) {
+                DataCopy(buf, x_[src * elemBytes_], static_cast<uint32_t>(rowGroupBytes_));
+            } else {
+                DataCopyParams pin{static_cast<uint16_t>(rowRows_),
+                                      static_cast<uint16_t>(rowRunBytes_ / 32),
+                                      static_cast<uint16_t>(rowGapBytes_ / 32), 0};
+                DataCopy(buf, x_[src * elemBytes_], pin);
+            }
+            SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            DataCopy(y_[g * rowGroupBytes_], buf, static_cast<uint32_t>(rowGroupBytes_));
+            if (g + step < rowGroupCount_) {
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+                WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+            }
+        }
+    }
+
+    __aicore__ inline void ProcessF16Tiles()
+    {
+        LocalTensor<half> src = f16Src_.Get<half>();
+        LocalTensor<half> dst = f16Dst_.Get<half>();
+        LocalTensor<uint8_t> srcB = src.ReinterpretCast<uint8_t>();
+        LocalTensor<uint8_t> dstB = dst.ReinterpretCast<uint8_t>();
+        const uint64_t sbase = (uint64_t)src.GetPhyAddr();
+        const uint64_t dbase = (uint64_t)dst.GetPhyAddr();
+        const int64_t step = (int64_t)GetBlockNum();
+        for (int64_t b = (int64_t)GetBlockIdx(); b < f16Batches_; b += step) {
+            DataCopy(srcB, x_[b * f16BatchElems_ * 2], static_cast<uint32_t>(f16BatchBytes_));
+            SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            for (int64_t r0 = 0; r0 < f16Cols_; r0 += 16) {
+                for (int64_t c0 = 0; c0 < f16Rows_; c0 += 16) {
+                    uint64_t sl[16], dl[16];
+                    for (int i = 0; i < 16; ++i) {
+                        sl[i] = sbase + (uint64_t)(((r0 + i) * f16Rows_ + c0) * 2);
+                        dl[i] = dbase + (uint64_t)(((c0 + i) * f16Cols_ + r0) * 2);
+                    }
+                    TransDataTo5HDParams p;
+                    p.repeatTimes = 1;
+                    p.srcRepStride = 0;
+                    p.dstRepStride = 0;
+                    TransDataTo5HD<uint16_t>(dl, sl, p);
+                }
+            }
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID1);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID1);
+            DataCopy(y_[b * f16BatchElems_ * 2], dstB, static_cast<uint32_t>(f16BatchBytes_));
+            if (b + step < f16Batches_) {
+                PipeBarrier<PIPE_ALL>();
+            }
+        }
+    }
+
+    __aicore__ inline void ProcessSmallGather()
+    {
+        int64_t start = (int64_t)GetBlockIdx() * blockFactor_;
+        int64_t count = total_ - start;
+        if (count > blockFactor_) count = blockFactor_;
+        if (count <= 0) return;
+
+        LocalTensor<uint8_t> workspace = smallBuf_.Get<uint8_t>();
+        LocalTensor<uint8_t> input = workspace;
+        LocalTensor<uint8_t> output = workspace[smallRegionBytes_];
+        LocalTensor<uint32_t> offsets = workspace[2 * smallRegionBytes_].ReinterpretCast<uint32_t>();
+        int64_t inputBytes = total_ * elemBytes_;
+        {
+            // One multi-byte burst descriptor is cheaper than a 32-byte-block
+            // DataCopy for tiny tensors, even when the length is aligned.
+            DataCopyExtParams p = {1, static_cast<uint32_t>(inputBytes), 0, 0, 0};
+            DataCopyPadExtParams<uint8_t> pad = {false, 0, 0, 0};
+            DataCopyPad(input, x_, p, pad);
+        }
+        int64_t coord[16] = {};
+        int64_t src = 0;
+        InitOutputCursor(start, coord, src);
+        if (contiguousRun_ > 1) {
+            // The output's last dimension is a contiguous source run. Walk the
+            // run starts (one rank update per run) and fill the run's offsets
+            // with a simple arithmetic sequence instead of advancing the full
+            // rank cursor for every element.
+            int64_t inRow = start % contiguousRun_;
+            int64_t filled = 0;
+            while (filled < count) {
+                int64_t len = contiguousRun_ - inRow;
+                if (len > count - filled) len = count - filled;
+                uint32_t off = static_cast<uint32_t>(src * elemBytes_);
+                int64_t idx = filled;
+                for (int64_t d = 0; d < len; ++d) {
+                    offsets.SetValue(idx++, off);
+                    off += static_cast<uint32_t>(elemBytes_);
+                }
+                filled += len;
+                AdvanceContiguousRun(coord, src, len);
+                inRow = 0;
+            }
+        } else {
+            for (int64_t i = 0; i < count; ++i) {
+                offsets.SetValue(i, static_cast<uint32_t>(src * elemBytes_));
+                AdvanceOutputCursor(coord, src);
+            }
+        }
+        // MTE2 (input DMA) and S (offset stores) must be visible to the V
+        // pipe before Gather reads them.
+        event_t evtMte2V = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+        event_t evtSV = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));
+        SetFlag<HardEvent::MTE2_V>(evtMte2V);
+        SetFlag<HardEvent::S_V>(evtSV);
+        WaitFlag<HardEvent::MTE2_V>(evtMte2V);
+        WaitFlag<HardEvent::S_V>(evtSV);
+
+        if (elemBytes_ == 2) {
+            Gather(output.ReinterpretCast<uint16_t>(), input.ReinterpretCast<uint16_t>(),
+                   offsets, 0, static_cast<uint32_t>(count));
+        } else {
+            Gather(output.ReinterpretCast<uint32_t>(), input.ReinterpretCast<uint32_t>(),
+                   offsets, 0, static_cast<uint32_t>(count));
+        }
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID1);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID1);
+        int64_t outputBytes = count * elemBytes_;
+        int64_t outputOffset = start * elemBytes_;
+        {
+            DataCopyExtParams p = {1, static_cast<uint32_t>(outputBytes), 0, 0, 0};
+            DataCopyPad(y_[outputOffset], output, p);
+        }
+    }
+
+    __aicore__ inline void InitOutputCursor(int64_t outLinear, int64_t* coord, int64_t& src)
+    {
+        int64_t t = outLinear;
+        src = 0;
+        for (int i = rank_ - 1; i >= 0; --i) {
+            coord[i] = t % mappedDims_[i];
+            t /= mappedDims_[i];
+            src += coord[i] * mappedStrides_[i];
+        }
+    }
+
+    __aicore__ inline void AdvanceOutputCursor(int64_t* coord, int64_t& src)
+    {
+        for (int i = rank_ - 1; i >= 0; --i) {
+            ++coord[i];
+            if (coord[i] < mappedDims_[i]) {
+                src += mappedStrides_[i];
+                return;
+            }
+            coord[i] = 0;
+            src -= (mappedDims_[i] - 1) * mappedStrides_[i];
+        }
+    }
+
+    // Skip a whole contiguous output run in O(rank) instead of advancing one
+    // output element at a time. This keeps cursor arithmetic out of the hot
+    // per-element loop on large row-contiguous permutations.
+    __aicore__ inline void AdvanceContiguousRun(int64_t* coord, int64_t& src, int64_t run)
+    {
+        int last = rank_ - 1;
+        coord[last] += run;
+        src += run;
+        if (coord[last] < mappedDims_[last]) return;
+        coord[last] = 0;
+        src -= mappedDims_[last] * mappedStrides_[last];
+        for (int i = last - 1; i >= 0; --i) {
+            ++coord[i];
+            src += mappedStrides_[i];
+            if (coord[i] < mappedDims_[i]) return;
+            coord[i] = 0;
+            src -= mappedDims_[i] * mappedStrides_[i];
+        }
+    }
+
+    TPipe pipe_;
+    TQue<QuePosition::VECIN, 8> inputQ_;
+    TQue<QuePosition::VECOUT, 8> q_;
+    TBuf<QuePosition::VECCALC> indexBuf_;
+    // Dedicated lean scratch for the tiny 2/4-byte gather path: one allocation
+    // holds input, output and offsets, avoiding TQue setup/events per launch.
+    TBuf<QuePosition::VECCALC> smallBuf_;
+    TBuf<QuePosition::VECCALC> rowBuf_;
+    TBuf<QuePosition::VECCALC> f16Src_, f16Dst_;
+    TBuf<QuePosition::VECCALC> i8Scratch_;
+    GlobalTensor<uint8_t> x_, y_;
+    GlobalTensor<uint16_t> y16_;
+    GlobalTensor<uint16_t> x16_;
+    GlobalTensor<uint32_t> x32_;
+    GlobalTensor<uint64_t> x64_;
+    int64_t total_ = 0, blockFactor_ = 0, ubFactor_ = 0, transposeUbFactor_ = 0;
+    int64_t rank_ = 0, elemBytes_ = 1, contiguousRun_ = 1, transposeTileRows_ = 0;
+    int64_t smallRegionBytes_ = 0;
+    bool transposeTileEligible_ = false, transposeDoubleBuffer_ = false, smallGatherOnly_ = false;
+    bool rowBlockEligible_ = false;
+    bool copyMode_ = false;
+    int64_t rowRows_ = 0, rowRunBytes_ = 0, rowGapBytes_ = 0, rowGroupElems_ = 0, rowGroupBytes_ = 0, rowGroupCount_ = 0;
+    bool f16TileEligible_ = false;
+    int64_t f16Rows_ = 0, f16Cols_ = 0, f16BatchElems_ = 0, f16BatchBytes_ = 0, f16Batches_ = 0;
+    // engine state (host selects engCandidateHost_ via engineMode)
+    bool engCandidateHost_ = false;
+    int64_t engMode_ = 0, engR_ = 0, engCount_ = 0, engRows_ = 0, engCols_ = 0, engGroups_ = 0;
+    int64_t engBlocks_ = 0, engChunkB_ = 1, engTableBytes_ = 0;
+    int64_t dHb_ = 0, dWb_ = 0;      // engine-D window size (from host tiling)
+    static constexpr int64_t kEngineCap = 9000;
+    static constexpr int64_t kEngineStgCap = 24576;
+    TBuf<QuePosition::VECCALC> engMerge_, engStg_;
+    int64_t mappedDims_[16] = {}, mappedStrides_[16] = {};
+};
+
+// Tiny path: total <= 512, 2/4-byte dtype.  The host has already expanded the
+// permutation into a byte-offset table.  This class deliberately does the
+// minimum possible work: one compact tiling read, one input burst, one offset
+// table burst, one Gather, one output burst.  No rank cursor, no transpose
+// eligibility, no TQue events.
+class ConfusionTransposeDTiny {
+public:
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR y, GM_ADDR tilingGm,
+                                const ConfusionTransposeDTinyHeader* td)
+    {
+        tilingGm_ = tilingGm;
+        total_ = td->totalNum;
+        elemBytes_ = td->elemBytes;
+        ubBase_ = td->ubBase;
+        tableOff_ = sizeof(ConfusionTransposeDTinyHeader);
+        x_.SetGlobalBuffer((__gm__ uint8_t*)x, total_ * elemBytes_);
+        y_.SetGlobalBuffer((__gm__ uint8_t*)y, total_ * elemBytes_);
+        if (total_ == 1) {
+            // One element: a scalar GM read + write is cheaper than setting up
+            // a UB tile, three DMA descriptors and two events.
+            if (elemBytes_ == 2) {
+                x16_.SetGlobalBuffer((__gm__ uint16_t*)x, 1);
+                y16_.SetGlobalBuffer((__gm__ uint16_t*)y, 1);
+            } else {
+                x32_.SetGlobalBuffer((__gm__ uint32_t*)x, 1);
+                y32_.SetGlobalBuffer((__gm__ uint32_t*)y, 1);
+            }
+            return;
+        }
+        regionBytes_ = ((total_ * elemBytes_ + 31) / 32) * 32;
+        offsetBytes_ = ((total_ * (int64_t)sizeof(uint32_t) + 31) / 32) * 32;
+    }
+
+    __aicore__ inline void Process()
+    {
+        if (total_ == 0) return;
+        if (total_ == 1) {
+            if (elemBytes_ == 2) {
+                const uint16_t v = x16_.GetValue(0);
+                y16_.SetValue(0, v);
+            } else {
+                const uint32_t v = x32_.GetValue(0);
+                y32_.SetValue(0, v);
+            }
+            return;
+        }
+        LocalTensor<uint8_t> workspace(TPosition::VECCALC, static_cast<uint32_t>(ubBase_), 2 * regionBytes_ + offsetBytes_);
+        LocalTensor<uint8_t> input = workspace;
+        LocalTensor<uint8_t> output = workspace[regionBytes_];
+        LocalTensor<uint32_t> offsets = workspace[2 * regionBytes_].ReinterpretCast<uint32_t>();
+
+        DataCopyExtParams pin = {1, static_cast<uint32_t>(total_ * elemBytes_), 0, 0, 0};
+        DataCopyPadExtParams<uint8_t> padIn = {false, 0, 0, 0};
+        DataCopyPad(input, x_, pin, padIn);
+
+        GlobalTensor<uint32_t> table;
+        table.SetGlobalBuffer((__gm__ uint32_t*)(tilingGm_ + tableOff_), total_);
+        DataCopyExtParams pt = {1, static_cast<uint32_t>(total_ * sizeof(uint32_t)), 0, 0, 0};
+        DataCopyPadExtParams<uint32_t> padT = {false, 0, 0, 0};
+        DataCopyPad(offsets, table, pt, padT);
+
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+
+        if (elemBytes_ == 1) {
+            // 1-byte tiny: Gather has no uint8 form, so use a short scalar
+            // permutation in UB.  The input/offset table are already there.
+            for (int64_t i = 0; i < total_; ++i) {
+                const uint32_t off = offsets.GetValue(i);
+                output.SetValue(i, input.GetValue(off));
+            }
+            PipeBarrier<PIPE_ALL>();
+            DataCopyExtParams pout = {1, static_cast<uint32_t>(total_ * elemBytes_), 0, 0, 0};
+            DataCopyPad(y_, output, pout);
+            return;
+        }
+        if (elemBytes_ == 2) {
+            Gather(output.ReinterpretCast<uint16_t>(), input.ReinterpretCast<uint16_t>(),
+                   offsets, 0, static_cast<uint32_t>(total_));
+        } else {
+            Gather(output.ReinterpretCast<uint32_t>(), input.ReinterpretCast<uint32_t>(),
+                   offsets, 0, static_cast<uint32_t>(total_));
+        }
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID1);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID1);
+
+        DataCopyExtParams pout = {1, static_cast<uint32_t>(total_ * elemBytes_), 0, 0, 0};
+        DataCopyPad(y_, output, pout);
+    }
+
+private:
+    GlobalTensor<uint8_t> x_, y_;
+    GlobalTensor<uint16_t> x16_, y16_;
+    GlobalTensor<uint32_t> x32_, y32_;
+    GM_ADDR tilingGm_ = nullptr;
+    int64_t total_ = 0, elemBytes_ = 4, regionBytes_ = 0, offsetBytes_ = 0, ubBase_ = 64 * 1024;
+    uint64_t tableOff_ = 0;
+};
+}
+#endif

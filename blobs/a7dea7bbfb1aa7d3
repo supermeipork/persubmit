@@ -1,0 +1,589 @@
+/*!
+ * \file pad_v3_grad.h
+ * \brief PadV3Grad 算子 kernel 实现
+ *
+ * 语义（与 samples/reference.py 完全一致）：
+ *   x 是「已 pad」的输入，shape = P[]；输出 y 的 shape = W[]，W[d] = P[d] - front[d] - back[d]。
+ *   令 f_d(j) 为 reference 里的 _pad_index(W[d], front[d], back[d], mode)，其自变量 j 是
+ *   padded 坐标（对应 x 坐标 j + front[d]）。则
+ *
+ *       y[c] = sum_{ (s_0..s_{n-1}) : f_d(s_d - front[d]) = c_d } x[s_0..s_{n-1}]
+ *
+ *   等价写法（本 kernel 用的形式）：
+ *       y[c] = x[c + front]                        // 恒等项，永远存在
+ *            + sum_{j in 前端 pad 区 / 后端 pad 区}  x[f(j)]   // 只有越界区才有额外项
+ *   因为对 j in [0, W) 有 f(j) = j（所有 mode 都是），恒等项覆盖全部输出元素；
+ *   额外项只来自 j in [-front, 0) 与 j in [W, W+back) 这两段「pad 区」。
+ *
+ * 实现结构（纯 DMA，无逐元素标量搬运）：
+ *   pass1（每核自己的行区间 [r0,r1)）：
+ *     core  —— 一次多 burst DataCopyPad 把连续的 nr 行恒等块搬进 UB 再搬出 y
+ *              （blockLen = W_last*sizeof(T)，GM 侧 stride = (P_last-W_last)*sizeof(T)）；
+ *     strip —— 对每个 pad 区 j（个数 = front+back，很小），把 y 的第 f(j) 列和 x 的第 j+front 列
+ *              各做一次「单元素 × nr 行」的多 burst 搬迁（UB 侧落在 32B slot 上，天然对齐），
+ *              在 UB 里向量 Add 后写回。
+ *   pass2：外层维（0..n-2）的 pad 区额外项 —— 只有边界行才有，逐行做 core/strip 的
+ *          read-modify-write（同样全是多 burst DMA）。行数 = 少量，不影响大 case。
+ *
+ * 关键约束（910B）：
+ *   - UB 落点 32 字节对齐；DataCopyPad 允许 blockLen / GM 偏移非对齐，UB 侧按 32B slot 排布；
+ *   - 向量指令的操作数基址必须 32B 对齐，所以所有向量 Add 都作用在整块 32B slot 上；
+ *   - 每个输出行只归一个核写，无跨核依赖、无原子。
+ */
+
+#ifndef PADV3GRAD_H
+#define PADV3GRAD_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "pad_v3_grad_tiling_data.h"
+#include "pad_v3_grad_tiling_key.h"
+
+namespace NsPadV3Grad {
+
+using namespace AscendC;
+
+constexpr int32_t MAX_DIMS = 8;
+constexpr int64_t UB_BUF_SIZE = 24 * 1024;   // 单块 UB 缓冲可用字节
+constexpr int64_t MAX_BC = 4095;             // DataCopyExtParams.blockCount 上限
+
+template <typename T>
+class PadV3Grad {
+public:
+    __aicore__ inline PadV3Grad() {};
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR paddings, GM_ADDR y, const PadV3GradTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline int64_t MapIdx(int64_t j, int64_t W, int32_t mode);
+    __aicore__ inline int64_t CoordOf(int64_t row, int32_t d);
+    __aicore__ inline void CopyCore(int64_t r0, int64_t r1, int64_t srcRow0, bool additive);
+    __aicore__ inline void StripPair(int64_t r0, int64_t r1, int64_t srcRow0, int64_t col, int64_t srccol);
+    __aicore__ inline void DoStrips(int64_t r0, int64_t r1, int64_t srcRow0);
+    __aicore__ inline void ProcessRange(int64_t r0, int64_t r1, int64_t srcRow0);
+    __aicore__ inline void AddExtraRow(int64_t row, int64_t srcRow);
+    __aicore__ inline void DoExtras(int64_t row);
+
+private:
+    TPipe pipe_;
+    TQue<QuePosition::VECIN, 4> inQue_;
+    TQue<QuePosition::VECOUT, 2> outQue_;
+
+    GlobalTensor<T> xGm_;
+    GlobalTensor<T> yGm_;
+
+    int32_t nd_ = 1;
+    int32_t mode_ = 2;
+    int64_t inShape_[MAX_DIMS] = {0};
+    int64_t outShape_[MAX_DIMS] = {0};
+    int64_t front_[MAX_DIMS] = {0};
+    int64_t back_[MAX_DIMS] = {0};
+    int64_t inRowStride_[MAX_DIMS] = {0};   // 以「行」为单位的 stride
+    int64_t outRowStride_[MAX_DIMS] = {0};
+    int64_t pLast_ = 1;      // 输入最后一维长度
+    int64_t wLast_ = 1;      // 输出最后一维长度
+    int64_t outRows_ = 1;    // 输出行数 = prod_{d<=nd-2} outShape[d]
+    int64_t loC_[MAX_DIMS] = {0};   // 有额外项的坐标区间 [loC, hiC]
+    int64_t hiC_[MAX_DIMS] = {-1};
+    int64_t coord_[MAX_DIMS] = {0};
+};
+
+template <typename T>
+__aicore__ inline int64_t PadV3Grad<T>::MapIdx(int64_t j, int64_t W, int32_t mode)
+{
+    // j: padded 坐标（与 reference._pad_index 的自变量一致，未加 front）
+    if (mode == 1) {                     // edge / replicate
+        if (j < 0) {
+            return 0;
+        }
+        if (j >= W) {
+            return W - 1;
+        }
+        return j;
+    }
+    if (W <= 1) {                        // reflect/symmetric/circular 且输出维长度为 1
+        return 0;
+    }
+    if (mode == 2) {                     // reflect, 周期 2(W-1)
+        int64_t q = 2 * (W - 1);
+        int64_t k = j % q;
+        if (k < 0) {
+            k += q;
+        }
+        return (k < W) ? k : (q - k);
+    }
+    if (mode == 3) {                     // symmetric, 周期 2W
+        int64_t q = 2 * W;
+        int64_t k = j % q;
+        if (k < 0) {
+            k += q;
+        }
+        return (k < W) ? k : (q - 1 - k);
+    }
+    if (mode == 4) {                     // circular
+        int64_t k = j % W;
+        if (k < 0) {
+            k += W;
+        }
+        return k;
+    }
+    return j;                            // constant：pad 区无贡献（调用方会跳过）
+}
+
+template <typename T>
+__aicore__ inline int64_t PadV3Grad<T>::CoordOf(int64_t row, int32_t d)
+{
+    return (row / outRowStride_[d]) % outShape_[d];
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::Init(GM_ADDR x, GM_ADDR paddings, GM_ADDR y,
+                                          const PadV3GradTilingData* tilingData)
+{
+    nd_ = static_cast<int32_t>(tilingData->nd);
+    if (nd_ < 1) {
+        nd_ = 1;
+    }
+    if (nd_ > MAX_DIMS) {
+        nd_ = MAX_DIMS;
+    }
+    mode_ = tilingData->modeCode;
+    for (int32_t i = 0; i < MAX_DIMS; ++i) {
+        inShape_[i] = (i < nd_) ? tilingData->inShape[i] : 0;
+        if (i < nd_ && inShape_[i] < 1) {
+            inShape_[i] = 1;
+        }
+    }
+
+    xGm_.SetGlobalBuffer((__gm__ T*)x);
+    yGm_.SetGlobalBuffer((__gm__ T*)y);
+
+    // 队列在这里就初始化好，后面的 paddings 上传和主循环共用
+    pipe_.InitBuffer(inQue_, 4, 24 * 1024);
+    pipe_.InitBuffer(outQue_, 2, 24 * 1024);
+
+    // ---- 读 paddings：直接 GM 标量读 ----
+    // v4/v5 用 DataCopyPad + 事件同步把 paddings 搬进 UB 再取标量，case1 仍然报
+    // ACL 161002（=把 y 写穿）。可能性最高的是 paddings 读回全 0 => outShape 退化成
+    // inShape => 往 y 里写 inShape 个元素。这里换成最笨但一定有效的 GM 标量读，
+    // 彻底去掉 DMA/事件/UB 这条链上的不确定性。
+    __gm__ int32_t* pad32 = (__gm__ int32_t*)paddings;
+    __gm__ int64_t* pad64 = (__gm__ int64_t*)paddings;
+
+    int32_t contig = tilingData->padContig;
+    for (int32_t d = 0; d < nd_; ++d) {
+        int64_t f = 0;
+        int64_t b = 0;
+        int32_t iF = (contig != 0) ? (2 * d) : d;
+        int32_t iB = (contig != 0) ? (2 * d + 1) : (nd_ + d);
+        if (tilingData->isPad64 != 0) {
+            f = pad64[iF];
+            b = pad64[iB];
+        } else {
+            f = static_cast<int64_t>(pad32[iF]);
+            b = static_cast<int64_t>(pad32[iB]);
+        }
+        front_[d] = f;
+        back_[d] = b;
+        outShape_[d] = inShape_[d] - f - b;
+        if (outShape_[d] < 0) {          // 非法/完全裁掉的维，按空张量处理
+            outShape_[d] = 0;
+        }
+    }
+    pLast_ = inShape_[nd_ - 1];
+    wLast_ = outShape_[nd_ - 1];
+    outRows_ = 1;
+    for (int32_t d = 0; d <= nd_ - 2; ++d) {
+        outRows_ *= outShape_[d];
+    }
+    if (wLast_ <= 0 || outRows_ <= 0) {
+        outRows_ = 0;                    // 空输出：一个元素都不写
+        return;
+    }
+    // 兜底：输出元素数不可能超过输入元素数（pads 非负时）。越界说明 paddings 读错，
+    // 直接按空张量处理，避免把 y 写穿触发 ACL 161002。
+    int64_t inNumel = 1;
+    for (int32_t d = 0; d < nd_; ++d) {
+        inNumel *= inShape_[d];
+    }
+    if (outRows_ * wLast_ > inNumel) {
+        outRows_ = 0;
+        return;
+    }
+    // 更强的兜底：tiling 里带了可信的 y 元素数上界时，超出就按空处理
+    int64_t yCap = tilingData->totalNum;
+    if (yCap > 1 && outRows_ * wLast_ > yCap) {
+        outRows_ = 0;
+        return;
+    }
+
+    // ---- 行跨度 ----
+    int64_t s = 1;
+    for (int32_t d = nd_ - 2; d >= 0; --d) {
+        inRowStride_[d] = s;
+        s *= inShape_[d];
+    }
+    s = 1;
+    for (int32_t d = nd_ - 2; d >= 0; --d) {
+        outRowStride_[d] = s;
+        s *= outShape_[d];
+    }
+    outRows_ = 1;
+    for (int32_t d = 0; d <= nd_ - 2; ++d) {
+        outRows_ *= outShape_[d];
+    }
+
+    // ---- 每个维「有额外项的坐标区间」----
+    for (int32_t d = 0; d < nd_; ++d) {
+        loC_[d] = outShape_[d];
+        hiC_[d] = -1;
+        if (mode_ == 0) {
+            continue;
+        }
+        int64_t W = outShape_[d];
+        int64_t F = front_[d];
+        int64_t B = back_[d];
+        int64_t lo = W;
+        int64_t hi = -1;
+        for (int64_t j = -F; j < 0; ++j) {
+            int64_t c = MapIdx(j, W, mode_);
+            if (c < lo) { lo = c; }
+            if (c > hi) { hi = c; }
+        }
+        for (int64_t j = W; j < W + B; ++j) {
+            int64_t c = MapIdx(j, W, mode_);
+            if (c < lo) { lo = c; }
+            if (c > hi) { hi = c; }
+        }
+        loC_[d] = lo;
+        hiC_[d] = hi;
+    }
+}
+
+/* 恒等块搬运：[r0,r1) 行，源行 = srcRow0 + (r - r0)。
+ * additive=false -> 直接写 y；true -> y += x（read-modify-write）。 */
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::CopyCore(int64_t r0, int64_t r1, int64_t srcRow0, bool additive)
+{
+    int64_t sz = static_cast<int64_t>(sizeof(T));
+    int64_t colBytes = wLast_ * sz;
+    int64_t slotElems = ((colBytes + 31) / 32) * 32 / sz;      // 32B slot 内的元素数
+    int64_t slotBytes = slotElems * sz;
+    int64_t maxRows = UB_BUF_SIZE / slotBytes;
+    if (maxRows < 1) {
+        maxRows = 1;
+    }
+    if (maxRows > MAX_BC) {
+        maxRows = MAX_BC;
+    }
+    DataCopyPadExtParams<T> ext = {false, 0, 0, 0};
+
+    if (colBytes <= UB_BUF_SIZE) {
+        for (int64_t rr = r0; rr < r1;) {
+            int64_t nr = r1 - rr;
+            if (nr > maxRows) {
+                nr = maxRows;
+            }
+            int64_t srow = srcRow0 + (rr - r0);
+            DataCopyExtParams pin = {static_cast<uint16_t>(nr), static_cast<uint32_t>(colBytes),
+                                     static_cast<uint32_t>((pLast_ - wLast_) * sz), 0, 0};
+            DataCopyExtParams pout = {static_cast<uint16_t>(nr), static_cast<uint32_t>(colBytes), 0, 0, 0};
+            LocalTensor<T> a = inQue_.AllocTensor<T>();
+            DataCopyPad(a, xGm_[srow * pLast_ + front_[nd_ - 1]], pin, ext);
+            LocalTensor<T> c = a;
+            if (additive) {
+                LocalTensor<T> b = inQue_.AllocTensor<T>();
+                DataCopyPad(b, yGm_[rr * wLast_], pout, ext);
+                inQue_.EnQue(a);
+                inQue_.EnQue(b);
+                LocalTensor<T> aa = inQue_.DeQue<T>();
+                LocalTensor<T> bb = inQue_.DeQue<T>();
+                Add(aa, aa, bb, static_cast<int32_t>(nr * slotElems));
+                inQue_.FreeTensor(bb);
+                c = aa;
+            } else {
+                inQue_.EnQue(a);
+                c = inQue_.DeQue<T>();
+            }
+            LocalTensor<T> o = outQue_.AllocTensor<T>();
+            Adds(o, c, (T)0, static_cast<int32_t>(nr * slotElems));
+            outQue_.EnQue(o);
+            inQue_.FreeTensor(c);
+            LocalTensor<T> oo = outQue_.DeQue<T>();
+            DataCopyPad(yGm_[rr * wLast_], oo, pout);
+            outQue_.FreeTensor(oo);
+            rr += nr;
+        }
+    } else {
+        // 单行太长：按列切块
+        int64_t colCap = (UB_BUF_SIZE / sz) / 32 * 32;
+        if (colCap < 1) {
+            colCap = 1;
+        }
+        for (int64_t rr = r0; rr < r1; ++rr) {
+            int64_t srow = srcRow0 + (rr - r0);
+            for (int64_t cc = 0; cc < wLast_; cc += colCap) {
+                int64_t nc = wLast_ - cc;
+                if (nc > colCap) {
+                    nc = colCap;
+                }
+                int64_t nb = nc * sz;
+                int64_t sl = ((nb + 31) / 32) * 32 / sz;
+                DataCopyExtParams pin = {1, static_cast<uint32_t>(nb),
+                                         static_cast<uint32_t>((pLast_ - nc) * sz), 0, 0};
+                DataCopyExtParams pYin = {1, static_cast<uint32_t>(nb),
+                                          static_cast<uint32_t>((wLast_ - nc) * sz), 0, 0};
+                DataCopyExtParams pout = {1, static_cast<uint32_t>(nb), 0,
+                                          static_cast<uint32_t>((wLast_ - nc) * sz), 0};
+                LocalTensor<T> a = inQue_.AllocTensor<T>();
+                DataCopyPad(a, xGm_[srow * pLast_ + front_[nd_ - 1] + cc], pin, ext);
+                LocalTensor<T> c = a;
+                if (additive) {
+                    LocalTensor<T> b = inQue_.AllocTensor<T>();
+                    DataCopyPad(b, yGm_[rr * wLast_ + cc], pYin, ext);
+                    inQue_.EnQue(a);
+                    inQue_.EnQue(b);
+                    LocalTensor<T> aa = inQue_.DeQue<T>();
+                    LocalTensor<T> bb = inQue_.DeQue<T>();
+                    Add(aa, aa, bb, static_cast<int32_t>(sl));
+                    inQue_.FreeTensor(bb);
+                    c = aa;
+                } else {
+                    inQue_.EnQue(a);
+                    c = inQue_.DeQue<T>();
+                }
+                LocalTensor<T> o = outQue_.AllocTensor<T>();
+                Adds(o, c, (T)0, static_cast<int32_t>(sl));
+                outQue_.EnQue(o);
+                inQue_.FreeTensor(c);
+                LocalTensor<T> oo = outQue_.DeQue<T>();
+                DataCopyPad(yGm_[rr * wLast_ + cc], oo, pout);
+                outQue_.FreeTensor(oo);
+            }
+        }
+    }
+}
+
+/* y[:, col] += x[:, srccol]，行区间 [r0,r1)，源行 = srcRow0 + (r - r0)。
+ * v4/v5 这里用的是「每元素一个 burst」的多 burst DMA + 向量 Add（依赖 32B slot 布局），
+ * case1 一直报 ACL 161002；改成 GM 标量读改写，彻底去掉对 UB 多 burst 布局的依赖。
+ * 慢，但粒度就是单元素，一定合法。 */
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::StripPair(int64_t r0, int64_t r1, int64_t srcRow0,
+                                               int64_t col, int64_t srccol)
+{
+    if (col < 0 || col >= wLast_ || srccol < 0 || srccol >= pLast_) {
+        return;
+    }
+    if (r1 > outRows_) {
+        r1 = outRows_;
+    }
+    for (int64_t rr = r0; rr < r1; ++rr) {
+        int64_t srow = srcRow0 + (rr - r0);
+        T v = xGm_.GetValue(static_cast<uint32_t>(srow * pLast_ + srccol));
+        uint32_t yo = static_cast<uint32_t>(rr * wLast_ + col);
+        T cur = yGm_.GetValue(yo);
+        yGm_.SetValue(yo, static_cast<T>(cur + v));
+    }
+}
+
+/* 最后一维的 pad 区额外项（列级），顺序与 reference 的 j 扫描一致 */
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::DoStrips(int64_t r0, int64_t r1, int64_t srcRow0)
+{
+    if (mode_ == 0) {
+        return;
+    }
+    int64_t W = wLast_;
+    int64_t F = front_[nd_ - 1];
+    int64_t B = back_[nd_ - 1];
+    for (int64_t j = -F; j < 0; ++j) {
+        StripPair(r0, r1, srcRow0, MapIdx(j, W, mode_), j + F);
+    }
+    for (int64_t j = W; j < W + B; ++j) {
+        StripPair(r0, r1, srcRow0, MapIdx(j, W, mode_), j + F);
+    }
+    // 标量写 y 之后要让后续 DMA 看到，收尾统一屏障一次
+    PipeBarrier<PIPE_ALL>();
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::ProcessRange(int64_t r0, int64_t r1, int64_t srcRow0)
+{
+    CopyCore(r0, r1, srcRow0, false);
+    PipeBarrier<PIPE_ALL>();
+    DoStrips(r0, r1, srcRow0);
+}
+
+/* 单行的额外源行贡献：core 与 strip 都做 read-modify-write */
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::AddExtraRow(int64_t row, int64_t srcRow)
+{
+    CopyCore(row, row + 1, srcRow, true);
+    PipeBarrier<PIPE_ALL>();
+    DoStrips(row, row + 1, srcRow);
+}
+
+/* 枚举外层维（0..nd-2）的 preimage 组合；全恒等的那一支跳过（已经由 pass1 写过）。
+ * AscendC 禁止 __aicore__ 递归；这里既不递归也不用大栈数组（OptVal[8][40] 要 2.9KB，
+ * v4/v5 一直报 161002，怀疑把 AICore 标量栈压爆了）：只用 cnt/ctr/base 三个 8 元小数组
+ * （128 字节），需要第 k 个 pad-j 时现场再扫一遍 pad 区。 */
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::DoExtras(int64_t row)
+{
+    int32_t ctr[MAX_DIMS];
+    int32_t cnt[MAX_DIMS];
+    int64_t base[MAX_DIMS];
+    int32_t usedDims = 0;
+
+    for (int32_t d = 0; d <= nd_ - 2; ++d) {
+        int64_t c = CoordOf(row, d);
+        coord_[d] = c;
+        base[d] = (c + front_[d]) * inRowStride_[d];      // 恒等项（下标 0）
+        ctr[d] = 0;
+        int32_t k = 1;
+        if (mode_ != 0 && c >= loC_[d] && c <= hiC_[d]) {
+            int64_t W = outShape_[d];
+            for (int64_t j = -front_[d]; j < W + back_[d]; ++j) {
+                if (j >= 0 && j < W) {
+                    continue;
+                }
+                if (MapIdx(j, W, mode_) == c) {
+                    ++k;
+                }
+            }
+        }
+        cnt[d] = k;
+        if (k > 1) {
+            ++usedDims;
+        }
+    }
+    if (usedDims == 0) {
+        return;                                          // 全是恒等项：pass1 已经写过
+    }
+
+    int64_t total = 1;
+    for (int32_t d = 0; d <= nd_ - 2; ++d) {
+        total *= static_cast<int64_t>(cnt[d]);
+        if (total > 4096) {                              // 病态大 pad 的护栏
+            total = 4096;
+        }
+    }
+    for (int64_t idx = 1; idx < total; ++idx) {           // idx=0 = 全恒等，跳过
+        int64_t rem = idx;
+        int64_t srcAcc = 0;
+        for (int32_t d = 0; d <= nd_ - 2; ++d) {
+            int32_t k = static_cast<int32_t>(rem % static_cast<int64_t>(cnt[d]));
+            rem /= static_cast<int64_t>(cnt[d]);
+            if (k == 0) {
+                srcAcc += base[d];
+                continue;
+            }
+            int64_t c = coord_[d];
+            int64_t W = outShape_[d];
+            int64_t jj = -front_[d];
+            int32_t hit = 0;
+            for (int64_t j = -front_[d]; j < W + back_[d]; ++j) {
+                if (j >= 0 && j < W) {
+                    continue;
+                }
+                if (MapIdx(j, W, mode_) != c) {
+                    continue;
+                }
+                ++hit;
+                if (hit == k) {
+                    jj = j;
+                    break;
+                }
+            }
+            srcAcc += (jj + front_[d]) * inRowStride_[d];
+        }
+        AddExtraRow(row, srcAcc);
+    }
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::Process()
+{
+    int64_t blkNum = static_cast<int64_t>(GetBlockNum());
+    if (blkNum < 1) {
+        blkNum = 1;
+    }
+    int64_t blk = static_cast<int64_t>(GetBlockIdx());
+    int64_t rowsPer = (outRows_ + blkNum - 1) / blkNum;
+    if (rowsPer < 1) {
+        rowsPer = 1;
+    }
+    int64_t r0 = blk * rowsPer;
+    int64_t r1 = r0 + rowsPer;
+    if (r1 > outRows_) {
+        r1 = outRows_;
+    }
+    if (r0 >= outRows_) {
+        return;
+    }
+
+    // 外层维无 pad 时，恒等源行号就等于输出行号，可整段一次搬
+    bool uniform = true;
+    for (int32_t d = 0; d <= nd_ - 2; ++d) {
+        if (front_[d] != 0) {
+            uniform = false;
+        }
+        if (d <= nd_ - 3 && back_[d] != 0) {
+            uniform = false;
+        }
+    }
+    if (uniform) {
+        ProcessRange(r0, r1, r0);
+    } else {
+        int64_t planeRows = (nd_ >= 2) ? outShape_[nd_ - 2] : outRows_;
+        int64_t firstPlane = (r0 / planeRows) * planeRows;
+        for (int64_t p0 = firstPlane; p0 < r1; p0 += planeRows) {
+            int64_t rr0 = (p0 < r0) ? r0 : p0;
+            int64_t rr1 = p0 + planeRows;
+            if (rr1 > r1) {
+                rr1 = r1;
+            }
+            int64_t planeIdx = p0 / planeRows;
+            int64_t rem = planeIdx;
+            int64_t srcBase = 0;
+            for (int32_t d = nd_ - 3; d >= 0; --d) {
+                int64_t c = rem % outShape_[d];
+                rem /= outShape_[d];
+                srcBase += (c + front_[d]) * inRowStride_[d];
+            }
+            // 平面内首行的恒等源行 = 平面基址 + front[nd-2]，行内按 1 递增
+            srcBase += front_[nd_ - 2];
+            ProcessRange(rr0, rr1, srcBase + (rr0 - p0));
+        }
+    }
+
+    // ---- pass2：外层维 pad 区的额外源行 ----
+    if (mode_ != 0 && nd_ >= 2) {
+        PipeBarrier<PIPE_ALL>();
+        bool anyDim = false;
+        for (int32_t d = 0; d <= nd_ - 2; ++d) {
+            if (loC_[d] <= hiC_[d]) {
+                anyDim = true;
+            }
+        }
+        if (anyDim) {
+            for (int64_t r = r0; r < r1; ++r) {
+                bool any = false;
+                for (int32_t d = 0; d <= nd_ - 2; ++d) {
+                    int64_t c = CoordOf(r, d);
+                    coord_[d] = c;
+                    if (c >= loC_[d] && c <= hiC_[d]) {
+                        any = true;
+                    }
+                }
+                if (any) {
+                    DoExtras(r);
+                }
+            }
+        }
+    }
+}
+
+} // namespace NsPadV3Grad
+#endif // PADV3GRAD_H

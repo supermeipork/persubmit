@@ -1,0 +1,466 @@
+/*!
+ * \file strided_slice_grad.h
+ * \brief StridedSliceGrad 算子 kernel 实现
+ *
+ * 语义（与 samples/reference.py 一致）：y 的形状 = x 的形状（值为全零底），把 dy 按前向
+ * 切片 y_fwd = x[begin:end:strides] 的逆向映射散布回 y：
+ *     y[j] = dy[k]  其中  j_d = b_d + k_d * s_d  （shrink 维：k_d 只有 0，s_d 取 0）
+ * 未被任何 dy 元素命中的位置保持 0。
+ *
+ * 实现结构（纯 DMA，禁止逐元素标量搬运、禁止逐元素算术）：
+ *   参数装载：shape/begin/end/strides 各一次 1-block DataCopyPad -> UB，再标量读值（共 1 次等待）；
+ *   pass1~pass2 合一：按"行"游标（对 row 维做 odometer）流式推进，行与行之间若
+ *         outOff 连续且 dyOff 连续则合并成一条 run，run 的两侧缺口用零 slot 补齐；
+ *   零填充：UB 里一块 32B 对齐 slot 只 Duplicate 一次零，之后按缺口长度循环 DataCopyPad；
+ *   散布：dy 段 -> UB 段 -> y 段，两跳 DataCopyPad（GM 侧偏移/长度均允许非对齐）；
+ *   每核只写自己的输出区间 [coreStart, coreEnd)，无跨核依赖、无原子、无跨核同步。
+ *
+ * 关键约束：
+ *   - UB 落点 32 字节对齐；DataCopyPad 允许 blockLen / GM 偏移非对齐；
+ *   - 容器宽度只按 dtype 字节数分两档（2B 用 half、4B 用 float），搬运不做任何算术，
+ *     因此 bf16 / int32 的大值也不会被 NaN 化或改精度（拷贝是 bit 精确的）；
+ *   - 零值 = 全 0 bit，对 fp16/bf16/fp32/int32 都成立。
+ */
+
+#ifndef STRIDEDSLICEGRAD_H
+#define STRIDEDSLICEGRAD_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "strided_slice_grad_tiling_data.h"
+#include "strided_slice_grad_tiling_key.h"
+
+namespace NsStridedSliceGrad {
+
+using namespace AscendC;
+
+constexpr int32_t MAX_DIMS = 8;        // 支持的最大轴数
+constexpr int32_t P_BYTES = 512;       // 每个索引张量的 UB 落点（8 个 int64 = 64B 足够）
+constexpr int32_t Z_BYTES = 32768;     // 零 slot 字节数（只 Duplicate 一次）
+constexpr int32_t C_BYTES = 32768;     // 搬运 slot 字节数
+
+template <typename T>
+class StridedSliceGrad {
+public:
+    __aicore__ inline StridedSliceGrad() {}
+    __aicore__ inline void Init(GM_ADDR shape, GM_ADDR begin, GM_ADDR end, GM_ADDR strides,
+                               GM_ADDR dy, GM_ADDR y, const StridedSliceGradTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline int64_t Word(LocalTensor<int32_t> w, int32_t i, int32_t is64);
+    __aicore__ inline void ComputeMeta();
+    __aicore__ inline void RowKk(int64_t r);
+    __aicore__ inline void RowOff(int64_t& outOff, int64_t& dyOff);
+    __aicore__ inline void ZeroRange(int64_t from, int64_t to);
+    __aicore__ inline void CopyRun(int64_t dyOff, int64_t outOff, int64_t n);
+    __aicore__ inline void FlushRun(int64_t runStart, int64_t runLen, int64_t dyOff);
+
+private:
+    TPipe pipe_;
+    TBuf<TPosition::VECCALC> pb0_;
+    TBuf<TPosition::VECCALC> pb1_;
+    TBuf<TPosition::VECCALC> pb2_;
+    TBuf<TPosition::VECCALC> pb3_;
+    TBuf<TPosition::VECCALC> zb_;
+    TBuf<TPosition::VECCALC> cb_;
+
+    LocalTensor<T> zLoc_;
+    LocalTensor<T> cLoc_;
+
+    GlobalTensor<T> dyGm_;
+    GlobalTensor<T> yGm_;
+
+    event_t evS_ = static_cast<event_t>(0);
+    event_t evR_ = static_cast<event_t>(0);
+    event_t evF_ = static_cast<event_t>(0);
+
+    int64_t sz_ = 4;          // sizeof(T)
+    int64_t yN_ = 0;          // 输出元素数 = prod(x shape)
+    int64_t dyTotal_ = 0;     // dy 元素数 = prod(切片长度)
+    int64_t coreStart_ = 0;
+    int64_t coreEnd_ = 0;
+    int64_t cur_ = 0;         // 本核内"下一个待填充位置"游标
+
+    int32_t nd_ = 1;
+    int32_t beginMask_ = 0;
+    int32_t endMask_ = 0;
+    int32_t shrinkMask_ = 0;
+
+    int64_t shape_[MAX_DIMS];    // x 各维长度
+    int64_t len_[MAX_DIMS];      // 切片长度（shrink 维为 1）
+    int64_t start_[MAX_DIMS];    // 切片起点 b
+    int64_t endM_[MAX_DIMS];     // 切片终点 e（原始值）
+    int64_t step_[MAX_DIMS];     // 切片步长 s（shrink 维为 0）
+    int64_t os_[MAX_DIMS];       // x 行主序步长
+    int64_t ds_[MAX_DIMS];       // dy 行主序步长（shrink 维为 0）
+    int32_t shrink_[MAX_DIMS];
+
+    int32_t c_ = 0;              // 尾块起始维：dims[c_..nd-1] 完全连续且全长
+    int64_t blk_ = 1;            // 尾块长（元素数）
+    int64_t rows_ = 1;           // 行空间大小 = prod(len_[0..c_-1])
+    int64_t outConst_ = 0;       // 所有维的 b_d * os_d 之和
+    int64_t rowStepOut_[MAX_DIMS];
+    int64_t rowStepDy_[MAX_DIMS];
+    int32_t rowInc_[MAX_DIMS];
+    int64_t kk_[MAX_DIMS];
+};
+
+template <typename T>
+__aicore__ inline int64_t StridedSliceGrad<T>::Word(LocalTensor<int32_t> w, int32_t i, int32_t is64)
+{
+    if (is64 == 0) {
+        return static_cast<int64_t>(w.GetValue(static_cast<uint32_t>(i)));
+    }
+    // 小端：低 32 位在前；低字按无符号扩展，高字按有符号左移，负值 int64 正确
+    int64_t lo = static_cast<int64_t>(static_cast<uint32_t>(w.GetValue(static_cast<uint32_t>(2 * i))));
+    int64_t hi = static_cast<int64_t>(w.GetValue(static_cast<uint32_t>(2 * i + 1)));
+    return lo | (hi << 32);
+}
+
+template <typename T>
+__aicore__ inline void StridedSliceGrad<T>::Init(GM_ADDR shape, GM_ADDR begin, GM_ADDR end,
+                                                GM_ADDR strides, GM_ADDR dy, GM_ADDR y,
+                                                const StridedSliceGradTilingData* tilingData)
+{
+    sz_ = static_cast<int64_t>(sizeof(T));
+    nd_ = (tilingData != nullptr) ? tilingData->nd : 1;
+    if (nd_ < 1) { nd_ = 1; }
+    if (nd_ > MAX_DIMS) { nd_ = MAX_DIMS; }
+    int32_t flags = (tilingData != nullptr) ? tilingData->idxFlags : 0;
+    beginMask_ = (tilingData != nullptr) ? tilingData->beginMask : 0;
+    endMask_ = (tilingData != nullptr) ? tilingData->endMask : 0;
+    shrinkMask_ = (tilingData != nullptr) ? tilingData->shrinkMask : 0;
+
+    dyGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(dy), 1);
+    yGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(y), 1);
+
+    pipe_.InitBuffer(pb0_, P_BYTES);
+    pipe_.InitBuffer(pb1_, P_BYTES);
+    pipe_.InitBuffer(pb2_, P_BYTES);
+    pipe_.InitBuffer(pb3_, P_BYTES);
+    pipe_.InitBuffer(zb_, Z_BYTES);
+    pipe_.InitBuffer(cb_, C_BYTES);
+    zLoc_ = zb_.Get<T>();
+    cLoc_ = cb_.Get<T>();
+
+    // ---- 参数装载：4 次 1-block DMA，一次等待 ----
+    LocalTensor<int32_t> w0 = pb0_.Get<int32_t>();
+    LocalTensor<int32_t> w1 = pb1_.Get<int32_t>();
+    LocalTensor<int32_t> w2 = pb2_.Get<int32_t>();
+    LocalTensor<int32_t> w3 = pb3_.Get<int32_t>();
+    const int64_t n0 = static_cast<int64_t>(nd_) * (((flags & 1) != 0) ? 8 : 4);
+    const int64_t n1 = static_cast<int64_t>(nd_) * (((flags & 2) != 0) ? 8 : 4);
+    const int64_t n2 = static_cast<int64_t>(nd_) * (((flags & 4) != 0) ? 8 : 4);
+    const int64_t n3 = static_cast<int64_t>(nd_) * (((flags & 8) != 0) ? 8 : 4);
+
+    GlobalTensor<int32_t> g0;
+    GlobalTensor<int32_t> g1;
+    GlobalTensor<int32_t> g2;
+    GlobalTensor<int32_t> g3;
+    g0.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(shape), n0 / 4);
+    g1.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(begin), n1 / 4);
+    g2.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(end), n2 / 4);
+    g3.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(strides), n3 / 4);
+
+    DataCopyPadExtParams<int32_t> pex = {false, 0, 0, 0};
+    DataCopyExtParams p0 = {1, static_cast<uint32_t>(n0), 0, 0, 0};
+    DataCopyExtParams p1 = {1, static_cast<uint32_t>(n1), 0, 0, 0};
+    DataCopyExtParams p2 = {1, static_cast<uint32_t>(n2), 0, 0, 0};
+    DataCopyExtParams p3 = {1, static_cast<uint32_t>(n3), 0, 0, 0};
+    DataCopyPad(w0, g0, p0, pex);
+    DataCopyPad(w1, g1, p1, pex);
+    DataCopyPad(w2, g2, p2, pex);
+    DataCopyPad(w3, g3, p3, pex);
+
+    evS_ = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_S));
+    SetFlag<HardEvent::MTE2_S>(evS_);
+    WaitFlag<HardEvent::MTE2_S>(evS_);
+
+    for (int32_t i = 0; i < nd_; ++i) {
+        shape_[i] = Word(w0, i, flags & 1);
+        start_[i] = Word(w1, i, flags & 2);
+        endM_[i] = Word(w2, i, flags & 4);
+        step_[i] = Word(w3, i, flags & 8);
+    }
+
+    ComputeMeta();
+
+    // 零 slot 只写一次，之后所有缺口补齐都直接复用它
+    Duplicate(zLoc_, static_cast<T>(0), static_cast<int32_t>(Z_BYTES / sz_));
+    event_t evZ = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
+    SetFlag<HardEvent::V_MTE3>(evZ);
+    WaitFlag<HardEvent::V_MTE3>(evZ);
+
+    evR_ = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_MTE3));
+    evF_ = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2));
+}
+
+template <typename T>
+__aicore__ inline void StridedSliceGrad<T>::ComputeMeta()
+{
+    for (int32_t i = 0; i < nd_; ++i) {
+        if (shape_[i] < 0) { shape_[i] = 0; }
+    }
+    int64_t acc = 1;
+    for (int32_t i = nd_ - 1; i >= 0; --i) {
+        os_[i] = acc;
+        acc *= shape_[i];
+    }
+    yN_ = acc;
+
+    dyTotal_ = 1;
+    for (int32_t i = 0; i < nd_; ++i) {
+        const int64_t dim = shape_[i];
+        int64_t s = step_[i];
+        if (s == 0) { s = 1; }
+        int64_t lo = start_[i];
+        int64_t hi = endM_[i];
+        if (((beginMask_ >> i) & 1) != 0) { lo = (s > 0) ? 0 : (dim - 1); }
+        if (((endMask_ >> i) & 1) != 0) { hi = (s > 0) ? dim : (-dim - 1); }
+        if (lo < 0) { lo += dim; }
+        if (hi < 0) { hi += dim; }
+        if (s > 0) {
+            if (lo < 0) { lo = 0; }
+            if (lo > dim) { lo = dim; }
+            if (hi < 0) { hi = 0; }
+            if (hi > dim) { hi = dim; }
+        } else {
+            if (lo > dim - 1) { lo = dim - 1; }
+            if (lo < 0) { lo = 0; }
+            if (hi > dim - 1) { hi = dim - 1; }
+            if (hi < -1) { hi = -1; }
+        }
+        int64_t ln = 0;
+        if (s > 0) {
+            ln = (hi > lo) ? ((hi - lo + s - 1) / s) : 0;
+        } else {
+            const int64_t ss = -s;
+            ln = (lo > hi) ? ((lo - hi + ss - 1) / ss) : 0;
+        }
+        if (((shrinkMask_ >> i) & 1) != 0) {
+            int64_t fix = start_[i];
+            if (fix < 0) { fix += dim; }
+            if (fix < 0) { fix = 0; }
+            if (dim > 0 && fix > dim - 1) { fix = dim - 1; }
+            if (dim <= 0) { fix = 0; }
+            start_[i] = fix;
+            step_[i] = 0;
+            len_[i] = 1;
+            shrink_[i] = 1;
+        } else {
+            start_[i] = lo;
+            step_[i] = s;
+            len_[i] = ln;
+            shrink_[i] = 0;
+            dyTotal_ *= ln;
+        }
+    }
+
+    acc = 1;
+    for (int32_t i = nd_ - 1; i >= 0; --i) {
+        if (shrink_[i] != 0) {
+            ds_[i] = 0;
+        } else {
+            ds_[i] = acc;
+            acc *= len_[i];
+        }
+    }
+
+    // 尾块：dims[c_..nd-1] 需同时满足"步长 1 + 取满"才能与 dy 侧拉成同一段连续块
+    c_ = nd_;
+    blk_ = 1;
+    for (int32_t i = nd_ - 1; i >= 0; --i) {
+        if (shrink_[i] == 0 && step_[i] == 1 && len_[i] == shape_[i] && shape_[i] > 0) {
+            blk_ *= shape_[i];
+            c_ = i;
+        } else {
+            break;
+        }
+    }
+
+    outConst_ = 0;
+    for (int32_t i = 0; i < nd_; ++i) {
+        outConst_ += start_[i] * os_[i];
+        rowStepOut_[i] = step_[i] * os_[i];
+        rowStepDy_[i] = ds_[i];
+        rowInc_[i] = (rowStepOut_[i] > 0) ? 1 : -1;
+    }
+    rows_ = 1;
+    for (int32_t i = 0; i < c_; ++i) {
+        rows_ *= len_[i];
+    }
+}
+
+template <typename T>
+__aicore__ inline void StridedSliceGrad<T>::RowKk(int64_t r)
+{
+    int64_t rem = r;
+    for (int32_t i = c_ - 1; i >= 0; --i) {
+        const int64_t l = len_[i];
+        int64_t d = 0;
+        if (l > 0) {
+            d = rem % l;
+            rem = rem / l;
+        }
+        kk_[i] = (rowInc_[i] > 0) ? d : (l - 1 - d);
+    }
+}
+
+template <typename T>
+__aicore__ inline void StridedSliceGrad<T>::RowOff(int64_t& outOff, int64_t& dyOff)
+{
+    int64_t o = outConst_;
+    int64_t d = 0;
+    for (int32_t i = 0; i < c_; ++i) {
+        o += kk_[i] * rowStepOut_[i];
+        d += kk_[i] * rowStepDy_[i];
+    }
+    outOff = o;
+    dyOff = d;
+}
+
+template <typename T>
+__aicore__ inline void StridedSliceGrad<T>::ZeroRange(int64_t from, int64_t to)
+{
+    const int64_t chunk = Z_BYTES / sz_;
+    while (from < to) {
+        int64_t nc = to - from;
+        if (nc > chunk) { nc = chunk; }
+        DataCopyExtParams p = {1, static_cast<uint32_t>(nc * sz_), 0, 0, 0};
+        DataCopyPad(yGm_[from], zLoc_, p);
+        from += nc;
+    }
+}
+
+template <typename T>
+__aicore__ inline void StridedSliceGrad<T>::CopyRun(int64_t dyOff, int64_t outOff, int64_t n)
+{
+    const int64_t chunk = C_BYTES / sz_;
+    DataCopyPadExtParams<T> pex = {false, 0, 0, 0};
+    while (n > 0) {
+        int64_t nc = n;
+        if (nc > chunk) { nc = chunk; }
+        DataCopyExtParams pin = {1, static_cast<uint32_t>(nc * sz_), 0, 0, 0};
+        DataCopyPad(cLoc_, dyGm_[dyOff], pin, pex);
+        SetFlag<HardEvent::MTE2_MTE3>(evR_);
+        WaitFlag<HardEvent::MTE2_MTE3>(evR_);
+        DataCopyExtParams pout = {1, static_cast<uint32_t>(nc * sz_), 0, 0, 0};
+        DataCopyPad(yGm_[outOff], cLoc_, pout);
+        SetFlag<HardEvent::MTE3_MTE2>(evF_);
+        WaitFlag<HardEvent::MTE3_MTE2>(evF_);
+        dyOff += nc;
+        outOff += nc;
+        n -= nc;
+    }
+}
+
+template <typename T>
+__aicore__ inline void StridedSliceGrad<T>::FlushRun(int64_t runStart, int64_t runLen, int64_t dyOff)
+{
+    int64_t s0 = (runStart > coreStart_) ? runStart : coreStart_;
+    int64_t e0 = runStart + runLen;
+    if (e0 > coreEnd_) { e0 = coreEnd_; }
+    if (s0 >= e0) { return; }
+    if (cur_ < s0) { ZeroRange(cur_, s0); }
+    CopyRun(dyOff + (s0 - runStart), s0, e0 - s0);
+    cur_ = e0;
+}
+
+template <typename T>
+__aicore__ inline void StridedSliceGrad<T>::Process()
+{
+    int64_t blkNum = static_cast<int64_t>(GetBlockNum());
+    if (blkNum < 1) { blkNum = 1; }
+    const int64_t blk = static_cast<int64_t>(GetBlockIdx());
+
+    int64_t per = (yN_ + blkNum - 1) / blkNum;
+    int64_t start = blk * per;
+    if (start > yN_) { start = yN_; }
+    int64_t end = start + per;
+    if (end > yN_) { end = yN_; }
+    coreStart_ = start;
+    coreEnd_ = end;
+    cur_ = start;
+    if (start >= end || blk_ <= 0) {
+        PipeBarrier<PIPE_ALL>();
+        return;
+    }
+
+    if (dyTotal_ <= 0) {
+        ZeroRange(start, end);
+        PipeBarrier<PIPE_ALL>();
+        return;
+    }
+
+    if (c_ <= 0) {
+        FlushRun(outConst_, blk_, 0);
+        if (cur_ < coreEnd_) { ZeroRange(cur_, coreEnd_); }
+        PipeBarrier<PIPE_ALL>();
+        return;
+    }
+
+    for (int32_t i = 0; i < c_; ++i) {
+        kk_[i] = (rowInc_[i] > 0) ? 0 : (len_[i] - 1);
+    }
+    // 二分定位本核的第一个可能触碰 [coreStart_, coreEnd_) 的行：outOff(r) 随 r 严格单增
+    int64_t lo = 0;
+    int64_t hi = rows_;
+    while (lo < hi) {
+        const int64_t mid = lo + ((hi - lo) >> 1);
+        RowKk(mid);
+        int64_t o = 0;
+        int64_t d = 0;
+        RowOff(o, d);
+        if (o + blk_ > coreStart_) {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    if (lo >= rows_) {
+        if (cur_ < coreEnd_) { ZeroRange(cur_, coreEnd_); }
+        PipeBarrier<PIPE_ALL>();
+        return;
+    }
+    RowKk(lo);
+    int32_t have = 0;
+    int64_t rStart = 0;
+    int64_t rLen = 0;
+    int64_t rDy = 0;
+    int64_t r = lo;
+    while (true) {
+        int64_t outOff = 0;
+        int64_t dyOff = 0;
+        RowOff(outOff, dyOff);
+        const int64_t rEnd = outOff + blk_;
+        if (rEnd > coreStart_ && outOff < coreEnd_) {
+            if (have != 0 && outOff == rStart + rLen && dyOff == rDy + rLen) {
+                rLen += blk_;
+            } else {
+                if (have != 0) { FlushRun(rStart, rLen, rDy); }
+                rStart = outOff;
+                rLen = blk_;
+                rDy = dyOff;
+                have = 1;
+            }
+        }
+        if (outOff >= coreEnd_) { break; }
+        ++r;
+        if (r >= rows_) { break; }
+        int32_t i = c_ - 1;
+        while (i >= 0) {
+            kk_[i] += rowInc_[i];
+            if (kk_[i] >= 0 && kk_[i] < len_[i]) { break; }
+            kk_[i] = (rowInc_[i] > 0) ? 0 : (len_[i] - 1);
+            --i;
+        }
+        if (i < 0) { break; }
+    }
+    if (have != 0) { FlushRun(rStart, rLen, rDy); }
+    if (cur_ < coreEnd_) { ZeroRange(cur_, coreEnd_); }
+    PipeBarrier<PIPE_ALL>();
+}
+
+} // namespace NsStridedSliceGrad
+#endif // STRIDEDSLICEGRAD_H

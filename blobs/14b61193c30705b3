@@ -1,0 +1,51 @@
+/*!
+ * \file quant_update_scatter.cpp
+ * \brief 【诊断探针 · 不是功能实现 · 本轮分数注定为 0】
+ *
+ * 目的（2026-11-07 20:40）：把「我们的代码」和「判题平台」彻底切开，一次实验二选一。
+ *
+ *   - 刻意**不** include quant_update_scatter.h ⇒ 那颗内容有争议、槽位又反复覆盖不进去的
+ *     `.h` 从此是死文件：它里面是什么，都不再能影响本轮结果。
+ *   - 入口函数体为空：不读 tiling、不访问任何 GM、不发任何 DMA ⇒ **按构造不可能崩**。
+ *   - 两个 tilingKey 的实例化仍由 quant_update_scatter_tiling_key.h 里的 ASCENDC_TPL_SEL
+ *     生成（与原来同序：先 include、后定义模板入口），编译产物完整，不会 CE。
+ *
+ * 本轮结果只有两种读法：
+ *   A) 不再是 139（会变成 WA / 错误占比≈100%，因为 var_out 一个字节都没写）
+ *      ⇒ 崩溃 100% 来自我们 kernel 内部的某条语句，与平台无关。
+ *      ⇒ 下一步：把 F5 的 kernel 正文**内联进这个 .cpp**（不再依赖 .h），逐段回加定位。
+ *   B) 仍然 139
+ *      ⇒ 崩在 kernel 之外：frozen 测试程序 / 构建产物 / 判题环境本身。我们这侧已无任何
+ *        可行动项 ⇒ 直接开问题单，并把同样体检转给另外两个算子。
+ *
+ * ⚠ 这是探针，不是提交。用户已确认不担心当天没有 pass。
+ *   探针跑完，务必用一份能过的实现把最后一次提交覆盖掉（成绩取最后一次提交）。
+ */
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "quant_update_scatter_tiling_data.h"
+#include "quant_update_scatter_tiling_key.h"
+
+enum class QuantUpdateScatterTilingKey : uint32_t
+{
+    TILING_KEY_QUANTUPDATESCATTER_MODE_0 = 0,
+    TILING_KEY_QUANTUPDATESCATTER_MODE_1 = 1,
+};
+
+template <uint32_t schMode>
+__global__ __aicore__ void quant_update_scatter(GM_ADDR var, GM_ADDR indices, GM_ADDR updates, GM_ADDR quant_scales,
+                                                GM_ADDR quant_zero_points, GM_ADDR var_out, GM_ADDR workspace,
+                                                GM_ADDR tiling)
+{
+    // 空实现：刻意不调用任何 AscendC API，不读写 GM。
+    (void)var;
+    (void)indices;
+    (void)updates;
+    (void)quant_scales;
+    (void)quant_zero_points;
+    (void)var_out;
+    (void)workspace;
+    (void)tiling;
+    (void)schMode;
+}

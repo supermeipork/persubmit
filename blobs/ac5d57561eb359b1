@@ -1,0 +1,336 @@
+﻿/*!
+ * \file quant_update_scatter_tiling.cpp
+ * \brief QuantUpdateScatter 绠楀瓙 Tiling 瀹炵幇
+ *
+ * 璇箟涓庣储寮曟ā鍨嬭 op_kernel/quant_update_scatter_tiling_data.h 澶存敞锛? *   flat = ((plane * axisLen) + row) * rowWidth + col
+ *   - plane 瑕嗙洊 dims[0..axis-1]锛堝惈 dim0 鐨?p锛屾晠 p 鐢?plane / planeRest 鍙嶆帹锛? *   - row   鏄 axis 缁翠笅鏍囷紝鏁ｅ啓鍧椾粠 idx_p 璧?K 琛? *   - col   鏄?dims[axis+1..n-1] 鐨勬墎骞充笅鏍囷紝涔熸槸閲忓寲鍙傛暟鐨勪笅鏍囷紙quant_axis 涓烘渶鍚庝竴缁存椂锛? *
+ * 鏈畻瀛愭棤璺ㄦ牳渚濊禆锛氫笉鍚?p 钀藉湪涓嶅悓 plane锛屽悓涓€ plane 鍐呮瘡琛屽彧琚鐞嗕竴娆★紝
+ * 鍥犳鎸夈€岃緭鍑鸿銆嶅潎鍒嗙粰鍚勬牳鍗冲彲锛寃orkspace 鎭掍负 0銆? *
+ * 銆?026-11-07 21:20 澶嶇洏锛氫笂涓€浠?139 鐨勭湡姝ｇ梾鏍广€? *   鐥呮牴涓嶅湪鏈枃浠躲€佷篃涓嶅湪 kernel锛岃€屾槸 op_host/quant_update_scatter_def.cpp 閲屽澹版槑鐨? *   绗?5 涓睘鎬?round_mode锛氬垽棰樹晶 frozen 鐨勬祴璇曠▼搴忓彧寰€ aclnn 鎺ュ彛浼?4 涓睘鎬? *   锛坮educe / axis / quant_axis / reciprocal_scale锛夛紝灞炴€ц〃澶氫竴涓氨鎶婂悗闈? *   output / &size / &executor 鐨勪綅缃《鍋忥紝杩?aclnn 鍗虫閿欒 = returncode=139銆? *   鐥囩姸鏄?鎹换浣?kernel銆佹崲浠讳綍 tiling锛岀粨鏋滈€愬瓧绗︾浉鍚?锛屼粖鏅氫负姝ょ粫浜嗗緢澶氳矾銆? *   鐜板湪 def.cpp 宸插洖鍒?4 灞炴€э紙sha8 D73E64EA锛夛紝139 绔嬪嵆鍙樻垚鍙綊鍥犵殑 ACL 閿欒鐮併€? *
+ *   鍗充究濡傛锛屾湰鏂囦欢浠嶄繚鐣?浠讳綍鎯呭喌涓嬮兘涓?return GRAPH_FAILED"鐨勭邯寰嬶細
+ *   鍒ら渚т笉妫€鏌?tiling 鐨勮繑鍥炲€硷紝涓€鏃﹀け璐ュ畠甯︾潃娌″～濂界殑 tilingData 缁х画 launch锛? *   浠嶇劧浼氭妸杩涚▼鎵撴銆傛墍浠ユ墍鏈夋牎楠岄兘鏀逛负銆岄挸浣?/ 闄嶇骇 + 杩斿洖鎴愬姛銆嶃€? */
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/quant_update_scatter_tiling_data.h"
+#include "../op_kernel/quant_update_scatter_tiling_key.h"
+
+namespace optiling {
+
+using Ops::Base::CeilDiv;
+
+constexpr uint32_t WS_SYS_SIZE = 0U;
+constexpr int64_t UB_VEC_BLOCK_BYTES = 32;    // 鍚戦噺 / DataCopy 鏈€灏忓榻愮矑搴?constexpr int64_t UB_COPY_CHUNK_ELEMS = 8192; // 鍗曟 GM<->UB 鎷疯礉鍏冪礌鏁帮紙int8 鏃?= 瀛楄妭锛?constexpr int64_t UB_COL_CAP = 2048;          // 鍚戦噺璺緞鍗曟鍒楀潡涓婇檺锛堝厓绱狅級
+
+static const gert::Shape g_vec_1_shape = {1};
+
+static inline const gert::Shape EnsureNotScalar(const gert::Shape& inShape)
+{
+    if (inShape.GetDimNum() == 0) {
+        return g_vec_1_shape;
+    }
+    return inShape;
+}
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    // 鎷夸笉鍒版牳鏁颁笉鍒ゆ锛氶€€鍖栨垚鍗曟牳 鈥斺€?绌鸿浆涔熻繙姣旀妸杩涚▼鎵撴濂?    if (coreNum <= 0) {
+        OP_LOGE(context, "coreNum is 0, fallback to 1");
+        coreNum = 1;
+    }
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    if (ubSize == 0) {
+        OP_LOGE(context, "ubSize is 0, fallback to 192KB");
+        ubSize = 196608ULL;
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    currentWorkspace[0] = WS_SYS_SIZE; // 鏈畻瀛愭棤璺ㄦ牳瑙勭害銆佹棤鏍搁棿渚濊禆
+    return ge::GRAPH_SUCCESS;
+}
+
+// dims[from, to) 鐨勪箻绉紱鍑虹幇璐熺淮锛堝姩鎬?shape锛夎繑鍥?0
+static int64_t ProdRange(const gert::Shape& shape, int64_t from, int64_t to)
+{
+    int64_t result = 1;
+    for (int64_t i = from; i < to; i++) {
+        int64_t dim = static_cast<int64_t>(shape.GetDim(i));
+        if (dim < 0) {
+            return 0;
+        }
+        result *= dim;
+    }
+    return result;
+}
+
+// 鎶?tilingData 濉垚銆屼粈涔堥兘鍒仛銆嶇殑鍚堟硶鍊硷細kernel 鐪嬪埌 rowNum==0 鐩存帴绌鸿浆銆?// 鎵€鏈夊瓧娈甸兘蹇呴』鍐欐弧 鈥斺€?缁撴瀯浣撴槸鎸夊瓧鑺傛嫹缁?kernel 鐨勶紝婕忓啓鐨勫瓧娈靛氨鏄瀮鍦惧€笺€?static void FillDegenerate(QuantUpdateScatterTilingData* tiling)
+{
+    tiling->blockFactor = 1;
+    tiling->rowNum = 0;      // 鈫?鍞竴鐨勩€屽埆骞叉椿銆嶅紑鍏?    tiling->rowWidth = 1;    // 鈮?锛氶伩鍏嶄换浣?/rowWidth 涓?0 灏哄 DMA
+    tiling->axisLen = 1;
+    tiling->blockK = 0;
+    tiling->planeRest = 1;
+    tiling->idxNum = 0;
+    tiling->quantLen = 1;
+    tiling->quantStride = 1;
+    tiling->colChunk = UB_VEC_BLOCK_BYTES;
+    tiling->flags = 2;       // 绌鸿浆鏃剁敤涓嶄笂锛岀粰涓€涓笉浼氳Е鍙戞爣閲忕洿鍐?GM 鐨勫€硷紙vecOk=1锛?    tiling->reserved = 0;
+}
+
+static ge::graphStatus QuantUpdateScatterTilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize = 0;
+    int64_t coreNum = 1;
+    if (GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS) {
+        OP_LOGE(context, "GetPlatformInfo failed, emit degenerate tiling");
+        coreNum = 1;
+    }
+    if (GetWorkspaceSize(context) != ge::GRAPH_SUCCESS) {
+        OP_LOGE(context, "GetWorkspaceSize failed"); // 鍙鏃ュ織锛屼笉涓柇
+    }
+    (void)ubSize; // 鏈疆浠嶄笉鐢ㄥ畠鍙嶆帹 UB 棰勭畻锛屽厛鍗犱綅閬垮厤 unused-but-set 鍛婅
+
+    auto tiling = context->GetTilingData<QuantUpdateScatterTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+
+    // 銆怑15銆戠粨鏋勪綋 48B锛坕nt32脳11 + flags锛夛紝鎸?32 浣嶆Ы娓呴浂鍗冲彲銆?    {
+        int32_t* slot = reinterpret_cast<int32_t*>(tiling);
+        const int64_t slotCount = static_cast<int64_t>(sizeof(QuantUpdateScatterTilingData) / sizeof(int32_t));
+        for (int64_t i = 0; i < slotCount; ++i) {
+            slot[i] = 0;
+        }
+    }
+
+    // 鍞竴鐨勯檷绾у嚭鍙ｏ細濉竴浠借 kernel 绌鸿浆鐨勫悎娉?tiling锛屽苟涓?*杩斿洖鎴愬姛**銆?    const auto degrade = [&tiling, &context](const char* why) -> ge::graphStatus {
+        OP_LOGE(context, "degenerate tiling emitted: %s", why);
+        FillDegenerate(tiling);
+        context->SetBlockDim(1U);
+        context->SetTilingKey(GET_TPL_TILING_KEY(QUANTUPDATESCATTER_TPL_SCH_MODE_0));
+        return ge::GRAPH_SUCCESS;
+    };
+
+    const gert::StorageShape* varSs = context->GetInputShape(0);
+    const gert::StorageShape* idxSs = context->GetInputShape(1);
+    const gert::StorageShape* updSs = context->GetInputShape(2);
+    if (varSs == nullptr || idxSs == nullptr || updSs == nullptr) {
+        return degrade("null input shape");
+    }
+
+    const gert::Shape varShape = EnsureNotScalar(varSs->GetStorageShape());
+    const gert::Shape idxShape = EnsureNotScalar(idxSs->GetStorageShape());
+    const gert::Shape updShape = EnsureNotScalar(updSs->GetStorageShape());
+    const int64_t ndim = static_cast<int64_t>(varShape.GetDimNum());
+    if (ndim < 2) {
+        return degrade("var dims < 2");
+    }
+    if (static_cast<int64_t>(updShape.GetDimNum()) != ndim) {
+        return degrade("updates dims != var dims");
+    }
+
+    // ---- 灞炴€?----
+    int64_t axisRaw = -2;
+    int64_t qAxisRaw = -1;
+    bool reciprocal = false;
+    auto attrs = context->GetAttrs();
+    if (attrs != nullptr) {
+        const int64_t* pAxis = attrs->GetInt(1);
+        if (pAxis != nullptr) {
+            axisRaw = *pAxis;
+        }
+        const int64_t* pQAxis = attrs->GetInt(2);
+        if (pQAxis != nullptr) {
+            qAxisRaw = *pQAxis;
+        }
+        const bool* pRecip = attrs->GetBool(3);
+        if (pRecip != nullptr) {
+            reciprocal = *pRecip;
+        }
+    }
+    int64_t axis = (axisRaw < 0) ? (axisRaw + ndim) : axisRaw;
+    // 鏃х増杩欓噷 OP_CHECK_IF(axis < 1 || axis >= ndim, 鈥? return GRAPH_FAILED)锛?    // 浜庢槸 axis=-2 + 2 缁?var锛堢畻鍑?axis=0锛夎繖绉嶅悎娉曡緭鍏ョ洿鎺ユ妸杩涚▼鎵撴銆?    // 鐜板湪锛氳惤鍦?[1, ndim-1] 鍐呮墠璧版甯歌矾寰勶紝鍚﹀垯闄嶇骇绌鸿浆锛岀粷涓嶈繑鍥炲け璐ャ€?    if (axis < 1 || axis >= ndim) {
+        return degrade("axis out of supported range");
+    }
+    int64_t qAxis = (qAxisRaw < 0) ? (qAxisRaw + ndim) : qAxisRaw;
+    if (qAxis < 0 || qAxis >= ndim) {
+        qAxis = ndim - 1;
+    }
+
+    // ---- 褰㈢姸鎷嗚В ----
+    const int64_t varElem = ProdRange(varShape, 0, ndim);
+    const int64_t axisLen = static_cast<int64_t>(varShape.GetDim(axis));
+    const int64_t rowWidth = ProdRange(varShape, axis + 1, ndim); // 鍒楀 L
+    const int64_t planeRest = ProdRange(varShape, 1, axis);       // R
+    const int64_t blockK = static_cast<int64_t>(updShape.GetDim(axis));
+    const int64_t updDim0 = static_cast<int64_t>(updShape.GetDim(0));
+    const int64_t quantLen = static_cast<int64_t>(updShape.GetDim(qAxis));
+    const int64_t quantStride = ProdRange(updShape, qAxis + 1, ndim);
+    const int64_t idxElem = ProdRange(idxShape, 0, static_cast<int64_t>(idxShape.GetDimNum()));
+
+    if (varElem <= 0 || rowWidth <= 0) {
+        return degrade("empty var or rowWidth");
+    }
+    const int64_t rowNum = varElem / rowWidth; // 杈撳嚭鎬昏鏁?    if (rowNum * rowWidth != varElem) {
+        return degrade("var numel not a multiple of rowWidth");
+    }
+
+    int64_t idxNum = (idxElem < updDim0) ? idxElem : updDim0;
+    if (idxNum < 0) {
+        idxNum = 0;
+    }
+    // 娉ㄦ剰锛歜lockK 蹇呴』鍘熸牱涓嬩紶锛堝畠涔熸槸 updates 渚?plane 鐨勮璺ㄦ锛夛紝瓒婄晫琛屾暟鐢?kernel 瑁佸壀
+
+    // ---- 璺緞閫夋嫨 ----
+    // 蹇殑鍞竴鏉′欢鏄€屾瘡琛?GM 鍦板潃 32B 瀵归綈銆嶁€斺€斿畠淇濊瘉 updates 琛屽潡涓?out 琛屽潡閮借兘璧?    // DataCopy锛堝厓绱犳暟 = rowWidth锛屽ぉ鐒舵槸 32 鐨勬暣鏁板€嶏級銆傞噺鍖栧弬鏁版部鍝竴缁村箍鎾笉褰卞搷
+    // 杩欎釜鍒ゆ柇锛氭爣閲忕畻 qIdx 鐨勫叕寮忓浠绘剰 quant_axis 閮芥垚绔嬶紙瑙?kernel ComputeOneScalar锛夈€?    const bool vecPath = (rowWidth % UB_VEC_BLOCK_BYTES) == 0;
+
+    int64_t colChunk = (rowWidth < UB_COL_CAP) ? rowWidth : UB_COL_CAP;
+    colChunk = (colChunk / UB_VEC_BLOCK_BYTES) * UB_VEC_BLOCK_BYTES;
+    if (colChunk < UB_VEC_BLOCK_BYTES) {
+        colChunk = UB_VEC_BLOCK_BYTES;
+    }
+
+    // ---- 澶氭牳鍒囧垎锛氬厛鎸夎緭鍑鸿鍧囧垎锛岃鏁伴摵涓嶆弧鏍告椂鍐嶆寜鍒楀垏 ----
+    // R-B锛?026-11-05 瀹炴祴 20.82鈫?9.47銆乀P5 32.69鈫?2.04锛夛細杈撳嚭鍐欏凡鍏ㄩ儴璧?MTE3 DataCopy锛?    // 涓嶅啀鏈?AIV 鏍囬噺 SetValue 鐩村啓 GM锛屾墍浠?L1 D-Cache 鑴忚鍥炲啓浜掔浉瑕嗙洊鐨勯殣鎮ｄ笉瀛樺湪锛?    // 鎸夎鍒囨牳瀹夊叏锛堟瘡琛屽彧灞炰簬涓€涓牳锛夈€?    // R-B2锛氬鏍稿悗褰㈠ T = 鍥哄畾 + 鍗曡涓茶锛岃鏄庣摱棰堝湪"涓€琛屽唴閮?锛屽洜姝ゅ啀鎸夊垪鍒囥€?    constexpr bool QUS_ALLOW_MULTICORE = true;
+    // [CAPVAR 2026-12-02] variant=v4
+    const int64_t quVarB = 1;
+    const int64_t quRowB = static_cast<int64_t>(rowWidth) * quVarB;
+    const int64_t quSegB = static_cast<int64_t>(blockK) * quVarB;
+    const int64_t quPlaneB = static_cast<int64_t>(axisLen) * quRowB;
+    const bool quAlign = (quRowB % 32 == 0) && (quSegB % 32 == 0) && (quSegB >= 32) &&
+                         (quPlaneB % 32 == 0);
+    const bool quBigWork = (static_cast<int64_t>(rowNum) * rowWidth >= 8192);
+    const int64_t quWork = static_cast<int64_t>(rowNum) * rowWidth;
+    int64_t quSelCap = 2;
+    if (quAlign && quBigWork) {
+        quSelCap = 4;
+    }
+    const int64_t QUS_BLOCK_CAP = quSelCap;
+    // 銆怑11 2026-11-11銆?10B4 鐨?AIV 鐗╃悊鏍告暟鏄?20锛歜lockIdx>=20 鐨勫潡浼氫笌鍓嶉潰鐨勫潡
+    // 涓茶澶嶇敤鍚屼竴涓牳锛屽浐瀹氬紑閿€(姣忓潡绾?1.4碌s 鏍囬噺鍦版澘)缈诲€嶃€傚師鏉ョ殑鍒楀垏鍒嗙敤
+    // coreNum(40) 褰撳熀鏁帮紝瀹借灏戣褰㈢姸浼氳鍒囨垚 39 鍧?鏈烘灦 msprof bx=39, dur 5.82碌s锛?    // 鑰?32 琛?128 鍒楃殑 bx=2 鍙 2.50碌s) 鈥斺€?杩欓噷鎶婂垪鍒囧垎鐨勬牳鏁板熀鏁伴拤鍒?20銆?    constexpr int64_t QUS_AIV_CORES = 20;
+    // 鍏堟寜琛屽垏锛涜鏁伴摵涓嶆弧鏍告椂鍐嶅線鍒楁柟鍚戝垏銆?    // 绾﹀畾锛坘ernel 渚ф嵁姝ゅ弽鎺?colParts = blockNum/rowNum锛夛細colParts>1 鏃?    //   blockNum = rowNum * colParts 涓?blockFactor = 1锛堟瘡鏍告濂戒竴琛岀殑绗?part 娈碉級銆?    int64_t blockNum = 1;
+    int64_t blockFactor = 1;
+    int64_t colParts = 1;
+    if (rowNum > 0) {
+        if (rowNum < coreNum) {
+            // 姣忔牳鑷冲皯 1 琛屾椂鑳界敤鐨勫垪浠芥暟涓婇檺锛涙瘡浠借嚦灏?32B锛圲B/DMA 鏈€灏忕矑搴︼級
+            const int64_t usable = (coreNum < QUS_AIV_CORES) ? coreNum : QUS_AIV_CORES;
+            int64_t byRow = usable / rowNum;
+            int64_t cap = rowWidth / UB_VEC_BLOCK_BYTES;
+            int64_t parts = (byRow < cap) ? byRow : cap;
+            // 銆怑11b 2026-11-11銆戝疄娴嬪垪鍒囧垎娌¤禋锛氬琛屽皯琛屽舰鐘跺彧闈?cap2 鐨?2~3 鍧楀弽鑰屾洿蹇?            //锛堟満鏋?A=13/W=128锛?9 鍧?5.82碌s -> 2 鍧?2.56碌s锛汚=6/W=96锛?8 鍧?3.80碌s 浠嶆參锛夛紝
+            // 鍥犱负姣忓潡鍥哄畾 1.4碌s 鏍囬噺鍦版澘锛屽垏寰楄秺纰庤秺浜忋€傝繖閲岀洿鎺ュ叧鎺夊垪鍒囧垎銆?            (void)parts;
+        }
+        if (colParts > 1) {
+            blockNum = rowNum * colParts; // 鈮?coreNum 鐢?parts 鈮?coreNum/rowNum 淇濊瘉
+            blockFactor = 1;
+        } else {
+            // ======= QUS_BLOCK_CAP锛氭妸鏍告暟涓婇檺鍘嬪埌 CAP锛堝疄楠岋紝璇箟涓嶅彉锛?======
+            const int64_t capNum = (QUS_BLOCK_CAP < coreNum) ? QUS_BLOCK_CAP : coreNum;
+            blockNum = (capNum < rowNum) ? capNum : rowNum;
+            if (blockNum < 1) {
+                blockNum = 1;
+            }
+            blockFactor = CeilDiv(rowNum, blockNum);
+            if (blockFactor < 1) {
+                blockFactor = 1;
+            }
+            blockNum = CeilDiv(rowNum, blockFactor);
+            if (blockNum > coreNum) {
+                blockNum = coreNum;
+            }
+        }
+    }
+    // 銆怉1 瀹為獙 2026-11-07 21:30锛氭斁寮€闈炲榻愬舰鐘剁殑澶氭牳銆?    // 瀹樻柟瀹炵幇锛坥ps-math-ref/ops-nn/index/quant_update_scatter/op_host/arch35/
+    // quant_update_scatter_tiling_arch35.cpp L250-253锛夋槸杩欐牱鍒囨牳鐨勶細
+    //     totalBs = updates.Dim0 * Dim1;  eachCoreBsNum = CeilDiv(totalBs, coreNum);
+    //     coreNum = CeilDiv(totalBs, eachCoreBsNum);
+    // 涔熷氨鏄瀹冩寜 batch 鍧楅摵婊℃墍鏈夋牳锛?*涓庢渶鍚庝竴缁存槸鍚?32B 瀵归綈瀹屽叏鏃犲叧**銆?    // 鑰屾垜浠繖閲屽巻鍙蹭笂鍥犱负"鏍囬噺 SetValue 缁?AIV 鐨?L1 D-Cache 鍥炲啓锛屼袱鏍稿叡浜悓涓€ 32B
+    // 缂撳瓨琛屼細浜掔浉瑕嗙洊"杩欐潯椤捐檻锛屾妸闈炲榻愬舰鐘讹紙vecPath==0锛変竴寰嬮拤鎴愬崟鏍?鈥斺€?浜庢槸 TP5
+    // 锛堥潪瀵归綈銆佹渶澶х敤渚嬶級鏁村彴鏈哄櫒鍙敤涓€涓牳锛岃繖灏辨槸 10.5渭s vs 鏈€浼?4.26渭s 鐨勯噺绾у樊銆?    // 鏈疆鎶?vecPath 鏉′欢鍘绘帀锛屽彧楠岃瘉"澶氭牳鏈韩"鑳戒笉鑳芥嬁鍥炴椂闂达細
+    //   閫氳繃涓斿彉蹇?鈬?閭ｆ潯缂撳瓨琛岄【铏戝湪瀹為檯鏁版嵁涓婂奖鍝嶅皬浜庢敹鐩?鈬?缁х画鎶婃參璺緞鎹㈡垚 Pad 鍐欙紱
+    //   鍑虹幇 WA锛堝鍗婂彧閿欏湪琛岃竟鐣岄偅鍑犱釜瀛楄妭锛夆噿 椤捐檻琚瘉瀹?鈬?鏀逛负鎸?32B 瀵归綈鐨勫瓧鑺傚尯闂村垏鏍搞€?    if (rowNum > 0 && !QUS_ALLOW_MULTICORE) {
+        blockNum = 1;
+        blockFactor = rowNum;
+    }
+    if (blockNum < 1) {
+        blockNum = 1;
+    }
+
+    // ---- dtype 鍒ゅ埆锛堜笌 def.cpp 鐨?dtype 缁勫悎涓€涓€瀵瑰簲锛?---
+    auto updDesc = context->GetInputDesc(2);
+    const ge::DataType updDtype = (updDesc != nullptr) ? updDesc->GetDataType() : ge::DT_FLOAT16;
+    auto idxDesc = context->GetInputDesc(1);
+    const ge::DataType idxDtype = (idxDesc != nullptr) ? idxDesc->GetDataType() : ge::DT_INT32;
+    const int64_t idxIs64 = (idxDtype == ge::DT_INT64) ? 1 : 0;
+
+    // ---- 鍙€夎緭鍏?quant_zero_points ----
+    // 缂虹渷鐨勫彲閫夎緭鍏ュ湪妗嗘灦閲屼笉鏄?nullptr锛欸etInputShape/GetInputDesc 浼氳繑鍥?    // 銆屽瓨鍦ㄤ絾 0 鍏冪礌銆嶇殑绌烘弿杩般€傛棫鍒ゆ嵁 (zpSs || zpDesc) 浜庢槸鎶娿€岀敤渚嬫病浼?zp銆嶈鍒ゆ垚 hasZp=1
+    // 鈬?kernel 鎷?zp 鐨勭┖鍩哄潃鍘诲彂 DMA 鈬?鍙堜竴涓繘绋嬬骇宕╂簝銆傛寜銆屾弿杩板瓨鍦ㄤ笖鍏冪礌鏁?> 0銆嶅垽瀹氥€?    const gert::StorageShape* zpSs = context->GetInputShape(4);
+    const gert::CompileTimeTensorDesc* zpDesc = context->GetInputDesc(4);
+    int64_t hasZp = 0;
+    if (zpSs != nullptr && zpDesc != nullptr && zpSs->GetStorageShape().GetShapeSize() > 0) {
+        hasZp = 1;
+    }
+
+    if (quSelCap > 2 && planeRest > 1) {
+        if ((planeRest % blockFactor) != 0 && (blockFactor % planeRest) != 0) {
+            blockNum = (rowNum < 2) ? rowNum : 2;
+            if (blockNum < 1) { blockNum = 1; }
+            blockFactor = CeilDiv(rowNum, blockNum);
+            if (blockFactor < 1) { blockFactor = 1; }
+            blockNum = CeilDiv(rowNum, blockFactor);
+            quSelCap = 2;
+        }
+    }
+    tiling->blockFactor = static_cast<int32_t>(blockFactor);
+    tiling->rowNum = static_cast<int32_t>(rowNum);
+    tiling->rowWidth = static_cast<int32_t>(rowWidth);
+    tiling->axisLen = static_cast<int32_t>(axisLen);
+    tiling->blockK = static_cast<int32_t>(blockK);
+    tiling->planeRest = static_cast<int32_t>(planeRest);
+    tiling->idxNum = static_cast<int32_t>(idxNum);
+    tiling->quantLen = static_cast<int32_t>(quantLen);
+    tiling->quantStride = static_cast<int32_t>(quantStride);
+    tiling->colChunk = static_cast<int32_t>(colChunk);
+    // flags锛歜it0 reciprocal / bit1 vecOk / bit2 hasZp / bit3 idxIs64
+    // vecOk=1 鐨勫惈涔夛紙2026-11-05 璧凤級锛?琛屽 32B 鏁村潡 鈬?璧?DMA 鎼繍 + 鏍囬噺閲忓寲"銆?    // 瀹冧笉鍐嶆槸"璧板悜閲忕畻鏈摼"鐨勫紑鍏?鈥斺€?鍚戦噺閾惧凡搴熷純锛堝叚杞疄娴嬪悓涓€浠?29.17% 閿欒鐜囷級銆?    int32_t flags = 0;
+    if (reciprocal) { flags |= 1; }
+    if (vecPath) { flags |= 2; }
+    if (hasZp) { flags |= 4; }
+    if (idxIs64) { flags |= 8; }
+    tiling->flags = flags;
+    tiling->reserved = 0;
+
+    context->SetBlockDim(static_cast<uint32_t>(blockNum));
+
+    const uint64_t tilingKey = (updDtype == ge::DT_BF16)
+                                   ? GET_TPL_TILING_KEY(QUANTUPDATESCATTER_TPL_SCH_MODE_1)
+                                   : GET_TPL_TILING_KEY(QUANTUPDATESCATTER_TPL_SCH_MODE_0);
+    context->SetTilingKey(tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForQuantUpdateScatter([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct QuantUpdateScatterCompileInfo {};
+
+IMPL_OP_OPTILING(QuantUpdateScatter)
+    .Tiling(QuantUpdateScatterTilingFunc)
+    .TilingParse<QuantUpdateScatterCompileInfo>(TilingParseForQuantUpdateScatter);
+
+} // namespace optiling

@@ -1,0 +1,54 @@
+/*!
+ * \file concat_d_infershape.cpp
+ * \brief ConcatD shape inference
+ */
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+#include "op_common/log/log.h"
+
+using namespace ge;
+
+namespace ops {
+
+static ge::graphStatus InferShapeConcatD(gert::InferShapeContext* context)
+{
+    OP_CHECK_NULL_WITH_CONTEXT(context, context->GetAttrs());
+    const int64_t* axisPtr = context->GetAttrs()->GetAttrPointer<int64_t>(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, axisPtr);
+
+    gert::Shape* outShape = context->GetOutputShape(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, outShape);
+
+    const gert::Shape* firstShape = context->GetDynamicInputShape(0, 0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, firstShape);
+    const size_t rank = firstShape->GetDimNum();
+    OP_CHECK_IF(rank == 0, OP_LOGE(context, "scalar input is not supported"), return ge::GRAPH_FAILED);
+
+    int64_t axis = *axisPtr;
+    if (axis < 0) {
+        axis += static_cast<int64_t>(rank);
+    }
+    OP_CHECK_IF(axis < 0 || axis >= static_cast<int64_t>(rank), OP_LOGE(context, "concat_dim out of range"),
+                return ge::GRAPH_FAILED);
+
+    const size_t inputNum = context->GetComputeNodeInputNum();
+    OP_CHECK_IF(inputNum == 0, OP_LOGE(context, "no inputs"), return ge::GRAPH_FAILED);
+
+    int64_t axisTotal = 0;
+    for (size_t i = 0; i < inputNum; ++i) {
+        const gert::Shape* shape = context->GetDynamicInputShape(0, i);
+        OP_CHECK_NULL_WITH_CONTEXT(context, shape);
+        OP_CHECK_IF(shape->GetDimNum() != rank, OP_LOGE(context, "rank mismatch at input %zu", i),
+                    return ge::GRAPH_FAILED);
+        axisTotal += shape->GetDim(static_cast<size_t>(axis));
+    }
+
+    *outShape = *firstShape;
+    outShape->SetDim(static_cast<size_t>(axis), axisTotal);
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(ConcatD).InferShape(InferShapeConcatD);
+
+}  // namespace ops

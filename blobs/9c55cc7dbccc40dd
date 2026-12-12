@@ -1,0 +1,62 @@
+/*!
+ * \file confusion_transpose_d_infershape.cpp
+ * \brief ConfusionTransposeD 算子形状推导实现
+ */
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+
+using namespace ge;
+
+namespace ops {
+
+static ge::graphStatus InferShapeConfusionTransposeD(gert::InferShapeContext* context)
+{
+    const gert::Shape* inputShape = context->GetInputShape(0);
+    gert::Shape* outputShape = context->GetOutputShape(0);
+    const gert::RuntimeAttrs* attrs = context->GetAttrs();
+    if (inputShape == nullptr || outputShape == nullptr || attrs == nullptr) return ge::GRAPH_FAILED;
+    auto perm = attrs->GetListInt(0);
+    auto shape = attrs->GetListInt(1);
+    const bool* transposeFirst = attrs->GetBool(2);
+    if (transposeFirst == nullptr) return ge::GRAPH_FAILED;
+    // Empty int lists may be represented by nullptr. They are valid for a
+    // scalar input/output, where both ranks and the permutation rank are 0.
+    const size_t shapeRank = shape == nullptr ? 0 : shape->GetSize();
+    const size_t permRank = perm == nullptr ? 0 : perm->GetSize();
+    if (shapeRank > 16 || permRank > 16 || inputShape->GetDimNum() > 16) return ge::GRAPH_FAILED;
+    int64_t total = 1;
+    for (size_t i = 0; i < inputShape->GetDimNum(); ++i) {
+        if (inputShape->GetDim(i) < 0) { total = -1; break; }
+        total *= inputShape->GetDim(i);
+    }
+    int64_t dims[16] = {};
+    int64_t inferAt = -1;
+    int64_t product = 1;
+    for (size_t i = 0; i < shapeRank; ++i) {
+        dims[i] = shape->GetData()[i];
+        if (dims[i] == -1 && inferAt < 0) inferAt = static_cast<int64_t>(i);
+        else if (dims[i] < 0) return ge::GRAPH_FAILED;
+        else product *= dims[i];
+    }
+    if (inferAt >= 0 && total >= 0) {
+        if (product == 0 || total % product != 0) return ge::GRAPH_FAILED;
+        dims[inferAt] = total / product;
+    }
+    outputShape->SetDimNum(shapeRank);
+    for (size_t i = 0; i < shapeRank; ++i) {
+        int64_t d = dims[i];
+        if (!*transposeFirst) {
+            if (perm == nullptr) return ge::GRAPH_FAILED;
+            const int64_t p = perm->GetData()[i];
+            if (p < 0 || static_cast<size_t>(p) >= shapeRank) return ge::GRAPH_FAILED;
+            d = dims[p];
+        }
+        outputShape->SetDim(i, d);
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(ConfusionTransposeD).InferShape(InferShapeConfusionTransposeD);
+
+} // namespace ops

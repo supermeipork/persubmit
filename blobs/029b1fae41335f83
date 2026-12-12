@@ -1,0 +1,57 @@
+/*!
+ * \file ctc_loss_v2.cpp
+ * \brief CtcLossV2 算子 kernel 入口
+ */
+
+#include "ctc_loss_v2.h"
+
+#ifndef CTC_LOSS_V2_ENABLE_PROFILE
+#define CTC_LOSS_V2_ENABLE_PROFILE 0
+#endif
+
+#ifndef CTC_LOSS_V2_ENABLE_AIV_META
+#define CTC_LOSS_V2_ENABLE_AIV_META 0
+#endif
+
+enum class CtcLossV2TilingKey : uint32_t
+{
+    TILING_KEY_CTCLOSSV2_MODE_0 = 0, // int32 targets / lengths
+    TILING_KEY_CTCLOSSV2_MODE_1 = 1, // int64 targets / lengths
+};
+
+template <uint32_t schMode>
+__global__ __aicore__ void ctc_loss_v2(
+    GM_ADDR log_probs, GM_ADDR targets, GM_ADDR input_lengths, GM_ADDR target_lengths,
+    GM_ADDR neg_log_likelihood, GM_ADDR log_alpha, GM_ADDR workspace, GM_ADDR tiling)
+{
+    (void)workspace;
+    REGISTER_TILING_DEFAULT(CtcLossV2TilingData);
+    GET_TILING_DATA_WITH_STRUCT(CtcLossV2TilingData, tilingData, tiling);
+
+#if CTC_LOSS_V2_ENABLE_AIV_META
+    // Profiling-only AIV metadata. It is disabled by default because CANN
+    // 9.0.0 has a multi-entry registration issue with AIV_ONLY metadata.
+    // The emitted kernel metadata is surfaced by msprof as the kernel type.
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#endif
+
+#if CTC_LOSS_V2_ENABLE_PROFILE
+    // Reserved msprof event points (compile with CTC_LOSS_V2_ENABLE_PROFILE=1):
+    //   PROF_PREFETCH -> PrefetchLogProbRow
+    //   PROF_DP       -> ComputeStep
+    //   PROF_EMIT     -> EmitAlphaRow
+    //   PROF_LOSS     -> LossFromStates / WriteLoss
+    // Per-sample cycle counts are printed by Process().
+#endif
+
+    if constexpr (schMode == static_cast<uint32_t>(CtcLossV2TilingKey::TILING_KEY_CTCLOSSV2_MODE_0)) {
+        NsCtcLossV2::CtcLossV2<int32_t> op;
+        op.Init(log_probs, targets, input_lengths, target_lengths, neg_log_likelihood, log_alpha, &tilingData);
+        op.Process();
+    }
+    if constexpr (schMode == static_cast<uint32_t>(CtcLossV2TilingKey::TILING_KEY_CTCLOSSV2_MODE_1)) {
+        NsCtcLossV2::CtcLossV2<int64_t> op;
+        op.Init(log_probs, targets, input_lengths, target_lengths, neg_log_likelihood, log_alpha, &tilingData);
+        op.Process();
+    }
+}

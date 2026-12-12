@@ -1,0 +1,374 @@
+/*!
+ * \file layer_norm_v3_bf16col.h
+ * \brief LayerNormV3 key-8 bf16 column-chain instance (N = 16/32/64, M-heavy).
+ *
+ * The reference golden performs a sequential bf16 RNE accumulation per row.
+ * This instance keeps that per-row order but transposes an R-row block so each
+ * lane carries one row: every column step is one vector add + RNE round, so the
+ * scalar dependency chain of length N is replaced by N vector steps.
+ */
+#ifndef LAYERNORMV3_BF16COL_H
+#define LAYERNORMV3_BF16COL_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "layer_norm_v3_tiling_data.h"
+
+namespace NsLayerNormV3 {
+using namespace AscendC;
+
+constexpr int32_t BF16COL_ROWS = 64;
+
+__aicore__ inline float ColBf16ToFloat(uint16_t bits)
+{
+    uint32_t u = static_cast<uint32_t>(bits) << 16;
+    return AscendC::GetScalarBitcodeValue<uint32_t, float>(u);
+}
+
+__aicore__ inline uint16_t ColFloatToBf16(float f)
+{
+    uint32_t u = AscendC::GetScalarBitcodeValue<float, uint32_t>(f);
+    uint32_t lsb = (u >> 16) & 1u;
+    uint32_t rounded = u + 0x7FFFu + lsb;
+    uint32_t special = 0u - static_cast<uint32_t>((u & 0x7F800000u) == 0x7F800000u);
+    return static_cast<uint16_t>(((u >> 16) & special) | ((rounded >> 16) & ~special));
+}
+
+__aicore__ inline void ColRoundBf16(const LocalTensor<float>& buf, const LocalTensor<uint32_t>& tmp,
+                                    uint32_t count)
+{
+    LocalTensor<uint32_t> u = buf.template ReinterpretCast<uint32_t>();
+    ShiftRight(tmp, u, static_cast<uint32_t>(16), count);
+    ShiftLeft(tmp, tmp, static_cast<uint32_t>(31), count);
+    ShiftRight(tmp, tmp, static_cast<uint32_t>(31), count);
+    LocalTensor<int32_t> ui = u.template ReinterpretCast<int32_t>();
+    Adds(ui, ui, static_cast<int32_t>(0x7FFF), count);
+    Add(ui, ui, tmp.template ReinterpretCast<int32_t>(), count);
+    ShiftRight(u, u, static_cast<uint32_t>(16), count);
+    ShiftLeft(u, u, static_cast<uint32_t>(16), count);
+}
+
+template <typename T>
+class LayerNormV3Bf16Col {
+public:
+    __aicore__ inline LayerNormV3Bf16Col() {}
+
+    __aicore__ inline void InitCol(GM_ADDR x, GM_ADDR gamma, GM_ADDR beta, GM_ADDR y,
+                                   GM_ADDR mean, GM_ADDR rstd,
+                                   const LayerNormV3TilingData* tilingData);
+    __aicore__ inline void ProcessCol();
+
+private:
+    __aicore__ inline void SpecialBlock(int64_t row, int64_t rows, const LocalTensor<float>& xf,
+                                        const LocalTensor<T>& raw, const LocalTensor<float>& gF,
+                                        const LocalTensor<float>& bF, const LocalTensor<float>& mean,
+                                        const LocalTensor<float>& rstd);
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> bRaw;    // R*N bf16 (input / output staging)
+    TBuf<TPosition::VECCALC> bXf;     // R*N f32 (row-major widened x, then y)
+    TBuf<TPosition::VECCALC> bCol;    // R*N f32 (column-major x, then d, then y)
+    TBuf<TPosition::VECCALC> bSq;     // R*N f32 (bf16-rounded squared deviations)
+    TBuf<TPosition::VECCALC> bFwd;    // R*N int32 forward gather offsets (bytes)
+    TBuf<TPosition::VECCALC> bInv;    // R*N int32 inverse gather offsets (bytes)
+    TBuf<TPosition::VECCALC> bAcc;    // R f32 running accumulation
+    TBuf<TPosition::VECCALC> bMean;   // R f32 per-row mean
+    TBuf<TPosition::VECCALC> bRstd;   // R f32 per-row rstd
+    TBuf<TPosition::VECCALC> bTmp;    // R f32 RNE scratch
+    TBuf<TPosition::VECCALC> bStat;   // 2*R bf16 mean/rstd staging
+    TBuf<TPosition::VECCALC> bG;      // N f32 gamma
+    TBuf<TPosition::VECCALC> bB;      // N f32 beta
+
+    GlobalTensor<T> gmX;
+    GlobalTensor<T> gmY;
+    GlobalTensor<T> gmMean;
+    GlobalTensor<T> gmRstd;
+    GlobalTensor<T> gmG;
+    GlobalTensor<T> gmB;
+
+    int64_t totalRows_ = 0;
+    int64_t normNum_ = 0;
+    int64_t rowStart_ = 0;
+    int64_t rowCount_ = 0;
+    float invN_ = 1.0f;
+    float eps_ = 1e-5f;
+    bool hasMean_ = false;
+    bool hasRstd_ = false;
+};
+
+template <typename T>
+__aicore__ inline void LayerNormV3Bf16Col<T>::InitCol(GM_ADDR x, GM_ADDR gamma, GM_ADDR beta,
+                                                      GM_ADDR y, GM_ADDR mean, GM_ADDR rstd,
+                                                      const LayerNormV3TilingData* tilingData)
+{
+    totalRows_ = tilingData->totalRows;
+    normNum_ = tilingData->normNum;
+    invN_ = tilingData->invNormNum;
+    eps_ = tilingData->epsilon;
+    hasMean_ = (mean != nullptr) && (totalRows_ > 0);
+    hasRstd_ = (rstd != nullptr) && (totalRows_ > 0);
+
+    const int64_t blockIdx = static_cast<int64_t>(GetBlockIdx());
+    const int64_t usedCoreNum = tilingData->usedCoreNum;
+    const int64_t rowsPerCore = tilingData->rowsPerCore;
+    const int64_t remainder = tilingData->rowsRemainder;
+    rowStart_ = blockIdx * rowsPerCore + ((blockIdx < remainder) ? blockIdx : remainder);
+    rowCount_ = rowsPerCore + ((blockIdx < remainder) ? 1 : 0);
+    if (blockIdx >= usedCoreNum) {
+        rowCount_ = 0;
+    }
+
+    gmX.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(x), totalRows_ * normNum_);
+    gmY.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(y), totalRows_ * normNum_);
+    if (hasMean_) {
+        gmMean.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(mean), totalRows_);
+    }
+    if (hasRstd_) {
+        gmRstd.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(rstd), totalRows_);
+    }
+    gmG.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(gamma), normNum_);
+    gmB.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(beta), normNum_);
+
+    const int64_t elems = BF16COL_ROWS * normNum_;
+    const int64_t rows = BF16COL_ROWS;
+    pipe.InitBuffer(bRaw, elems * static_cast<int64_t>(sizeof(T)));
+    pipe.InitBuffer(bXf, elems * static_cast<int64_t>(sizeof(float)));
+    pipe.InitBuffer(bCol, elems * static_cast<int64_t>(sizeof(float)));
+    pipe.InitBuffer(bSq, elems * static_cast<int64_t>(sizeof(float)));
+    pipe.InitBuffer(bFwd, elems * static_cast<int64_t>(sizeof(int32_t)));
+    pipe.InitBuffer(bInv, elems * static_cast<int64_t>(sizeof(int32_t)));
+    pipe.InitBuffer(bAcc, rows * static_cast<int64_t>(sizeof(float)));
+    pipe.InitBuffer(bMean, rows * static_cast<int64_t>(sizeof(float)));
+    pipe.InitBuffer(bRstd, rows * static_cast<int64_t>(sizeof(float)));
+    pipe.InitBuffer(bTmp, rows * static_cast<int64_t>(sizeof(float)));
+    pipe.InitBuffer(bStat, 2 * rows * static_cast<int64_t>(sizeof(T)));
+    pipe.InitBuffer(bG, normNum_ * static_cast<int64_t>(sizeof(float)));
+    pipe.InitBuffer(bB, normNum_ * static_cast<int64_t>(sizeof(float)));
+
+    LocalTensor<T> raw = bRaw.Get<T>();
+    LocalTensor<float> gF = bG.Get<float>();
+    LocalTensor<float> bF = bB.Get<float>();
+    LocalTensor<uint16_t> rawBits = raw.template ReinterpretCast<uint16_t>();
+
+    // Stage gamma and beta next to each other in bRaw, then widen exactly.
+    DataCopyExtParams p(static_cast<uint16_t>(1),
+                        static_cast<uint32_t>(normNum_ * sizeof(T)),
+                        static_cast<uint32_t>(0), static_cast<uint32_t>(0),
+                        static_cast<uint32_t>(0));
+    DataCopyPadExtParams<T> pad;
+    DataCopyPad(raw, gmG[0], p, pad);
+    DataCopyPad(raw[normNum_], gmB[0], p, pad);
+    SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+    for (int64_t j = 0; j < normNum_; ++j) {
+        gF.SetValue(static_cast<uint32_t>(j),
+                    ColBf16ToFloat(rawBits.GetValue(static_cast<uint32_t>(j))));
+        bF.SetValue(static_cast<uint32_t>(j),
+                    ColBf16ToFloat(rawBits.GetValue(static_cast<uint32_t>(normNum_ + j))));
+    }
+
+    LocalTensor<float> xf = bXf.Get<float>();
+    LocalTensor<float> colScratch = bCol.Get<float>();
+
+    // Forward offsets: output o = j*R + r reads packed r*N + j (bytes).
+    // Inverse offsets: packed p = r*N + j reads column j*R + r (bytes).
+    // bXf/bCol are int32 scratch here; they are zeroed/reused after this block.
+    LocalTensor<int32_t> idx = bFwd.Get<int32_t>();
+    LocalTensor<int32_t> inv = bInv.Get<int32_t>();
+    LocalTensor<int32_t> quo = xf.template ReinterpretCast<int32_t>();
+    LocalTensor<int32_t> rem = colScratch.template ReinterpretCast<int32_t>();
+    CreateVecIndex(idx, 0, static_cast<int32_t>(elems));
+    const int32_t elems32 = static_cast<int32_t>(elems);
+    const int32_t n32 = static_cast<int32_t>(normNum_);
+    int32_t logn = (normNum_ == 16) ? 4 : ((normNum_ == 32) ? 5 : 6);
+    // inverse first, while idx still holds the packed index
+    ShiftRight(quo, idx, logn, elems32);                    // r = p >> logn
+    ShiftLeft(rem, quo, logn, elems32);
+    Sub(rem, idx, rem, elems32);                            // j = p & (N-1)
+    Muls(rem, rem, BF16COL_ROWS * 4, elems32);
+    Muls(quo, quo, 4, elems32);
+    Add(inv, rem, quo, elems32);                            // (j*R + r)*4
+    // forward (reuses idx and overwrites it at the final Add)
+    ShiftRight(quo, idx, 6, elems32);                       // j = o >> 6
+    ShiftLeft(rem, quo, 6, elems32);
+    Sub(rem, idx, rem, elems32);                            // r = o & 63
+    Muls(rem, rem, n32 * 4, elems32);
+    Muls(quo, quo, 4, elems32);
+    Add(idx, rem, quo, elems32);                            // (r*N + j)*4
+    PipeBarrier<PIPE_V>();
+    Duplicate(xf, 0.0f, static_cast<int32_t>(elems));
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+}
+
+template <typename T>
+__aicore__ inline void LayerNormV3Bf16Col<T>::SpecialBlock(
+    int64_t row, int64_t rows, const LocalTensor<float>& xf, const LocalTensor<T>& raw,
+    const LocalTensor<float>& gF, const LocalTensor<float>& bF, const LocalTensor<float>& mean,
+    const LocalTensor<float>& rstd)
+{
+    LocalTensor<uint16_t> rawBits = raw.template ReinterpretCast<uint16_t>();
+    const float nF = static_cast<float>(normNum_);
+    for (int64_t r = 0; r < rows; ++r) {
+        const int64_t base = r * normNum_;
+        uint16_t sumBits = 0;
+        for (int64_t i = 0; i < normNum_; ++i) {
+            sumBits = ColFloatToBf16(ColBf16ToFloat(sumBits) +
+                                     xf.GetValue(static_cast<uint32_t>(base + i)));
+        }
+        const uint16_t meanBits = ColFloatToBf16(ColBf16ToFloat(sumBits) / nF);
+        const float meanF = ColBf16ToFloat(meanBits);
+        uint16_t sqBits = 0;
+        for (int64_t i = 0; i < normNum_; ++i) {
+            const uint16_t db = ColFloatToBf16(xf.GetValue(static_cast<uint32_t>(base + i)) - meanF);
+            const float df = ColBf16ToFloat(db);
+            const uint16_t sqb = ColFloatToBf16(df * df);
+            sqBits = ColFloatToBf16(ColBf16ToFloat(sqBits) + ColBf16ToFloat(sqb));
+        }
+        const uint16_t varBits = ColFloatToBf16(ColBf16ToFloat(sqBits) / nF);
+        const float rstdF = 1.0f / sqrt(ColBf16ToFloat(varBits) + eps_);
+        mean.SetValue(static_cast<uint32_t>(r), meanF);
+        rstd.SetValue(static_cast<uint32_t>(r), rstdF);
+        for (int64_t i = 0; i < normNum_; ++i) {
+            const uint16_t db = ColFloatToBf16(xf.GetValue(static_cast<uint32_t>(base + i)) - meanF);
+            const float d = ColBf16ToFloat(db);
+            const float yv = d * rstdF * gF.GetValue(static_cast<uint32_t>(i)) +
+                             bF.GetValue(static_cast<uint32_t>(i));
+            rawBits.SetValue(static_cast<uint32_t>(base + i), ColFloatToBf16(yv));
+        }
+    }
+}
+
+template <typename T>
+__aicore__ inline void LayerNormV3Bf16Col<T>::ProcessCol()
+{
+    if (rowCount_ <= 0) {
+        return;
+    }
+    LocalTensor<T> raw = bRaw.Get<T>();
+    LocalTensor<float> xf = bXf.Get<float>();
+    LocalTensor<float> col = bCol.Get<float>();
+    LocalTensor<float> sq = bSq.Get<float>();
+    LocalTensor<float> acc = bAcc.Get<float>();
+    LocalTensor<float> mean = bMean.Get<float>();
+    LocalTensor<float> rstd = bRstd.Get<float>();
+    LocalTensor<float> tmpF = bTmp.Get<float>();
+    LocalTensor<uint32_t> tmpU = bTmp.Get<uint32_t>();
+    LocalTensor<T> stat = bStat.Get<T>();
+    LocalTensor<uint16_t> ybits = raw.template ReinterpretCast<uint16_t>();
+    LocalTensor<int32_t> fwd = bFwd.Get<int32_t>();
+    LocalTensor<int32_t> inv = bInv.Get<int32_t>();
+    LocalTensor<float> gF = bG.Get<float>();
+    LocalTensor<float> bF = bB.Get<float>();
+    const int32_t rowsLanes = BF16COL_ROWS;
+    const int32_t elems = static_cast<int32_t>(BF16COL_ROWS * normNum_);
+    const int32_t n32 = static_cast<int32_t>(normNum_);
+
+    for (int64_t row = rowStart_; row < rowStart_ + rowCount_; row += BF16COL_ROWS) {
+        int64_t rows = rowStart_ + rowCount_ - row;
+        if (rows > BF16COL_ROWS) {
+            rows = BF16COL_ROWS;
+        }
+        const int64_t count = rows * normNum_;
+
+        DataCopyExtParams pin(static_cast<uint16_t>(1),
+                              static_cast<uint32_t>(count * sizeof(T)),
+                              static_cast<uint32_t>(0), static_cast<uint32_t>(0),
+                              static_cast<uint32_t>(0));
+        DataCopyPadExtParams<T> pad;
+        DataCopyPad(raw, gmX[row * normNum_], pin, pad);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        Cast(xf, raw, RoundMode::CAST_NONE, static_cast<int32_t>(count));
+        // Block-level non-finite guard: one Abs+ReduceMax instead of a per-row
+        // branch.  A special block takes the exact scalar chain; the fast path
+        // stays free of data-dependent branches.
+        Abs(sq, xf, static_cast<int32_t>(count));
+        ReduceMax(acc, sq, col, static_cast<int32_t>(count));
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        const float maxAbs = acc.GetValue(0);
+        // Only non-finite blocks need the scalar fallback; finite extremes
+        // (1e20/1e30) follow the same exact chain as the reference and stay on
+        // the fast path.  NaN fails both comparisons, Inf fails the <= bound.
+        if (!(maxAbs <= 3.0e38f)) {
+            SpecialBlock(row, rows, xf, raw, gF, bF, mean, rstd);
+        } else {
+            Gather(col, xf, fwd.template ReinterpretCast<uint32_t>(), 0,
+                   static_cast<uint32_t>(elems));
+
+            // Pass 1: per-row sequential bf16 sum, one column vector step at a time.
+            Duplicate(acc, 0.0f, rowsLanes);
+            for (int32_t j = 0; j < n32; ++j) {
+                Add(acc, acc, col[j * rowsLanes], rowsLanes);
+                ColRoundBf16(acc, tmpU, static_cast<uint32_t>(rowsLanes));
+            }
+            Muls(acc, acc, invN_, rowsLanes);
+            ColRoundBf16(acc, tmpU, static_cast<uint32_t>(rowsLanes));
+            Adds(mean, acc, 0.0f, rowsLanes);
+
+            // d = bf16(x - mean); s = bf16(d^2), both per column.
+            for (int32_t j = 0; j < n32; ++j) {
+                Sub(col[j * rowsLanes], col[j * rowsLanes], mean, rowsLanes);
+                ColRoundBf16(col[j * rowsLanes], tmpU, static_cast<uint32_t>(rowsLanes));
+                Mul(sq[j * rowsLanes], col[j * rowsLanes], col[j * rowsLanes], rowsLanes);
+                ColRoundBf16(sq[j * rowsLanes], tmpU, static_cast<uint32_t>(rowsLanes));
+            }
+
+            // Pass 2: per-row sequential bf16 sum of the rounded squares.
+            Duplicate(acc, 0.0f, rowsLanes);
+            for (int32_t j = 0; j < n32; ++j) {
+                Add(acc, acc, sq[j * rowsLanes], rowsLanes);
+                ColRoundBf16(acc, tmpU, static_cast<uint32_t>(rowsLanes));
+            }
+            Muls(acc, acc, invN_, rowsLanes);
+            ColRoundBf16(acc, tmpU, static_cast<uint32_t>(rowsLanes));
+            Adds(acc, acc, eps_, rowsLanes);
+            Sqrt(acc, acc, rowsLanes);
+            Duplicate(tmpF, 1.0f, rowsLanes);
+            Div(rstd, tmpF, acc, rowsLanes);
+
+            // y = bf16(bf16(x - mean) * rstd * gamma + beta), per column.
+            for (int32_t j = 0; j < n32; ++j) {
+                Mul(col[j * rowsLanes], col[j * rowsLanes], rstd, rowsLanes);
+                Muls(col[j * rowsLanes], col[j * rowsLanes],
+                     gF.GetValue(static_cast<uint32_t>(j)), rowsLanes);
+                Adds(col[j * rowsLanes], col[j * rowsLanes],
+                     bF.GetValue(static_cast<uint32_t>(j)), rowsLanes);
+                ColRoundBf16(col[j * rowsLanes], tmpU, static_cast<uint32_t>(rowsLanes));
+            }
+            Gather(xf, col, inv.template ReinterpretCast<uint32_t>(), 0,
+                   static_cast<uint32_t>(count));
+            Cast(raw, xf, RoundMode::CAST_RINT, static_cast<int32_t>(count));
+        }
+
+        Cast(stat, mean, RoundMode::CAST_RINT, rowsLanes);
+        Cast(stat[rowsLanes], rstd, RoundMode::CAST_RINT, rowsLanes);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        if (hasMean_) {
+            DataCopyExtParams pm(static_cast<uint16_t>(1),
+                                 static_cast<uint32_t>(rows * sizeof(T)),
+                                 static_cast<uint32_t>(0), static_cast<uint32_t>(0),
+                                 static_cast<uint32_t>(0));
+            DataCopyPad(gmMean[row], stat, pm);
+        }
+        if (hasRstd_) {
+            DataCopyExtParams pr(static_cast<uint16_t>(1),
+                                 static_cast<uint32_t>(rows * sizeof(T)),
+                                 static_cast<uint32_t>(0), static_cast<uint32_t>(0),
+                                 static_cast<uint32_t>(0));
+            DataCopyPad(gmRstd[row], stat[rowsLanes], pr);
+        }
+        DataCopyExtParams py(static_cast<uint16_t>(1),
+                             static_cast<uint32_t>(count * sizeof(T)),
+                             static_cast<uint32_t>(0), static_cast<uint32_t>(0),
+                             static_cast<uint32_t>(0));
+        DataCopyPad(gmY[row * normNum_], raw, py);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+    }
+}
+
+} // namespace NsLayerNormV3
+
+#endif // LAYERNORMV3_BF16COL_H

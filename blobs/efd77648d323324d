@@ -1,0 +1,74 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#ifndef _CONFUSIONTRANSPOSED_TILING_DATA_H_
+#define _CONFUSIONTRANSPOSED_TILING_DATA_H_
+
+#include <cstdint>
+
+constexpr int32_t CTD_MAX_RANK = 8;
+
+struct ConfusionTransposeDTilingData {
+    int64_t totalNum = 0;                       
+
+    int64_t elemSize = 1;                       
+
+    int64_t rank = 0;                           
+
+
+    int64_t dims[CTD_MAX_RANK] = {};            
+
+    int64_t inStride[CTD_MAX_RANK] = {};        
+
+    int64_t rowStride[CTD_MAX_RANK] = {};       
+
+
+    int64_t innerLen = 0;                       
+
+    int64_t innerStride = 0;                    
+
+    int64_t outerNum = 0;                       
+
+    int64_t srcSpan = 0;                        
+
+
+    int64_t ubFactor = 0;                       
+
+    int64_t tileElems = 0;                      
+
+    int64_t mode = 0;                           
+
+
+    
+
+    
+
+    
+
+    
+
+    int64_t tileRows = 0;                       
+
+    int64_t tileCols = 0;                       
+
+    int64_t reserved[2] = {};                   
+
+};
+
+#endif 
+

@@ -1,0 +1,24 @@
+/*!
+ * \file sync_batch_norm_gather_stats_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _SYNCBATCHNORMGATHERSTATS_TILING_DATA_H_
+#define _SYNCBATCHNORMGATHERSTATS_TILING_DATA_H_
+
+struct SyncBatchNormGatherStatsTilingData {
+    // === 冻结的前三个字段：名字 / 类型 / 顺序一律不许改动 ===
+    // （kernel UT fixture 按名赋值 totalNum=blockFactor=ubFactor=6，
+    //   host UT 按声明序把整块序列化成 int64 文本）
+    int64_t totalNum = 0;     // 总元素数量（通道数 C）
+    int64_t blockFactor = 1;  // 每个核处理的元素数量
+    int64_t ubFactor = 0;     // 每次 UB 分轮处理的元素数量
+
+    // === 以下字段只能在末尾追加 ===
+    float momentum = 0.0f;      // 动量因子（host 从 Attr 读入，缺省 0.1）
+    float eps = 0.0f;           // 数值稳定项（host 从 Attr 读入，缺省 1e-5）
+    int64_t worldSize = 1;      // total_sum / total_square_sum 的设备维 W（<=0 视为 1）
+    int64_t countIsInt64 = 0;   // sample_count dtype 标志：1=int64，其它=按 int32
+    int64_t coreNum = 1;        // 本次使用的核数（<=0 视为 1，kernel 仅作冗余信息）
+};
+#endif

@@ -1,0 +1,59 @@
+/*!
+ * \file layer_norm_v3_infershape.cpp
+ * \brief LayerNormV3 算子形状推导实现
+ */
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+
+using namespace ge;
+
+namespace ops {
+
+static ge::graphStatus InferShapeLayerNormV3(gert::InferShapeContext* context)
+{
+    const gert::Shape* xShape = context->GetInputShape(0);
+    if (xShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    const int64_t rank = static_cast<int64_t>(xShape->GetDimNum());
+
+    auto attrs = context->GetAttrs();
+    int64_t beginNormAxis = 0;
+    if (attrs != nullptr && attrs->GetAttrPointer<int64_t>(0) != nullptr) {
+        beginNormAxis = *attrs->GetAttrPointer<int64_t>(0);
+    }
+    if (beginNormAxis < 0) {
+        beginNormAxis += rank;
+    }
+    if (beginNormAxis < 0) {
+        beginNormAxis = 0;
+    }
+    if (beginNormAxis > rank) {
+        beginNormAxis = rank;
+    }
+
+    // y: same shape as x
+    gert::Shape* yShape = context->GetOutputShape(0);
+    if (yShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    *yShape = *xShape;
+
+    // mean / rstd: keep leading dims, set normalized dims to 1
+    gert::Shape reducedShape = *xShape;
+    for (int64_t i = beginNormAxis; i < rank; ++i) {
+        reducedShape.SetDim(static_cast<size_t>(i), 1);
+    }
+    for (size_t i = 1; i < 3; ++i) {
+        gert::Shape* outShape = context->GetOutputShape(i);
+        if (outShape != nullptr) {
+            *outShape = reducedShape;
+        }
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(LayerNormV3).InferShape(InferShapeLayerNormV3);
+
+} // namespace ops

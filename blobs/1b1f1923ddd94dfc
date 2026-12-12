@@ -1,0 +1,25 @@
+/*!
+ * \file concat_d.cpp
+ * \brief ConcatD kernel entry
+ *
+ * There is deliberately a single template instantiation: the kernel moves raw
+ * bytes, so dtype does not select different code.  Keeping one binary keeps
+ * the instruction cache footprint and the dispatch cost minimal.
+ */
+
+#include "concat_d.h"
+
+extern "C" __global__ __aicore__ void concat_d(GM_ADDR inputValues, GM_ADDR outputData, GM_ADDR workspace,
+                                               GM_ADDR tiling)
+{
+    REGISTER_TILING_DEFAULT(ConcatDTilingData);
+    GET_TILING_DATA_WITH_STRUCT(ConcatDTilingData, tilingData, tiling);
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    (void)workspace;
+    if (tilingData.tileBytes <= 0 || tilingData.tensorNum <= 0 || tilingData.totalBytes <= 0) {
+        return;
+    }
+    NsConcatD::ConcatD op;
+    op.Init(inputValues, outputData, &tilingData);
+    op.Process();
+}

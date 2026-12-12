@@ -1,0 +1,95 @@
+/*!
+ * \file pad_v3_grad_infershape.cpp
+ * \brief PadV3Grad infer shape
+ */
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+
+using namespace ge;
+
+namespace ops {
+
+namespace {
+constexpr size_t MAX_DIMS = 8;
+
+inline bool ReadPads(const gert::Tensor* tensor, int64_t rank, bool contiguous, int64_t* front, int64_t* back)
+{
+    if (tensor == nullptr) {
+        return false;
+    }
+    if (tensor->GetShapeSize() != static_cast<int64_t>(2 * rank)) {
+        return false;
+    }
+    const ge::DataType dt = tensor->GetDataType();
+    const int32_t* p32 = (dt == ge::DT_INT32) ? tensor->GetData<int32_t>() : nullptr;
+    const int64_t* p64 = (dt == ge::DT_INT64) ? tensor->GetData<int64_t>() : nullptr;
+    if (p32 == nullptr && p64 == nullptr) {
+        return false;  // host data unavailable (or unsupported dtype)
+    }
+    for (int64_t i = 0; i < 2 * rank; ++i) {
+        int64_t v = 0;
+        if (p32 != nullptr) {
+            v = static_cast<int64_t>(p32[i]);
+        } else {
+            v = p64[i];
+        }
+        if (contiguous) {
+            if ((i & 1) == 0) {
+                front[i / 2] = v;
+            } else {
+                back[i / 2] = v;
+            }
+        } else {
+            if (i < rank) {
+                front[i] = v;
+            } else {
+                back[i - rank] = v;
+            }
+        }
+    }
+    return true;
+}
+}  // namespace
+
+static ge::graphStatus InferShapePadV3Grad(gert::InferShapeContext* context)
+{
+    if (context == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    const gert::Shape* xShape = context->GetInputShape(0);
+    gert::Shape* yShape = context->GetOutputShape(0);
+    if (xShape == nullptr || yShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    const gert::Shape& inShape = *xShape;
+    const int64_t rank = static_cast<int64_t>(inShape.GetDimNum());
+    if (rank <= 0 || rank > static_cast<int64_t>(MAX_DIMS)) {
+        return ge::GRAPH_FAILED;
+    }
+
+    const gert::Tensor* pTensor = context->GetInputTensor(1);
+    const gert::RuntimeAttrs* attrs = context->GetAttrs();
+    const bool* pcPtr = (attrs != nullptr) ? attrs->GetBool(1) : nullptr;
+    const bool contiguous = (pcPtr != nullptr) ? *pcPtr : true;
+
+    int64_t front[MAX_DIMS] = {0};
+    int64_t back[MAX_DIMS] = {0};
+    if (!ReadPads(pTensor, rank, contiguous, front, back)) {
+        return ge::GRAPH_FAILED;
+    }
+
+    yShape->SetDimNum(static_cast<size_t>(rank));
+    for (int64_t d = 0; d < rank; ++d) {
+        const int64_t out = inShape.GetDim(d) - front[d] - back[d];
+        if (out < 0) {
+            return ge::GRAPH_FAILED;
+        }
+        yShape->SetDim(static_cast<size_t>(d), out);
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(PadV3Grad).InferShape(InferShapePadV3Grad);
+
+}  // namespace ops

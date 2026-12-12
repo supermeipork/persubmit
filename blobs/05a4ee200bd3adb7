@@ -1,0 +1,570 @@
+/*!
+ * \file p_relu_grad_update.h
+ * \brief PReluGradUpdate 算子 kernel 类定义
+ *
+ * 语义（与内置 TBE / samples/reference.py 对齐）：
+ *   dx     = features > 0 ? grads        : weights[c] * grads
+ *   update = features > 0 ? 0            : features * grads
+ * weights 按通道维广播（c = (i / S) % C），内部 fp32 计算，输出回写输入 dtype。
+ *
+ * 流水结构：VECIN(grads/features) 双缓冲 CopyIn -> fp32 Compute(Compare/Select + Mul/Muls)
+ * -> VECOUT(dx/update) 双缓冲 CopyOut。
+ *
+ * 两条计算路径（kernel 内自判，保证任意 C/S 下都正确）：
+ *   A（段内标量乘）：S 满足 32B 对齐 且 S >= ubFactor（一个 UB tile 基本落在同一通道段内）
+ *                    段内 w[c] 为标量 -> Muls；
+ *   B（权重展开向量）：S 与 32B 不对齐（段界与 tile 界不一致）或 S < ubFactor（tile 跨多段）
+ *                    时，按段构造展开的权重向量 -> 向量 Mul。
+ * 两条路径均为对齐长度走向量、[0, ALIGN_COUNT) 的零头走标量，杜绝越界读写与漏算。
+ */
+
+#ifndef PRELUGRADUPDATE_H
+#define PRELUGRADUPDATE_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "p_relu_grad_update_tiling_data.h"
+#include "p_relu_grad_update_tiling_key.h"
+
+// bf16 标量类型名：该 CANN 版本中位于全局命名空间（AscendC:: 下无此名，平台实测报错）。
+// 若后续平台版本变化，只需修改下面这一行（入口 .cpp 同样引用该宏）。
+#ifndef PRELUGRADUPDATE_BF16_TYPE
+#define PRELUGRADUPDATE_BF16_TYPE bfloat16_t
+#endif
+
+namespace NsPReluGradUpdate {
+
+using namespace AscendC;
+
+constexpr int32_t BUFFER_NUM = 2;
+constexpr int64_t UB_VEC_BYTES = 32;
+
+__aicore__ inline float BitsToFloat(uint32_t bits)
+{
+    union {
+        uint32_t u;
+        float f;
+    } conv;
+    conv.u = bits;
+    return conv.f;
+}
+
+__aicore__ inline uint32_t FloatToBits(float val)
+{
+    union {
+        uint32_t u;
+        float f;
+    } conv;
+    conv.f = val;
+    return conv.u;
+}
+
+__aicore__ inline float HalfBitsToFloat(uint16_t h)
+{
+    uint32_t sign = (static_cast<uint32_t>(h) >> 15U) & 0x1U;
+    uint32_t exp = (static_cast<uint32_t>(h) >> 10U) & 0x1FU;
+    uint32_t man = static_cast<uint32_t>(h) & 0x3FFU;
+    float absVal = 0.0f;
+    if (exp == 0U) {
+        absVal = static_cast<float>(man) * (1.0f / 16777216.0f); // 2^-24
+    } else if (exp == 0x1FU) {
+        absVal = BitsToFloat(0x7F800000U | ((man != 0U) ? 0x200000U : 0U));
+    } else {
+        absVal = BitsToFloat(((exp + 102U) << 23) | (man << 13));
+    }
+    return (sign != 0U) ? -absVal : absVal;
+}
+
+__aicore__ inline float Bfloat16BitsToFloat(uint16_t h)
+{
+    return BitsToFloat(static_cast<uint32_t>(h) << 16U);
+}
+
+__aicore__ inline uint16_t FloatToHalfBits(float val)
+{
+    uint32_t bits = FloatToBits(val);
+    uint32_t sign16 = (bits >> 16U) & 0x8000U;
+    int32_t exp = static_cast<int32_t>((bits >> 23U) & 0xFFU) - 127;
+    uint32_t man = bits & 0x7FFFFFU;
+    if (exp == 128) {
+        return static_cast<uint16_t>(sign16 | ((man == 0U) ? 0x7C00U : 0x7E00U));
+    }
+    int32_t hExp = exp + 15;
+    if (hExp >= 31) {
+        return static_cast<uint16_t>(sign16 | 0x7C00U);
+    }
+    if (hExp <= 0) {
+        if (hExp < -10) {
+            return static_cast<uint16_t>(sign16);
+        }
+        uint32_t shift = static_cast<uint32_t>(14 - hExp);
+        uint32_t m = man | 0x800000U;
+        uint32_t dropped = m & ((1U << shift) - 1U);
+        uint32_t q = m >> shift;
+        uint32_t half = 1U << (shift - 1U);
+        if (dropped > half || (dropped == half && (q & 1U) != 0U)) {
+            q += 1U;
+        }
+        return static_cast<uint16_t>(sign16 | q);
+    }
+    uint32_t dropped = man & 0x3FFU;
+    uint32_t h = (static_cast<uint32_t>(hExp) << 10U) | (man >> 10U);
+    if (dropped > 0x200U || (dropped == 0x200U && (h & 1U) != 0U)) {
+        h += 1U;
+    }
+    return static_cast<uint16_t>(sign16 | h);
+}
+
+__aicore__ inline uint16_t FloatToBfloat16Bits(float val)
+{
+    uint32_t bits = FloatToBits(val);
+    if (((bits >> 23U) & 0xFFU) == 0xFFU && (bits & 0x7FFFFFU) != 0U) {
+        return static_cast<uint16_t>(((bits >> 16U) & 0x7F80U) | 0x40U);
+    }
+    return static_cast<uint16_t>((bits + 0x7FFFU + ((bits >> 16U) & 1U)) >> 16U);
+}
+
+// dtype 相关的标量桥接：按位转换，不依赖 16 位标量类型的内部构造 API
+template <typename T>
+__aicore__ inline float BitsToFloatScalar(uint32_t bits);
+
+template <>
+__aicore__ inline float BitsToFloatScalar<float>(uint32_t bits)
+{
+    return BitsToFloat(bits);
+}
+
+template <>
+__aicore__ inline float BitsToFloatScalar<half>(uint32_t bits)
+{
+    return HalfBitsToFloat(static_cast<uint16_t>(bits & 0xFFFFU));
+}
+
+template <>
+__aicore__ inline float BitsToFloatScalar<PRELUGRADUPDATE_BF16_TYPE>(uint32_t bits)
+{
+    return Bfloat16BitsToFloat(static_cast<uint16_t>(bits & 0xFFFFU));
+}
+
+template <typename T>
+__aicore__ inline uint32_t FloatToScalarBits(float val);
+
+template <>
+__aicore__ inline uint32_t FloatToScalarBits<float>(float val)
+{
+    return FloatToBits(val);
+}
+
+template <>
+__aicore__ inline uint32_t FloatToScalarBits<half>(float val)
+{
+    return static_cast<uint32_t>(FloatToHalfBits(val));
+}
+
+template <>
+__aicore__ inline uint32_t FloatToScalarBits<PRELUGRADUPDATE_BF16_TYPE>(float val)
+{
+    return static_cast<uint32_t>(FloatToBfloat16Bits(val));
+}
+
+template <typename T>
+class PReluGradUpdate {
+public:
+    __aicore__ inline PReluGradUpdate(){};
+
+    __aicore__ inline void Init(GM_ADDR grads, GM_ADDR features, GM_ADDR weights, GM_ADDR dx, GM_ADDR update, const PReluGradUpdateTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    static constexpr int64_t ELEMENT_BYTES = static_cast<int64_t>(sizeof(T));
+    static constexpr int64_t ALIGN_COUNT = UB_VEC_BYTES / ELEMENT_BYTES;
+
+    __aicore__ inline float LoadVal(const GlobalTensor<T>& gm, int64_t idx)
+    {
+        union {
+            T payload;
+            uint32_t bits;
+        } conv;
+        conv.payload = gm.ReadScalar<T>(idx);
+        return BitsToFloatScalar<T>(conv.bits);
+    }
+
+    __aicore__ inline void StoreVal(GlobalTensor<T>& gm, int64_t idx, float val)
+    {
+        union {
+            T payload;
+            uint32_t bits;
+        } conv;
+        conv.bits = FloatToScalarBits<T>(val);
+        gm.WriteScalar<T>(idx, conv.payload);
+    }
+
+    __aicore__ inline float LoadWeight(int64_t channelIdx)
+    {
+        return LoadVal(weightGm_, channelIdx);
+    }
+
+    __aicore__ inline void CopyIn(int64_t pos, int64_t count);
+    __aicore__ inline void ComputeScalarW(int64_t pos, int64_t count, float wv);
+    __aicore__ inline void ComputeVectorW(int64_t pos, int64_t count);
+    __aicore__ inline void CopyOut(int64_t pos, int64_t count);
+    __aicore__ inline void ScalarRange(int64_t from, int64_t count);
+    __aicore__ inline void BuildWeightVector(int64_t pos, int64_t count);
+
+private:
+    TPipe pipe_;
+    TQue<QuePosition::VECIN, BUFFER_NUM> queueGrad_;
+    TQue<QuePosition::VECIN, BUFFER_NUM> queueFeat_;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> queueDx_;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> queueUpd_;
+    TBuf<DataCachePosition::VECIN, 1> maskBuf_;
+    TBuf<QuePosition::VECCOMPUTAL, 1> tG32_;
+    TBuf<QuePosition::VECCOMPUTAL, 1> tF32_;
+    TBuf<QuePosition::VECCOMPUTAL, 1> tWg_;
+    TBuf<QuePosition::VECCOMPUTAL, 1> tFg_;
+    TBuf<QuePosition::VECCOMPUTAL, 1> tDxF_;
+    TBuf<QuePosition::VECCOMPUTAL, 1> tWExp_;
+    TBuf<QuePosition::VECCOMPUTAL, 1> tZero_;
+
+    LocalDataCacheTensor maskData_;
+
+    __gm__ T* gmGradBase_ = nullptr;
+    __gm__ T* gmFeatBase_ = nullptr;
+    __gm__ T* gmDxBase_ = nullptr;
+    __gm__ T* gmUpdBase_ = nullptr;
+    GlobalTensor<T> weightGm_;
+
+    int64_t totalNum_ = 0;
+    int64_t blockFactor_ = 1;
+    int64_t ubFactor_ = 0;
+    int64_t channelNum_ = 1;
+    int64_t chanSeg_ = 1;
+    bool sAligned_ = true;
+    bool useVectorWeight_ = false;
+};
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::Init(GM_ADDR grads, GM_ADDR features, GM_ADDR weights, GM_ADDR dx, GM_ADDR update, const PReluGradUpdateTilingData* tilingData)
+{
+    gmGradBase_ = reinterpret_cast<__gm__ T*>(grads);
+    gmFeatBase_ = reinterpret_cast<__gm__ T*>(features);
+    gmDxBase_ = reinterpret_cast<__gm__ T*>(dx);
+    gmUpdBase_ = reinterpret_cast<__gm__ T*>(update);
+    weightGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(weights));
+
+    totalNum_ = tilingData->totalNum;
+    blockFactor_ = tilingData->blockFactor;
+    ubFactor_ = tilingData->ubFactor;
+    channelNum_ = tilingData->channelNum;
+    chanSeg_ = tilingData->chanSegNum;
+
+    // 新增字段可能在冻结的 CPU UT fixture 中为 0/垃圾值：此处统一守卫，
+    // 保证任何取值下不死循环、不除零、不越界（C<=0 -> 1，S<=0 或 S>totalNum -> totalNum）
+    if (totalNum_ <= 0) {
+        return;
+    }
+    if (blockFactor_ <= 0 || blockFactor_ > totalNum_) {
+        blockFactor_ = totalNum_;
+    }
+    if (ubFactor_ <= 0 || ubFactor_ > totalNum_) {
+        ubFactor_ = totalNum_;
+    }
+    if (chanSeg_ <= 0 || chanSeg_ > totalNum_) {
+        chanSeg_ = totalNum_;
+    }
+    if (channelNum_ <= 0) {
+        channelNum_ = 1;
+    }
+
+    sAligned_ = (chanSeg_ * ELEMENT_BYTES) % UB_VEC_BYTES == 0;
+    useVectorWeight_ = (!sAligned_) || (chanSeg_ < ubFactor_);
+
+    int64_t elemBytes = ELEMENT_BYTES;
+    pipe_.InitBuffer(queueGrad_, BUFFER_NUM, ubFactor_ * elemBytes);
+    pipe_.InitBuffer(queueFeat_, BUFFER_NUM, ubFactor_ * elemBytes);
+    pipe_.InitBuffer(queueDx_, BUFFER_NUM, ubFactor_ * elemBytes);
+    pipe_.InitBuffer(queueUpd_, BUFFER_NUM, ubFactor_ * elemBytes);
+
+    int64_t tbufSize = ubFactor_ * static_cast<int64_t>(sizeof(float));
+    pipe_.InitBuffer(tG32_, tbufSize);
+    pipe_.InitBuffer(tF32_, tbufSize);
+    pipe_.InitBuffer(tWg_, tbufSize);
+    pipe_.InitBuffer(tFg_, tbufSize);
+    pipe_.InitBuffer(tDxF_, tbufSize);
+    pipe_.InitBuffer(tWExp_, tbufSize);
+    pipe_.InitBuffer(tZero_, tbufSize);
+
+    int64_t maskBlocks = (ubFactor_ + 1023) / 1024 + 2;
+    pipe_.InitBuffer(maskBuf_, maskBlocks * 128);
+
+    maskData_ = LocalDataCacheTensor(maskBuf_);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::CopyIn(int64_t pos, int64_t count)
+{
+    LocalTensor<T> gIn = queueGrad_.AllocTensor<T>();
+    LocalTensor<T> fIn = queueFeat_.AllocTensor<T>();
+    uint16_t copies = static_cast<uint16_t>(count);
+
+    GlobalTensor<T> gSrc;
+    gSrc.SetGlobalBuffer(gmGradBase_ + pos);
+    DataCopy(gIn, gSrc, copies);
+    queueGrad_.EnQue(gIn);
+
+    GlobalTensor<T> fSrc;
+    fSrc.SetGlobalBuffer(gmFeatBase_ + pos);
+    DataCopy(fIn, fSrc, copies);
+    queueFeat_.EnQue(fIn);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::ComputeScalarW(int64_t pos, int64_t count, float wv)
+{
+    (void)pos;
+    LocalTensor<T> gUb = queueGrad_.DeQue<T>();
+    LocalTensor<T> fUb = queueFeat_.DeQue<T>();
+    LocalTensor<T> dxUb = queueDx_.AllocTensor<T>();
+    LocalTensor<T> updUb = queueUpd_.AllocTensor<T>();
+
+    uint16_t cmpIdx1 = 0;
+    uint16_t cmpIdx2 = 0;
+    DataCacheDesc cacheDesc;
+    cacheDesc.SetExtendArgs(0, count);
+
+    if constexpr (ELEMENT_BYTES == 4) {
+        Compare(maskData_, cmpIdx1, fUb, static_cast<float>(0), AscendC::CMPMODE::GT, count);
+        Muls(tWg_, gUb, wv, count);
+        Select(dxUb, maskData_, cmpIdx1, gUb, tWg_, count, cacheDesc);
+        queueDx_.EnQue(dxUb);
+        maskBuf_.ReleaseMask(cmpIdx1);
+
+        Compare(maskData_, cmpIdx2, fUb, static_cast<float>(0), AscendC::CMPMODE::GT, count);
+        Duplicate(tZero_, static_cast<float>(0), count);
+        Mul(tFg_, fUb, gUb, count);
+        Select(updUb, maskData_, cmpIdx2, tZero_, tFg_, count, cacheDesc);
+        queueUpd_.EnQue(updUb);
+        maskBuf_.ReleaseMask(cmpIdx2);
+    } else {
+        Cast(tG32_, gUb, count);
+        Cast(tF32_, fUb, count);
+        Compare(maskData_, cmpIdx1, tF32_, static_cast<float>(0), AscendC::CMPMODE::GT, count);
+        Muls(tWg_, tG32_, wv, count);
+        Select(tDxF_, maskData_, cmpIdx1, tG32_, tWg_, count, cacheDesc);
+        Cast(dxUb, tDxF_, count);
+        queueDx_.EnQue(dxUb);
+        maskBuf_.ReleaseMask(cmpIdx1);
+
+        Compare(maskData_, cmpIdx2, tF32_, static_cast<float>(0), AscendC::CMPMODE::GT, count);
+        Duplicate(tZero_, static_cast<float>(0), count);
+        Mul(tFg_, tF32_, tG32_, count);
+        Select(tDxF_, maskData_, cmpIdx2, tZero_, tFg_, count, cacheDesc);
+        Cast(updUb, tDxF_, count);
+        queueUpd_.EnQue(updUb);
+        maskBuf_.ReleaseMask(cmpIdx2);
+    }
+
+    queueGrad_.ReleaseTensor(gUb);
+    queueFeat_.ReleaseTensor(fUb);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::BuildWeightVector(int64_t pos, int64_t count)
+{
+    int64_t end = pos + count;
+    int64_t cur = pos;
+    int64_t off = 0;
+    while (cur < end) {
+        int64_t channelIdx = cur / chanSeg_;
+        int64_t segEnd = (channelIdx + 1) * chanSeg_;
+        if (segEnd > end) {
+            segEnd = end;
+        }
+        float wv = LoadWeight(channelIdx % channelNum_);
+        for (int64_t k = cur; k < segEnd; k++) {
+            tWExp_.SetValue(off + (k - cur), wv);
+        }
+        off += segEnd - cur;
+        cur = segEnd;
+    }
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::ComputeVectorW(int64_t pos, int64_t count)
+{
+    BuildWeightVector(pos, count);
+
+    LocalTensor<T> gUb = queueGrad_.DeQue<T>();
+    LocalTensor<T> fUb = queueFeat_.DeQue<T>();
+    LocalTensor<T> dxUb = queueDx_.AllocTensor<T>();
+    LocalTensor<T> updUb = queueUpd_.AllocTensor<T>();
+
+    uint16_t cmpIdx1 = 0;
+    uint16_t cmpIdx2 = 0;
+    DataCacheDesc cacheDesc;
+    cacheDesc.SetExtendArgs(0, count);
+
+    if constexpr (ELEMENT_BYTES == 4) {
+        Compare(maskData_, cmpIdx1, fUb, static_cast<float>(0), AscendC::CMPMODE::GT, count);
+        Mul(tWg_, gUb, tWExp_, count);
+        Select(dxUb, maskData_, cmpIdx1, gUb, tWg_, count, cacheDesc);
+        queueDx_.EnQue(dxUb);
+        maskBuf_.ReleaseMask(cmpIdx1);
+
+        Compare(maskData_, cmpIdx2, fUb, static_cast<float>(0), AscendC::CMPMODE::GT, count);
+        Duplicate(tZero_, static_cast<float>(0), count);
+        Mul(tFg_, fUb, gUb, count);
+        Select(updUb, maskData_, cmpIdx2, tZero_, tFg_, count, cacheDesc);
+        queueUpd_.EnQue(updUb);
+        maskBuf_.ReleaseMask(cmpIdx2);
+    } else {
+        Cast(tG32_, gUb, count);
+        Cast(tF32_, fUb, count);
+        Compare(maskData_, cmpIdx1, tF32_, static_cast<float>(0), AscendC::CMPMODE::GT, count);
+        Mul(tWg_, tG32_, tWExp_, count);
+        Select(tDxF_, maskData_, cmpIdx1, tG32_, tWg_, count, cacheDesc);
+        Cast(dxUb, tDxF_, count);
+        queueDx_.EnQue(dxUb);
+        maskBuf_.ReleaseMask(cmpIdx1);
+
+        Compare(maskData_, cmpIdx2, tF32_, static_cast<float>(0), AscendC::CMPMODE::GT, count);
+        Duplicate(tZero_, static_cast<float>(0), count);
+        Mul(tFg_, tF32_, tG32_, count);
+        Select(tDxF_, maskData_, cmpIdx2, tZero_, tFg_, count, cacheDesc);
+        Cast(updUb, tDxF_, count);
+        queueUpd_.EnQue(updUb);
+        maskBuf_.ReleaseMask(cmpIdx2);
+    }
+
+    queueGrad_.ReleaseTensor(gUb);
+    queueFeat_.ReleaseTensor(fUb);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::CopyOut(int64_t pos, int64_t count)
+{
+    LocalTensor<T> dxUb = queueDx_.DeQue<T>();
+    LocalTensor<T> updUb = queueUpd_.DeQue<T>();
+    uint16_t copies = static_cast<uint16_t>(count);
+
+    GlobalTensor<T> dxDst;
+    dxDst.SetGlobalBuffer(gmDxBase_ + pos);
+    DataCopy(dxDst, dxUb, copies);
+    queueDx_.ReleaseTensor(dxUb);
+
+    GlobalTensor<T> updDst;
+    updDst.SetGlobalBuffer(gmUpdBase_ + pos);
+    DataCopy(updDst, updUb, copies);
+    queueUpd_.ReleaseTensor(updUb);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::ScalarRange(int64_t from, int64_t count)
+{
+    GlobalTensor<T> gradsGm;
+    gradsGm.SetGlobalBuffer(gmGradBase_);
+    GlobalTensor<T> featsGm;
+    featsGm.SetGlobalBuffer(gmFeatBase_);
+    GlobalTensor<T> dxGm;
+    dxGm.SetGlobalBuffer(gmDxBase_);
+    GlobalTensor<T> updateGm;
+    updateGm.SetGlobalBuffer(gmUpdBase_);
+
+    for (int64_t i = 0; i < count; i++) {
+        int64_t idx = from + i;
+        float g = LoadVal(gradsGm, idx);
+        float f = LoadVal(featsGm, idx);
+        float dxVal = 0.0f;
+        float updVal = 0.0f;
+        if (f > 0.0f) {
+            dxVal = g;
+        } else {
+            float wv = LoadWeight(idx / chanSeg_ % channelNum_);
+            dxVal = wv * g;
+            updVal = f * g;
+        }
+        StoreVal(dxGm, idx, dxVal);
+        StoreVal(updateGm, idx, updVal);
+    }
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::Process()
+{
+    if (totalNum_ <= 0 || blockFactor_ <= 0 || ubFactor_ <= 0) {
+        return;
+    }
+    int64_t blockIdx = static_cast<int64_t>(GetBlockIdx());
+    // 核数由 totalNum/blockFactor 推导（不依赖 TilingData 中的核数字段，兼容冻结 fixture）
+    int64_t usedBlocks = (totalNum_ + blockFactor_ - 1) / blockFactor_;
+    if (usedBlocks < 1) {
+        usedBlocks = 1;
+    }
+    if (blockIdx < 0 || blockIdx >= usedBlocks) {
+        return;
+    }
+    int64_t startIdx = blockIdx * blockFactor_;
+    if (startIdx >= totalNum_) {
+        return;
+    }
+    int64_t blockElemNum = blockFactor_;
+    if (blockIdx == usedBlocks - 1) {
+        blockElemNum = totalNum_ - startIdx;
+    }
+    if (blockElemNum <= 0) {
+        return;
+    }
+    int64_t endIdx = startIdx + blockElemNum;
+
+    if (useVectorWeight_) {
+        // 兜底路径：tile 内按段构造展开权重向量后做整块向量运算
+        int64_t pos = startIdx;
+        while (pos < endIdx) {
+            int64_t remain = endIdx - pos;
+            int64_t blockLen = remain < ubFactor_ ? remain : ubFactor_;
+            int64_t vecCnt = blockLen - (blockLen % ALIGN_COUNT);
+            if (vecCnt > 0) {
+                CopyIn(pos, vecCnt);
+                ComputeVectorW(pos, vecCnt);
+                CopyOut(pos, vecCnt);
+            }
+            int64_t tailCnt = blockLen - vecCnt;
+            if (tailCnt > 0) {
+                ScalarRange(pos + vecCnt, tailCnt);
+            }
+            pos += blockLen;
+        }
+        return;
+    }
+
+    // 主路径：UB tile 内按通道边界拆段，段内权重为标量（Muls）
+    int64_t pos = startIdx;
+    while (pos < endIdx) {
+        int64_t channelIdx = pos / chanSeg_;
+        int64_t segEnd = (channelIdx + 1) * chanSeg_;
+        if (segEnd > endIdx) {
+            segEnd = endIdx;
+        }
+        float wv = LoadWeight(channelIdx % channelNum_);
+        int64_t cur = pos;
+        while (cur < segEnd) {
+            int64_t remain = segEnd - cur;
+            int64_t blockLen = remain < ubFactor_ ? remain : ubFactor_;
+            int64_t vecCnt = blockLen - (blockLen % ALIGN_COUNT);
+            if (vecCnt > 0) {
+                CopyIn(cur, vecCnt);
+                ComputeScalarW(cur, vecCnt, wv);
+                CopyOut(cur, vecCnt);
+            }
+            int64_t tailCnt = blockLen - vecCnt;
+            if (tailCnt > 0) {
+                ScalarRange(cur + vecCnt, tailCnt);
+            }
+            cur += blockLen;
+        }
+        pos = segEnd;
+    }
+}
+
+} // namespace NsPReluGradUpdate
+#endif // PRELUGRADUPDATE_H

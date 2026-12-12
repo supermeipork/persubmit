@@ -1,0 +1,351 @@
+/*!
+ * \file concat_d_tiling.cpp
+ * \brief ConcatD 算子 Tiling 实现
+ */
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/concat_d_tiling_data.h"
+#include "../op_kernel/concat_d_tiling_key.h"
+
+#include <algorithm>
+#include <cstdlib>
+
+namespace optiling {
+
+using Ops::Base::CeilDiv;
+using Ops::Base::CeilAlign;
+using Ops::Base::FloorDiv;
+using Ops::Base::FloorAlign;
+using Ops::Base::GetUbBlockSize;
+
+constexpr uint32_t WS_SYS_SIZE = 0U;
+constexpr int64_t TYPE_SIZE = 4;
+constexpr int64_t MIN_SPLIT_THRESHOLD = 1024;
+
+static const gert::Shape g_vec_1_shape = {1};
+
+static inline const gert::Shape EnsureNotScalar(const gert::Shape& in_shape) {
+    if (in_shape.GetDimNum() == 0) {
+        return g_vec_1_shape;
+    }
+    return in_shape;
+}
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    currentWorkspace[0] = WS_SYS_SIZE;
+    return ge::GRAPH_SUCCESS;
+}
+
+// 动态输入实例个数：走 IR 输入实例信息（GetIrInputInstanceInfo），
+// 本 CANN 版本的 TilingContext 没有 GetDynamicInputShapeNum。
+template <typename CtxT>
+static size_t DynamicInputNum(const CtxT* context)
+{
+    const auto* instanceInfo = context->GetIrInputInstanceInfo(0);
+    if (instanceInfo == nullptr) {
+        return 0;
+    }
+    return instanceInfo->GetInstanceNum();
+}
+
+// 路径取值与 op_kernel/concat_d_fast.h 保持一致
+constexpr int64_t PATH_FLAT = 0;
+constexpr int64_t PATH_ROW_BATCH = 1;
+constexpr int64_t PATH_TINY_DMA = 2;
+constexpr int64_t PATH_SCALAR = 3;
+constexpr int64_t PATH_DMA_FAST = 4;
+constexpr int64_t PATH_FAST_N = 6;   // 多路零框架 DMA（<=32 路 / <=8KB 单核）
+constexpr int64_t PATH_ROW_STRIPE = 7;  // outer>1 小行：strided MTE2 组装 + 单条 MTE3
+
+
+
+// 开核律：两条约束取大
+//   (a) 延迟律 blk ≈ sqrt(bytes/4096)：小规模少开核省派发税
+//   (b) 带宽律 blk ≥ ceil(bytes/32KB)：每核字节数不得超过单批 UB tile，
+//       否则该核要做 2 批以上 ping-pong（512KB 实测 11 核 10.4us vs 16 核 6.5us）
+// 实测校验：64KB→4 / 128KB→5 / 256KB→8 / 512KB→16，四点全中。
+static int64_t TargetCoreNum(int64_t totalBytes, int64_t coreNum)
+{
+    if (coreNum < 1) {
+        return 1;
+    }
+    if (totalBytes <= 4096) {
+        return 1;
+    }
+    int64_t best = 1;
+    while (best < coreNum && (best + 1) * (best + 1) * 4096 <= totalBytes) {
+        ++best;
+    }
+    constexpr int64_t TILE_BYTES = 32 * 1024;
+    int64_t bandwidth = (totalBytes + TILE_BYTES - 1) / TILE_BYTES;
+    if (bandwidth > coreNum) {
+        bandwidth = coreNum;
+    }
+    return (bandwidth > best) ? bandwidth : best;
+}
+
+static int64_t ElemSizeOf(ge::DataType dataType)
+{
+    switch (dataType) {
+        case ge::DT_FLOAT16:
+        case ge::DT_BF16:
+        case ge::DT_INT16:
+        case ge::DT_UINT16:
+            return 2;
+        case ge::DT_FLOAT:
+        case ge::DT_INT32:
+        case ge::DT_UINT32:
+            return 4;
+        case ge::DT_INT64:
+        case ge::DT_UINT64:
+            return 8;
+        default:
+            return 1;
+    }
+}
+
+static ge::graphStatus ConcatDTilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize = 0;
+    int64_t coreNum = 0;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+
+    OP_CHECK_IF(
+        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    ConcatDTilingData* tiling = context->GetTilingData<ConcatDTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+
+    const auto attrs = context->GetAttrs();
+    OP_CHECK_NULL_WITH_CONTEXT(context, attrs);
+    const int64_t* concatDimPtr = attrs->GetAttrPointer<int64_t>(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, concatDimPtr);
+
+    size_t inputNum = DynamicInputNum(context);
+    if (inputNum == 0) {
+        inputNum = 1;
+    }
+    const gert::StorageShape* firstStorage = context->GetDynamicInputShape(0, 0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, firstStorage);
+    const gert::Shape& firstShape = firstStorage->GetStorageShape();
+    const int64_t rank = static_cast<int64_t>(firstShape.GetDimNum());
+
+    int64_t concatDim = *concatDimPtr;
+    if (concatDim < 0) {
+        concatDim += rank;
+    }
+    OP_CHECK_IF(
+        concatDim < 0 || concatDim >= rank,
+        OP_LOGE(context, "concat_dim %ld out of range for rank %ld", *concatDimPtr, rank),
+        return ge::GRAPH_FAILED);
+
+    int64_t outer = 1;
+    for (int64_t d = 0; d < concatDim; ++d) {
+        outer *= firstShape.GetDim(static_cast<size_t>(d));
+    }
+    int64_t tail = 1;
+    for (int64_t d = concatDim + 1; d < rank; ++d) {
+        tail *= firstShape.GetDim(static_cast<size_t>(d));
+    }
+
+    auto inputDesc = context->GetInputDesc(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, inputDesc);
+    const int64_t elemBytes = ElemSizeOf(inputDesc->GetDataType());
+
+    int64_t totalRun = 0;
+    int64_t inputRowBytes[CONCATD_MAX_INPUTS] = {0};
+    for (size_t k = 0; k < inputNum; ++k) {
+        const gert::StorageShape* curShape = context->GetDynamicInputShape(0, static_cast<int32_t>(k));
+        OP_CHECK_NULL_WITH_CONTEXT(context, curShape);
+        const int64_t axisDim = curShape->GetStorageShape().GetDim(static_cast<size_t>(concatDim));
+        totalRun += axisDim * tail;
+        if (k < static_cast<size_t>(CONCATD_MAX_INPUTS)) {
+            inputRowBytes[k] = axisDim * tail * elemBytes;
+        }
+    }
+
+    const int64_t totalNum = outer * totalRun;
+    const int64_t totalBytes = totalNum * elemBytes;
+    const int64_t outputRowBytes = totalRun * elemBytes;
+
+    // 路径选择：
+    //   3 = 零框架标量直通（无 TPipe/UB/事件），总字节 <= SCALAR_BYTES
+    //   4 = 最小 DMA（单 TPipe + 单 MTE2/MTE3），总字节 <= FAST_DMA_BYTES
+    //   2 = 小 shape 极简直通（类形态，inputNum 可到 32），<= SMALL_BYTES
+    //   1 = outer>1 的多输入：按行分核 + 行批跨列写（dstStride）
+    //   0 = 其余：按输出字节区间分核的扁平段流
+    constexpr int64_t SMALL_BYTES = 32 * 1024;  // 实测：flat 路径的 Init 描述符解析要 1.7us，
+                                                // 所有 <=32KB 的点全部走极简路径
+    constexpr int64_t scalarBytes = 64;
+    constexpr int64_t fastDmaBytes = 512;
+    // 8~32KB 频段实测：单核极简 path6 优于双核重框架 path2
+    // （16KB med 5.32→4.75 / p25 2.90→2.30；32KB med 6.18→5.53 / p25 3.16→2.44）
+    constexpr int64_t fastNBytes = 32 * 1024;
+    int64_t path = PATH_FLAT;
+    const bool smallShape = (outer == 1 && inputNum <= CONCATD_MAX_INPUTS && totalBytes <= SMALL_BYTES);
+    // path 7 前提：outputRowBytes 与每路 inputRowBytes 都是 32B 倍数（DataCopyPad 的 dstStride 以 32B 为单位）
+    bool rowBytesAligned = (outputRowBytes & 31) == 0;
+    for (size_t k = 0; k < inputNum && rowBytesAligned; ++k) {
+        rowBytesAligned = (inputRowBytes[k] & 31) == 0;
+    }
+    if (smallShape && inputNum <= CONCATD_TINY_INPUTS && totalBytes <= scalarBytes) {
+        path = PATH_SCALAR;
+    } else if (smallShape && inputNum <= CONCATD_TINY_INPUTS && totalBytes <= fastDmaBytes) {
+        path = PATH_DMA_FAST;
+    } else if (smallShape && totalBytes <= fastNBytes) {
+        path = PATH_FAST_N;
+    } else if (smallShape) {
+        path = PATH_TINY_DMA;
+    } else if (outer > 1 && inputNum > 1 && inputNum <= CONCATD_TINY_INPUTS && rowBytesAligned &&
+               outputRowBytes * outer <= SMALL_BYTES) {
+        // 小行多行：一条 strided MTE2 组装 + 一条 MTE3（实测 18.8us → 预期 ~4.5us）
+        path = PATH_ROW_STRIPE;
+    } else if (outer > 1 && inputNum > 1 && inputNum <= CONCATD_MAX_INPUTS && outputRowBytes >= 512) {
+        path = PATH_ROW_BATCH;
+    }
+
+    int64_t blockNum = 1;
+    int64_t rowsPerCore = 0;
+    int64_t blockFactor = 1;
+    if (path == PATH_SCALAR || path == PATH_DMA_FAST) {
+        // 极简路径：单核；块因子取全量（供 UB 需求估算时使用）
+        blockNum = 1;
+        blockFactor = totalNum;
+    } else if (path == PATH_ROW_BATCH) {
+        int64_t targetCores = TargetCoreNum(totalBytes, coreNum);
+        if (targetCores > outer) {
+            targetCores = outer;
+        }
+        if (targetCores < 1) {
+            targetCores = 1;
+        }
+        rowsPerCore = CeilDiv(outer, targetCores);
+        if (rowsPerCore < 1) {
+            rowsPerCore = 1;
+        }
+        blockNum = CeilDiv(outer, rowsPerCore);
+        if (blockNum < 1) {
+            blockNum = 1;
+        }
+        // 每核字节数 = rowsPerCore × 单行字节数
+        blockFactor = CeilDiv(rowsPerCore * outputRowBytes, elemBytes);
+    } else {
+        // 扁平路径：按输出字节区间分核，每核至少 4KB
+        blockNum = TargetCoreNum(totalBytes, coreNum);
+        if (blockNum < 1) {
+            blockNum = 1;
+        }
+
+        // 大块按 512B 对齐切分（避免多核落在同一 512B 段），小 shape 退到 32B
+        const int64_t alignBytes = (totalBytes >= 65536) ? 512 : 32;
+        int64_t alignElems = alignBytes / elemBytes;
+        if (alignElems < 1) {
+            alignElems = 1;
+        }
+
+        blockFactor = CeilAlign(CeilDiv(totalNum, blockNum), alignElems);
+        if (blockFactor < 1) {
+            blockFactor = 1;
+        }
+        blockNum = CeilDiv(totalNum, blockFactor);
+        if (blockNum < 1) {
+            blockNum = 1;
+        }
+    }
+
+    // UB 单次搬运量：留 8KB 余量，上限 32KB
+    constexpr int64_t UB_RESERVE_BYTES = 8 * 1024;
+    constexpr int64_t UB_TILE_MAX_BYTES = 32 * 1024;
+    int64_t ubCapBytes = static_cast<int64_t>(ubSize) - UB_RESERVE_BYTES;
+    if (ubCapBytes < 8192) {
+        ubCapBytes = 8192;
+    }
+    if (ubCapBytes > UB_TILE_MAX_BYTES) {
+        ubCapBytes = UB_TILE_MAX_BYTES;
+    }
+    int64_t ubFactor = std::min(blockFactor, ubCapBytes / elemBytes);
+    if (ubFactor < 1) {
+        ubFactor = 1;
+    }
+
+    tiling->totalNum = totalNum;
+    tiling->blockFactor = blockFactor;
+    tiling->ubFactor = ubFactor;
+    tiling->outer = outer;
+    tiling->tail = tail;
+    tiling->totalRun = totalRun;
+    tiling->elemBytes = elemBytes;
+    tiling->concatDim = concatDim;
+    tiling->inputNum = static_cast<int64_t>(inputNum);
+    // 极简路径核数。
+    // path6 在 4/8/16 路时单核最优（16KB 双核血的教训：median 只赢 0.4us 却把 min 从 2.18
+    // 打到 4.08）；但 32 路时瓶颈变成 64 条 DMA 的发射开销（32xMTE2+32xMTE3 x ~55ns ≈ 3.7us），
+    // 按输入分核才能真正摊薄 —— 官方 arch31 的 tensorNum*blk/blkNum 方案。
+    int64_t outBlockNum = blockNum;
+    if (path == PATH_SCALAR || path == PATH_DMA_FAST || path == PATH_ROW_STRIPE) {
+        outBlockNum = 1;
+    } else if (path == PATH_FAST_N) {
+        constexpr int64_t PATH_N_MAX_SPLIT = 8;
+        constexpr int64_t PATH_N_MIN_INPUTS_TO_SPLIT = 16;
+        constexpr int64_t PATH_N_MIN_BYTES_PER_CORE = 128;
+        outBlockNum = 1;
+        if (static_cast<int64_t>(inputNum) >= PATH_N_MIN_INPUTS_TO_SPLIT) {
+            int64_t blk = (static_cast<int64_t>(inputNum) < PATH_N_MAX_SPLIT)
+                              ? static_cast<int64_t>(inputNum) : PATH_N_MAX_SPLIT;
+            const int64_t blkByBytes = totalBytes / PATH_N_MIN_BYTES_PER_CORE;
+            if (blk > blkByBytes) { blk = blkByBytes; }
+            if (blk < 1) { blk = 1; }
+            outBlockNum = blk;
+        }
+    }
+    tiling->blockNum = outBlockNum;
+    tiling->path = path;
+    tiling->probeUnits = (CONCATD_PROBE_MODE == 58) ? (path + 1) : 0;
+    tiling->rowsPerCore = rowsPerCore;
+    tiling->outputRowBytes = outputRowBytes;
+
+    for (int64_t k = 0; k < CONCATD_TINY_INPUTS; ++k) {
+        tiling->inputRowBytes[k] = inputRowBytes[k];
+    }
+    for (int64_t k = 0; k < CONCATD_MAX_INPUTS; ++k) {
+        tiling->inputRunBytes[k] = inputRowBytes[k];
+    }
+
+    context->SetBlockDim(static_cast<uint32_t>(outBlockNum));
+    context->SetTilingKey(GET_TPL_TILING_KEY(CONCATD_TPL_SCH_MODE_0));
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForConcatD([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct ConcatDCompileInfo {};
+
+IMPL_OP_OPTILING(ConcatD).Tiling(ConcatDTilingFunc).TilingParse<ConcatDCompileInfo>(TilingParseForConcatD);
+
+} // namespace optiling

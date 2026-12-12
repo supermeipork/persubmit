@@ -1,0 +1,119 @@
+/*!
+ * \file ctc_loss_v2_infershape.cpp
+ * \brief CtcLossV2 算子形状推导实现
+ *
+ * 输出：
+ *   neg_log_likelihood : [N]
+ *   log_alpha          : [N, T, 2*max(target_lengths)+1]
+ * log_alpha 末维依赖 target_lengths 的**数据**，因此注册 InputsDataDependency({2,3})，
+ * 数据在形状推导时并不可用时退化为 -1。
+ */
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+
+using namespace ge;
+
+namespace ops {
+
+constexpr int64_t LOG_PROBS_DIM_NUM = 3;
+constexpr int64_t LOG_ALPHA_DIM_NUM = 3;
+constexpr int64_t INPUT_LENGTHS_IDX = 2;
+constexpr int64_t TARGET_LENGTHS_IDX = 3;
+constexpr int64_t LABEL_COE = 2;
+constexpr int64_t NEG_LOG_LIKELIHOOD_IDX = 0;
+constexpr int64_t LOG_ALPHA_IDX = 1;
+
+static inline bool TensorDataReady(const gert::Tensor* tensor)
+{
+    if (tensor == nullptr) {
+        return false;
+    }
+    if (tensor->GetAddr() == nullptr) {
+        return tensor->GetShapeSize() == 0;
+    }
+    return true;
+}
+
+static inline int64_t GetMaxTargetLength(const gert::Tensor* tensor, int64_t batchSize)
+{
+    int64_t maxLen = 0;
+    if (tensor->GetDataType() == ge::DT_INT32) {
+        const int32_t* value = tensor->GetData<int32_t>();
+        if (value == nullptr) {
+            return -1;
+        }
+        for (int64_t i = 0; i < batchSize; ++i) {
+            const int64_t cur = static_cast<int64_t>(value[i]);
+            if (cur > maxLen) {
+                maxLen = cur;
+            }
+        }
+    } else if (tensor->GetDataType() == ge::DT_INT64) {
+        const int64_t* value = tensor->GetData<int64_t>();
+        if (value == nullptr) {
+            return -1;
+        }
+        for (int64_t i = 0; i < batchSize; ++i) {
+            if (value[i] > maxLen) {
+                maxLen = value[i];
+            }
+        }
+    } else {
+        return -1;
+    }
+    return maxLen;
+}
+
+static ge::graphStatus InferShapeCtcLossV2(gert::InferShapeContext* context)
+{
+    const gert::Shape* logProbsShape = context->GetInputShape(0);
+    if (logProbsShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    gert::Shape* lossShape = context->GetOutputShape(NEG_LOG_LIKELIHOOD_IDX);
+    gert::Shape* alphaShape = context->GetOutputShape(LOG_ALPHA_IDX);
+    if (lossShape == nullptr || alphaShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    if (logProbsShape->GetDimNum() != LOG_PROBS_DIM_NUM) {
+        return ge::GRAPH_FAILED;
+    }
+    const int64_t timeStep = logProbsShape->GetDim(0);
+    const int64_t batchSize = logProbsShape->GetDim(1);
+
+    lossShape->SetDimNum(1);
+    lossShape->SetDim(0, batchSize);
+
+    alphaShape->SetDimNum(LOG_ALPHA_DIM_NUM);
+    alphaShape->SetDim(0, batchSize);
+    alphaShape->SetDim(1, timeStep);
+
+    const gert::Tensor* targetLengthsTensor = context->GetInputTensor(TARGET_LENGTHS_IDX);
+    if (!TensorDataReady(targetLengthsTensor)) {
+        alphaShape->SetDim(2, -1);
+        return ge::GRAPH_SUCCESS;
+    }
+    const int64_t maxLen = GetMaxTargetLength(targetLengthsTensor, batchSize);
+    if (maxLen < 0) {
+        alphaShape->SetDim(2, -1);
+        return ge::GRAPH_SUCCESS;
+    }
+    alphaShape->SetDim(2, maxLen * LABEL_COE + 1);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus InferDataTypeCtcLossV2(gert::InferDataTypeContext* context)
+{
+    const ge::DataType inputDtype = context->GetInputDataType(0);
+    context->SetOutputDataType(NEG_LOG_LIKELIHOOD_IDX, inputDtype);
+    context->SetOutputDataType(LOG_ALPHA_IDX, inputDtype);
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(CtcLossV2)
+    .InferShape(InferShapeCtcLossV2)
+    .InferDataType(InferDataTypeCtcLossV2)
+    .InputsDataDependency({INPUT_LENGTHS_IDX, TARGET_LENGTHS_IDX});
+
+} // namespace ops

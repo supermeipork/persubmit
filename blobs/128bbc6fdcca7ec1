@@ -1,0 +1,896 @@
+/*!
+ * \file p_relu_grad_update.h
+ * \brief PReluGradUpdate 算子 kernel 类定义
+ *
+ * 语义（与内置 TBE / samples/reference.py 对齐）：
+ *   dx     = features > 0 ? grads        : weights[c] * grads
+ *   update = features > 0 ? 0            : features * grads
+ * weights 按通道维广播（c = (i / S) % C），内部 fp32 计算，输出回写输入 dtype。
+ *
+ * 计算组织（单一路径，任意 C/S 都正确）：
+ *   按"通道段"（每段 S 个连续元素，段内权重 w[c] 为标量）遍历核区间；
+ *   段内切成 [头标量补齐] + [32B 对齐向量主体] + [剩余标量]，
+ *   向量块只作用在 32B 对齐长度上、且块起点恒为对齐位置（按 vecCnt 推进），
+ *   零头一律走标量读写：无越界、无漏算、无 UB 内偏移依赖。
+ *   段内所有标量元素共用同一 w[c]（段内权重恒定），标量路径直接传入该标量，
+ *   不再逐元素回读权重。
+ *
+ * 该远程工具链的 API 约束（依据平台编译日志确定，勿回退）：
+ *   0) 编译分两阶段：INFERCHANNEL（tiling 模板推断，不实例化函数体）与 FATBIN
+ *      （_kernel.cpp 完整实例化函数体）——API 错误只在 FATBIN 阶段全部暴露；
+ *   1) 无 DataCachePosition / DataCacheDesc / LocalDataCacheTensor（无 DataCache 掩码接口），
+ *      掩码用经典 LocalTensor<uint8_t> + Compare + Select(SELMODE)；
+ *   2) TBuf 只接受一个模板参数（kernel_tpipe.h: `template <TPosition pos = TPosition::LCM> class TBuf`），
+ *      临时缓冲统一写 `TBuf<TPosition::VECCALC>`（QuePosition::VECCOMPUTAL 不存在）；
+ *   3) TQue 释放用 FreeTensor（无 ReleaseTensor）；
+ *   4) GlobalTensor 无 ReadScalar/WriteScalar（7.x API），标量读写用 6.x 经典
+ *      GetValue/SetValue（非模板成员，无需 template 关键字）；
+ *   5) 向量 Cast 为 4 参形式：Cast(dst, src, RoundMode::R, count)，无 3 参版本；
+ *      且**加宽（half/bf16 -> float）只允许 RoundMode::CAST_NONE**，收窄（float -> half/bf16）
+ *      用 RoundMode::CAST_RINT（= numpy 最近偶数）。见 dav_c220 kernel_operator_vec_vconv_impl.h
+ *      :136-151 / :655-670（加宽，仅 CAST_NONE）与 :301-336 / :559-584（收窄，RINT 合法）。
+ *   6) aicore 函数内禁止标量浮点 <-> 无符号整数 static_cast，16 位转换一律走位运算（union/整数）。
+ */
+
+#ifndef PRELUGRADUPDATE_H
+#define PRELUGRADUPDATE_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "p_relu_grad_update_tiling_data.h"
+#include "p_relu_grad_update_tiling_key.h"
+
+// bf16 标量类型名：该 CANN 版本中位于全局命名空间（AscendC:: 下无此名，平台实测报错）。
+// 若后续平台版本变化，只需修改下面这一行（入口 .cpp 同样引用该宏）。
+#ifndef PRELUGRADUPDATE_BF16_TYPE
+#define PRELUGRADUPDATE_BF16_TYPE bfloat16_t
+#endif
+
+namespace NsPReluGradUpdate {
+
+using namespace AscendC;
+
+constexpr int32_t BUFFER_NUM = 1; // R11：单缓冲；CPU 模拟评测下轮次固定开销远大于流水重叠收益
+constexpr int64_t UB_VEC_BYTES = 32;
+// R19：权重缓存上限（元素）。C 超过则不缓存，GetWeight 回退逐次 GM 读。
+// 2048 元素 = 8KB UB，已计入 host tiling 的 UB_RESERVE_BYTES。
+constexpr int64_t kWeightCacheCap = 2048;
+
+__aicore__ inline int64_t AlignUpI64(int64_t value, int64_t align)
+{
+    return (value + align - 1) / align * align;
+}
+
+__aicore__ inline int64_t AlignDownI64(int64_t value, int64_t align)
+{
+    return value / align * align;
+}
+
+__aicore__ inline float BitsToFloat(uint32_t bits)
+{
+    union {
+        uint32_t u;
+        float f;
+    } conv;
+    conv.u = bits;
+    return conv.f;
+}
+
+__aicore__ inline uint32_t FloatToBits(float val)
+{
+    union {
+        uint32_t u;
+        float f;
+    } conv;
+    conv.f = val;
+    return conv.u;
+}
+
+__aicore__ inline float HalfBitsToFloat(uint16_t h)
+{
+    uint32_t sign = (static_cast<uint32_t>(h) >> 15U) & 0x1U;
+    uint32_t exp = (static_cast<uint32_t>(h) >> 10U) & 0x1FU;
+    uint32_t man = static_cast<uint32_t>(h) & 0x3FFU;
+    uint32_t bits = 0U;
+    if (exp == 0U) {
+        if (man == 0U) {
+            bits = sign << 31U; // +-0
+        } else {
+            // half 非规格化数 = man * 2^-24，用整数位运算直接构造 float 位模式
+            // （aicore 禁止浮点 <-> 无符号整数的标量转换）
+            uint32_t k = 0U;
+            while (k < 9U && ((man >> (k + 1U)) != 0U)) {
+                k++;
+            }
+            uint32_t frac = (man & ((1U << k) - 1U)) << (23U - k);
+            bits = (sign << 31U) | ((k + 103U) << 23U) | frac;
+        }
+    } else if (exp == 0x1FU) {
+        bits = (sign << 31U) | 0x7F800000U | ((man != 0U) ? 0x200000U : 0U);
+    } else {
+        // 规格化数：指数偏置换算 127-15=112（与上方非规格化分支的 k+103 同源自洽）
+        bits = (sign << 31U) | ((exp + 112U) << 23U) | (man << 13U);
+    }
+    return BitsToFloat(bits);
+}
+
+__aicore__ inline float Bfloat16BitsToFloat(uint16_t h)
+{
+    return BitsToFloat(static_cast<uint32_t>(h) << 16U);
+}
+
+__aicore__ inline uint16_t FloatToHalfBits(float val)
+{
+    uint32_t bits = FloatToBits(val);
+    uint32_t sign16 = (bits >> 16U) & 0x8000U;
+    int32_t exp = static_cast<int32_t>((bits >> 23U) & 0xFFU) - 127;
+    uint32_t man = bits & 0x7FFFFFU;
+    if (exp == 128) {
+        return static_cast<uint16_t>(sign16 | ((man == 0U) ? 0x7C00U : 0x7E00U));
+    }
+    int32_t hExp = exp + 15;
+    if (hExp >= 31) {
+        return static_cast<uint16_t>(sign16 | 0x7C00U);
+    }
+    if (hExp <= 0) {
+        if (hExp < -10) {
+            return static_cast<uint16_t>(sign16);
+        }
+        uint32_t shift = static_cast<uint32_t>(14 - hExp);
+        uint32_t m = man | 0x800000U;
+        uint32_t dropped = m & ((1U << shift) - 1U);
+        uint32_t q = m >> shift;
+        uint32_t halfStep = 1U << (shift - 1U); // 变量名避开类型名 half
+        if (dropped > halfStep || (dropped == halfStep && (q & 1U) != 0U)) {
+            q += 1U;
+        }
+        return static_cast<uint16_t>(sign16 | q);
+    }
+    // 规格化域：23bit 尾数转 10bit 应右移 13 位，丢弃位=13（掩码 0x1FFF，tie=0x1000）
+    // 原 >>10 会把尾数高 3 位漏进指数域（numpy 全量比对：13947/20018 值错，甚至产 NaN）
+    uint32_t dropped = man & 0x1FFFU;
+    uint32_t h = (static_cast<uint32_t>(hExp) << 10U) | (man >> 13U);
+    if (dropped > 0x1000U || (dropped == 0x1000U && (h & 1U) != 0U)) {
+        h += 1U;
+    }
+    return static_cast<uint16_t>(sign16 | h);
+}
+
+__aicore__ inline uint16_t FloatToBfloat16Bits(float val)
+{
+    uint32_t bits = FloatToBits(val);
+    if (((bits >> 23U) & 0xFFU) == 0xFFU && (bits & 0x7FFFFFU) != 0U) {
+        return static_cast<uint16_t>(((bits >> 16U) & 0x7F80U) | 0x40U);
+    }
+    return static_cast<uint16_t>((bits + 0x7FFFU + ((bits >> 16U) & 1U)) >> 16U);
+}
+
+// dtype 相关的标量桥接：按位转换，不依赖 16 位标量类型的内部构造 API
+template <typename T>
+__aicore__ inline float BitsToFloatScalar(uint32_t bits);
+
+template <>
+__aicore__ inline float BitsToFloatScalar<float>(uint32_t bits)
+{
+    return BitsToFloat(bits);
+}
+
+template <>
+__aicore__ inline float BitsToFloatScalar<half>(uint32_t bits)
+{
+    return HalfBitsToFloat(static_cast<uint16_t>(bits & 0xFFFFU));
+}
+
+template <>
+__aicore__ inline float BitsToFloatScalar<PRELUGRADUPDATE_BF16_TYPE>(uint32_t bits)
+{
+    return Bfloat16BitsToFloat(static_cast<uint16_t>(bits & 0xFFFFU));
+}
+
+template <typename T>
+__aicore__ inline uint32_t FloatToScalarBits(float val);
+
+template <>
+__aicore__ inline uint32_t FloatToScalarBits<float>(float val)
+{
+    return FloatToBits(val);
+}
+
+template <>
+__aicore__ inline uint32_t FloatToScalarBits<half>(float val)
+{
+    return static_cast<uint32_t>(FloatToHalfBits(val));
+}
+
+template <>
+__aicore__ inline uint32_t FloatToScalarBits<PRELUGRADUPDATE_BF16_TYPE>(float val)
+{
+    return static_cast<uint32_t>(FloatToBfloat16Bits(val));
+}
+
+template <typename T>
+class PReluGradUpdate {
+public:
+    __aicore__ inline PReluGradUpdate(){};
+
+    __aicore__ inline void Init(GM_ADDR grads, GM_ADDR features, GM_ADDR weights, GM_ADDR dx, GM_ADDR update, const PReluGradUpdateTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    static constexpr int64_t ELEMENT_BYTES = static_cast<int64_t>(sizeof(T));
+    static constexpr int64_t ALIGN_COUNT = UB_VEC_BYTES / ELEMENT_BYTES;
+
+    __aicore__ inline float LoadVal(GlobalTensor<T>& gm, int64_t idx)
+    {
+        union {
+            T payload;
+            uint32_t bits;
+        } conv;
+        conv.payload = gm.GetValue(static_cast<uint32_t>(idx));
+        return BitsToFloatScalar<T>(conv.bits);
+    }
+
+    __aicore__ inline void StoreVal(GlobalTensor<T>& gm, int64_t idx, float val)
+    {
+        union {
+            T payload;
+            uint32_t bits;
+        } conv;
+        conv.bits = FloatToScalarBits<T>(val);
+        gm.SetValue(static_cast<uint32_t>(idx), conv.payload);
+    }
+
+    __aicore__ inline float LoadWeight(int64_t channelIdx)
+    {
+        // weights 的 dtype 由 tiling 码决定（0=fp32,1=fp16,2=bf16），与模板参数 T 无关。
+        // 16bit 视图走 union 位转换，与 LoadVal 同款（aicore 禁浮点<->无符号整型 static_cast）。
+        uint32_t idx = static_cast<uint32_t>(channelIdx);
+        if (weightsDtype_ == 1) {
+            union {
+                half payload;
+                uint16_t bits;
+            } conv;
+            conv.payload = weightF16Gm_.GetValue(idx);
+            return HalfBitsToFloat(conv.bits);
+        }
+        if (weightsDtype_ == 2) {
+            union {
+                PRELUGRADUPDATE_BF16_TYPE payload;
+                uint16_t bits;
+            } conv;
+            conv.payload = weightBf16Gm_.GetValue(idx);
+            return Bfloat16BitsToFloat(conv.bits);
+        }
+        return weightF32Gm_.GetValue(idx);
+    }
+
+    // R25: wait until earlier writes to tWg_ are visible to the vector pipe.
+    // PIPE_ALL stalls every pipe (MTE2/MTE3/scalar/vector) and costs 0.2~0.6us
+    // per instance on this op (measured in R19); the only real dependency here
+    // is "vector/scalar writes finished, vector reads next".
+    __aicore__ inline void SyncMte2ToVec()
+    {
+        event_t ev = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE2_V>());
+        SetFlag<HardEvent::MTE2_V>(ev);
+        WaitFlag<HardEvent::MTE2_V>(ev);
+        GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_V>(ev);
+    }
+
+    __aicore__ inline void WaitWvecWrites()
+    {
+        event_t ev = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::V_V>());
+        SetFlag<HardEvent::V_V>(ev);
+        WaitFlag<HardEvent::V_V>(ev);
+        GetTPipePtr()->ReleaseEventID<HardEvent::V_V>(ev);
+    }
+
+
+    // R19：核内一次性把 weights 读进 UB。旧实现每个通道段都走一次 GM 标量读，
+    // [4,6,8] 这种小 shape 就是 24 次串行 GM 读，是 TP1~TP3 多出的 ~1.2us 的主因。
+    __aicore__ inline void LoadAllWeights()
+    {
+        wallCached_ = 0;
+        if (wallElems_ <= 0 || channelNum_ <= 0 || channelNum_ > wallElems_) {
+            return; // 未分配或 C 超上限：保持 GM 回退
+        }
+        for (int64_t c = 0; c < channelNum_; c++) {
+            tWall_.SetValue(static_cast<uint32_t>(c), LoadWeight(c));
+        }
+        // 不加 PipeBarrier：写入方与读取方都是标量单元对 UB 的访问，程序序保序。
+        // R19 实测该栅栏让 TP1~TP4 净增 0.2~0.6us，是本 op 上最贵的单条指令类型。
+        wallCached_ = 1;
+    }
+
+    __aicore__ inline float GetWeight(int64_t channelIdx)
+    {
+        if (wallCached_ != 0 && channelIdx >= 0 && channelIdx < wallElems_) {
+            return tWall_.GetValue(static_cast<uint32_t>(channelIdx));
+        }
+        return LoadWeight(channelIdx); // C 超上限时的回退路径，数值等价
+    }
+
+    // R22：把 weights 前 len 个元素搬进 wVec（tWg_），按 weights 的真实 dtype 选视图。
+    // 返回 false 表示字节对齐不满足（交给调用方走标量兜底），调用方负责前后栅栏。
+    __aicore__ inline bool CopyWeightsToWVec(int64_t len)
+    {
+        if (len <= 0 || len > ubFactor_) {
+            return false;
+        }
+        if (weightsDtype_ == 0) {
+            if ((len % ALIGN_COUNT) != 0) {
+                return false; // fp32 拷贝 32B 对齐 -> 元素数需 8 的倍数
+            }
+            DataCopy(tWg_, weightF32Gm_, static_cast<uint16_t>(len));
+            SyncMte2ToVec();
+            return true;
+        }
+        if ((len % (ALIGN_COUNT * 2)) != 0) {
+            return false; // 16 位：len*2 字节需 32B 对齐 -> 元素数需 16 的倍数
+        }
+        // staging 用切片 1（= 原 tFg_，恒定分配，且在计算路径里必先写后读），
+        // 不用切片 5（= 原 tF32_）：fp32 主输入 + 16 位权重的混合组合下它不分配；
+        // 也不用切片末尾的权重缓存：那是逐通道缓存，覆盖会污染后续轮次的 GetWeight。
+        // 16 位视图的元素偏移 = 切片 1 的字节偏移（1*sliceElems_*4B）/ 2B = 2*sliceElems_。
+        if (weightsDtype_ == 1) {
+            LocalTensor<half> stage = bufAll_.Get<half>()[2 * sliceElems_];
+            DataCopy(stage, weightF16Gm_, static_cast<uint16_t>(len));
+            SyncMte2ToVec();
+            Cast(tWg_, stage, RoundMode::CAST_NONE, len); // 16->32 加宽只能用 CAST_NONE
+            return true;
+        }
+        LocalTensor<PRELUGRADUPDATE_BF16_TYPE> stage = bufAll_.Get<PRELUGRADUPDATE_BF16_TYPE>()[2 * sliceElems_];
+        DataCopy(stage, weightBf16Gm_, static_cast<uint16_t>(len));
+        SyncMte2ToVec();
+        Cast(tWg_, stage, RoundMode::CAST_NONE, len);
+        return true;
+    }
+
+    // R19：S < 一个对齐块时，wVec 几乎逐元素换通道。
+    // 旧实现靠逐段 Duplicate（dst 需 32B 对齐，段起点不对齐时写回覆盖邻居 -> 结构性错算），
+    // 现改为 UB 内逐元素标量写：零 GM 流量、无对齐约束。
+    __aicore__ inline void FillWVecByChannel(int64_t from, int64_t count)
+    {
+        if (count <= 0) {
+            return;
+        }
+        int64_t period = chanSeg_ * channelNum_;
+        bool atPeriodStart = (period > 0) && ((from % period) == 0);
+
+        // 快路 A（R22）：S==1 时元素 i 的通道就是 (from+i)，wVec 即 weights 的循环。
+        // 整块不超过一个周期 -> 只拷 count 个；否则拷一个周期再倍增。
+        // 这才是 S=1 的 O(1) 构造：不再逐元素标量填。
+        if (chanSeg_ == 1 && atPeriodStart && channelNum_ > 0) {
+            int64_t oneCycle = (count <= channelNum_) ? count : channelNum_;
+            if (oneCycle <= ubFactor_) {
+                if (wvecTouched_ != 0) {
+                    WaitWvecWrites();
+                }
+                wvecTouched_ = 1;
+                if (CopyWeightsToWVec(oneCycle)) {
+                    int64_t filled = oneCycle;
+                    while (filled < count) {
+                        int64_t step = (filled * 2 <= count) ? filled : (count - filled);
+                        Muls(tWg_[filled], tWg_[0], 1.0f, static_cast<int32_t>(step));
+                        filled += step;
+                    }
+                    return;
+                }
+            }
+        }
+
+        // 快路 B（R21）：S>1 或 S==1 但对齐不满足时，先只填一个"超周期" L = lcm(S*C, 8)，
+        // 再用 Muls(x,1.0f) 倍增铺满。L 既是周期整数倍又是 32B 对齐倍数，
+        // 所以倍增写回的 dst 偏移恒对齐；代价从 O(count) 降到 O(L)+O(log)。
+        int64_t fillLen = count;
+        bool canReplicate = false;
+        if (atPeriodStart) {
+            int64_t sup = period;
+            while ((sup % ALIGN_COUNT) != 0) {
+                sup += period; // 最多 8 次即 8 对齐（gcd(period,8) 整除 8）
+            }
+            if (sup < count && sup <= ubFactor_) {
+                fillLen = sup;
+                canReplicate = true;
+            }
+        }
+
+        // 入口栅栏只挡"上一轮向量对 tWg_ 的读"（WAR）；首轮无此依赖，省一条。
+        if (wvecTouched_ != 0) {
+            WaitWvecWrites();
+        }
+        wvecTouched_ = 1;
+
+        // R26：全程向量构造，不再用标量 SetValue 逐元素写 tWg_。
+        // 旧实现每元素 1 次 tWall_.GetValue + 1 次 tWg_.SetValue（O(fillLen) 条标量指令），
+        // 且标量写 UB 后必须靠 PipeBarrier<PIPE_ALL> 才能被向量单元看到
+        // （S -> V 是全项目唯一真正需要全流水栅栏的依赖）。
+        // 现改为"反向逐段 Duplicate"：从高地址往低地址走，每段把
+        // [align_down(segStart), segEnd) 用该段的权重填满。段起点不对齐时向左溢出到
+        // 前一段的地盘，但下一轮（更低那段）的写入恰好结束在 该边界，会把它覆盖成正确值。
+        // 这样 dst 偏移恒 32B 对齐（Duplicate 的硬性要求），且不需要任何栅栏 ——
+        // PIPE_V 内的指令本身按程序序执行。正确性由 verify_r26_vecfill.py 穷举 336 万组证明。
+        {
+            int64_t segEnd = fillLen;
+            while (segEnd > 0) {
+                int64_t absEnd = from + segEnd;
+                int64_t ch = (absEnd - 1) / chanSeg_;
+                int64_t segAbsStart = ch * chanSeg_;
+                int64_t segStart = segAbsStart - from;
+                if (segStart < 0) {
+                    segStart = 0;
+                }
+                float wv = GetWeight(ch % channelNum_);
+                int64_t writeStart = AlignDownI64(segStart, ALIGN_COUNT);
+                int64_t writeLen = segEnd - writeStart;
+                Duplicate(tWg_[writeStart], wv, static_cast<int32_t>(writeLen));
+                if (segStart >= segEnd) {
+                    break; // 防御：非法参数下不死循环
+                }
+                segEnd = segStart;
+            }
+        }
+
+        if (canReplicate) {
+            int64_t filled = fillLen;
+            while (filled < count) {
+                int64_t step = (filled * 2 <= count) ? filled : (count - filled);
+                Muls(tWg_[filled], tWg_[0], 1.0f, static_cast<int32_t>(step));
+                filled += step;
+            }
+        }
+    }
+
+    // R19：逐通道标量补齐（头/尾不足一个对齐块的零头）。与 ScalarRange 的差别是
+    // 它在区间内按 chanSeg_ 切换权重，S < 对齐块时一个零头可能跨多个通道。
+    __aicore__ inline void ScalarRangePerChannel(int64_t from, int64_t count)
+    {
+        if (count <= 0) {
+            return;
+        }
+        int64_t c = (from / chanSeg_) % channelNum_;
+        int64_t segRemain = chanSeg_ - (from % chanSeg_);
+        for (int64_t i = 0; i < count; i++) {
+            int64_t idx = from + i;
+            float wv = GetWeight(c);
+            float g = LoadVal(gradsGm_, idx);
+            float f = LoadVal(featsGm_, idx);
+            float dxVal = 0.0f;
+            float updVal = 0.0f;
+            if (f > 0.0f) {
+                dxVal = g;
+            } else {
+                dxVal = wv * g;
+                updVal = f * g;
+            }
+            StoreVal(dxGm_, idx, dxVal);
+            StoreVal(updGm_, idx, updVal);
+            segRemain--;
+            if (segRemain == 0) {
+                segRemain = chanSeg_;
+                c++;
+                if (c >= channelNum_) {
+                    c = 0;
+                }
+            }
+        }
+    }
+
+    __aicore__ inline void CopyIn(int64_t pos, int64_t count);
+    __aicore__ inline void ComputeRound(int64_t pos, int64_t count);
+    __aicore__ inline void CopyOut(int64_t pos, int64_t count);
+    __aicore__ inline void ScalarRange(int64_t from, int64_t count, float wv);
+    __aicore__ inline void HandleRound(int64_t from, int64_t to);
+
+private:
+    TPipe pipe_;
+    // P2：2 个输入队列合成 1 个（前半 grads、后半 features），2 个输出队列同理。
+    // 队列数 4->2：每轮少 2 次 EnQue/DeQue 与 2 次 Alloc/FreeTensor；UB 总量不变
+    //（每块 2*ubFactor，host tiling 的 TQUEUE_SLOTS=4 仍然成立）。
+    TQue<QuePosition::VECIN, BUFFER_NUM> queueIn_;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> queueOut_;
+
+    // ---- fp32 中转缓冲：7 块合成 1 块（P1）----
+    // 布局（按 sliceElems_ 元素切片，与合并前逐块一一对应，数值完全不变）：
+    //   [0] tWg  [1] tFg  [2] tDxF  [3] tZero  [4] tG32  [5] tF32  (4/5 仅 16 位路径)
+    //   之后是权重缓存 tWall（wallElems_ 个 float）。
+    // 每块 sliceElems_*4 字节（sliceElems_ 是 8 的倍数且 ≥ ubFactor_）⇒ 每片起始偏移
+    // 恒为 32B 整数倍，满足向量指令的对齐要求。
+    TBuf<TPosition::VECCALC> bufAll_;
+    // 切片步长：把 ubFactor_ 向上取到 8 的倍数（≥32B），保证每片起点恒 32B 对齐。
+    // 合法 tiling 下 ubFactor_ 本来就是 64/128 的倍数，这里只是给冻结 fixture 的
+    // 任意取值兜底，多花 ≤ 6*32B。
+    int64_t sliceElems_ = 0;
+    __aicore__ inline LocalTensor<float> BufAt(int64_t k)
+    {
+        return bufAll_.Get<float>()[k * sliceElems_];
+    }
+
+    LocalTensor<float> tG32_; // 以下 6 个 fp32 中转缓冲显式 Get，避免依赖 TBuf 隐式转换
+    LocalTensor<float> tF32_;
+    LocalTensor<float> tWg_;
+    LocalTensor<float> tFg_;
+    LocalTensor<float> tDxF_;
+    LocalTensor<float> tZero_;
+    LocalTensor<float> tWall_;
+
+    GlobalTensor<T> gradsGm_;
+    GlobalTensor<T> featsGm_;
+    GlobalTensor<T> dxGm_;
+    GlobalTensor<T> updGm_;
+    GlobalTensor<float> weightF32Gm_;
+    GlobalTensor<half> weightF16Gm_;
+    GlobalTensor<PRELUGRADUPDATE_BF16_TYPE> weightBf16Gm_;
+    __gm__ T* gmGradBase_ = nullptr;
+    __gm__ T* gmFeatBase_ = nullptr;
+    __gm__ T* gmDxBase_ = nullptr;
+    __gm__ T* gmUpdBase_ = nullptr;
+
+    int64_t totalNum_ = 0;
+    int64_t blockFactor_ = 1;
+    int64_t ubFactor_ = 0;
+    int64_t channelNum_ = 1;
+    int64_t chanSeg_ = 1;
+    int64_t weightsDtype_ = 0;
+    // R19：整张 weights 只在核内读一次进 UB（wallElems_ 个 float），
+    // 逐通道 GM 标量读从"每段一次"降为"每核一次"。wallCached_==0 表示未启用（C 超上限）。
+    int64_t wallElems_ = 0;
+    int64_t wallCached_ = 0;
+    int64_t wvecPrefilled_ = 0; // 1=本轮 wVec 已外部填好，ComputeRound 跳过构造
+    int64_t wvecTouched_ = 0;   // 1=tWg_ 已被填过，下一轮填充前需要 WAR 栅栏（首轮不需要）
+};
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::Init(GM_ADDR grads, GM_ADDR features, GM_ADDR weights, GM_ADDR dx, GM_ADDR update, const PReluGradUpdateTilingData* tilingData)
+{
+    gradsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(grads));
+    featsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(features));
+    dxGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(dx));
+    updGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(update));
+    gmGradBase_ = reinterpret_cast<__gm__ T*>(grads);
+    gmFeatBase_ = reinterpret_cast<__gm__ T*>(features);
+    gmDxBase_ = reinterpret_cast<__gm__ T*>(dx);
+    gmUpdBase_ = reinterpret_cast<__gm__ T*>(update);
+
+    totalNum_ = tilingData->totalNum;
+    blockFactor_ = tilingData->blockFactor;
+    ubFactor_ = tilingData->ubFactor;
+    channelNum_ = tilingData->channelNum;
+    chanSeg_ = tilingData->chanSegNum;
+    weightsDtype_ = tilingData->weightsDtype;
+
+    // 追加字段在冻结的 CPU UT fixture 中可能是 0/垃圾值：统一守卫，
+    // 保证任何取值下不死循环、不除零、不越界（C<=0 -> 1，C>totalNum -> 1，
+    // S<=0 或 S>totalNum -> totalNum；合法 tiling 下 C<=totalNum、S<=totalNum 恒成立）。
+    if (totalNum_ <= 0) {
+        return;
+    }
+    if (blockFactor_ <= 0 || blockFactor_ > totalNum_) {
+        blockFactor_ = totalNum_;
+    }
+    if (ubFactor_ <= 0 || ubFactor_ > totalNum_) {
+        ubFactor_ = totalNum_;
+    }
+    if (chanSeg_ <= 0 || chanSeg_ > totalNum_) {
+        chanSeg_ = totalNum_;
+    }
+    if (channelNum_ <= 0 || channelNum_ > totalNum_) {
+        channelNum_ = 1;
+    }
+    if (weightsDtype_ < 0 || weightsDtype_ > 2) {
+        weightsDtype_ = 0; // 垃圾值回退 fp32（与旧全同 dtype 行为一致）
+    }
+    // weights 与主输入 dtype 独立：三个视图共用同一 GM 地址，按码选择
+    weightF32Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(weights));
+    weightF16Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(weights));
+    weightBf16Gm_.SetGlobalBuffer(reinterpret_cast<__gm__ PRELUGRADUPDATE_BF16_TYPE*>(weights));
+
+    int64_t elemBytes = ELEMENT_BYTES;
+    // P2：每个队列一块 = 2*ubFactor（前/后两半），与原来 4 个队列的总字节数一致
+    pipe_.InitBuffer(queueIn_, BUFFER_NUM, 2 * ubFactor_ * elemBytes);
+    pipe_.InitBuffer(queueOut_, BUFFER_NUM, 2 * ubFactor_ * elemBytes);
+
+    // R23：tG32_/tF32_ 只在 16 位加宽路径使用，fp32 下不分配（与 host tiling 的
+    // tbufBytes = 16 字节/元素 严格对应，两边必须同时改，否则 UB 越界）。
+    // P1：6 个 fp32 TBuf 合并成 1 个 bufAll_（省 5 次 InitBuffer），另加权重缓存段。
+    // 总字节数与合并前完全相同（切片步长按 8 元素对齐只多花 ≤192B，在 UB_RESERVE 内），
+    // 所以 host tiling 的 TBUF_BYTES / UB_RESERVE_BYTES 不用动。
+    int64_t fp32Slices = 4;
+    if constexpr (ELEMENT_BYTES != 4) {
+        fp32Slices = 6;
+    }
+    sliceElems_ = (ubFactor_ + 7) / 8 * 8;
+    int64_t tbufBytesAll = fp32Slices * sliceElems_ * static_cast<int64_t>(sizeof(float));
+    // R19：权重缓存缓冲。长度按 min(C, kWeightCacheCap) 向上取 16 对齐，
+    // 与 host tiling 的 UB 预留（UB_RESERVE_BYTES）同口径；C 超上限时不分配、走 GM 回退。
+    wallElems_ = 0;
+    if (channelNum_ > 0) {
+        int64_t cap = (channelNum_ < kWeightCacheCap) ? channelNum_ : kWeightCacheCap;
+        wallElems_ = (cap + 15) / 16 * 16;
+    }
+    pipe_.InitBuffer(bufAll_, static_cast<uint32_t>(tbufBytesAll + wallElems_ * static_cast<int64_t>(sizeof(float))));
+
+    if constexpr (ELEMENT_BYTES != 4) {
+        tG32_ = BufAt(4);
+        tF32_ = BufAt(5);
+    }
+    tWg_ = BufAt(0);
+    tFg_ = BufAt(1);
+    tDxF_ = BufAt(2);
+    tZero_ = BufAt(3);
+    if (wallElems_ > 0) {
+        tWall_ = BufAt(fp32Slices);
+    }
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::CopyIn(int64_t pos, int64_t count)
+{
+    LocalTensor<T> in = queueIn_.AllocTensor<T>();
+    LocalTensor<T> gIn = in;              // 前半：grads
+    LocalTensor<T> fIn = in[ubFactor_];   // 后半：features（ubFactor_ 已按 64/128 对齐 ⇒ 32B 对齐）
+
+    uint16_t copies = static_cast<uint16_t>(count);
+
+    GlobalTensor<T> gSrc;
+    gSrc.SetGlobalBuffer(gmGradBase_ + pos);
+    DataCopy(gIn, gSrc, copies);
+
+    GlobalTensor<T> fSrc;
+    fSrc.SetGlobalBuffer(gmFeatBase_ + pos);
+    DataCopy(fIn, fSrc, copies);
+
+    queueIn_.EnQue(in);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::ComputeRound(int64_t pos, int64_t count)
+{
+    LocalTensor<T> in = queueIn_.DeQue<T>();
+    LocalTensor<T> gUb = in;              // 前半：grads
+    LocalTensor<T> fUb = in[ubFactor_];   // 后半：features
+    LocalTensor<T> out = queueOut_.AllocTensor<T>();
+    LocalTensor<T> dxUb = out;            // 前半：dx
+    LocalTensor<T> updUb = out[ubFactor_]; // 后半：update
+
+    // wVec 构造（仅 S >= 对齐块的形态可达；更小的 S 已在 HandleRound 走标量分段）：
+    // 逆序逐段、从下对齐边界起 Duplicate——dst 恒 32B 对齐（R16 修掉正序写法在
+    // 段起点非对齐时的 ACL 507035 设备异常）；逆序保证左侧溢出会被后处理的左邻段
+    // 覆盖为正确值（段 j 写到 off_j+len_j=off_{j+1} 为止，不触碰右邻段主体）。
+    // 数学（与 golden 逐分支等价，p = max(Sign(f),0)，Sign(NaN)=0）：
+    //   m   = p + (1-p)*w        f>0: 1；f<=0: w（含 f==0 负分支）
+    //   dx  = m*g
+    //   upd = min(f,0)*g         f>0: 0；f<=0: f*g
+    LocalTensor<float> wVec = tWg_;
+    // 逆序逐段、从下对齐边界起 Duplicate：dst 恒 32B 对齐；逆序保证左侧溢出会被
+    // 后处理的左邻段覆盖为正确值（段 j 写到 off_j+len_j=off_{j+1} 为止）。
+    // 仅 chanSeg_ >= ALIGN_COUNT 可达（更小的 S 已在 HandleRound 用 FillWVecByChannel 预填）。
+    // R19：wvecPrefilled_==1 表示本轮 wVec 已由 FillWVecByChannel 填好，跳过这里的 Duplicate 构造。
+    if (wvecPrefilled_ == 0) {
+        // R20：权重图样以 S*C 为周期。先建一个周期（C 段各 S 个元素），再用
+        // Muls(x, 1.0f) 按周期倍增铺满整块：[4,6,8] 由 24 条 Duplicate 降到 6+2 条。
+        // Muls 乘 1.0f 是逐位精确拷贝（不用 Adds(x,0)，那会把 -0.0 变 +0.0）。
+        // 触发条件全部满足才走：周期与段长都 32B 对齐、块起点按周期对齐、块长为周期整数倍。
+        int64_t period = chanSeg_ * channelNum_;
+        bool tileOk = (period > 0) && (period % ALIGN_COUNT == 0) && (chanSeg_ % ALIGN_COUNT == 0) &&
+                      (period <= count) && (pos % period == 0) && (count % period == 0);
+        if (tileOk) {
+            for (int64_t c = 0; c < channelNum_; c++) {
+                float wv = LoadWeight(c);
+                Duplicate(wVec[c * chanSeg_], wv, static_cast<int32_t>(chanSeg_));
+            }
+            int64_t filled = period;
+            while (filled < count) {
+                int64_t step = (filled * 2 <= count) ? filled : (count - filled);
+                Muls(wVec[filled], wVec[0], 1.0f, static_cast<int32_t>(step));
+                filled += step;
+            }
+        } else {
+            int64_t segEnd = pos + count;
+            while (segEnd > pos) {
+                int64_t channelIdx = (segEnd - 1) / chanSeg_;
+                int64_t segStart = channelIdx * chanSeg_;
+                if (segStart < pos) {
+                    segStart = pos;
+                }
+                float wv = LoadWeight(channelIdx % channelNum_);
+                int64_t offStart = segStart - pos;
+                int64_t writeStart = AlignDownI64(offStart, ALIGN_COUNT);
+                int64_t writeLen = (segEnd - pos) - writeStart;
+                Duplicate(wVec[writeStart], wv, static_cast<int32_t>(writeLen));
+                segEnd = segStart;
+            }
+        }
+    }
+
+    LocalTensor<float> p = tZero_;
+    // dx 用"分支系数"形式：m = p + (1-p)*w，dx = m*g。
+    // 与旧写法 dx = p*g + (1-p)*w*g 在有限输入下逐位等价（numpy 2e6 样本 0 位差），
+    // 但旧写法里 (1-p)*w*g 在 p=1 时为 0*g，g=±Inf 会得 NaN，使 dx 从 g 变 NaN
+    // （golden 是 np.where 取 g，不产生 NaN）。改用 m*g 后 dx 对 Inf/NaN 语义也与 golden 一致。
+    if constexpr (ELEMENT_BYTES == 4) {
+        Sign(p, fUb, count);
+        Maxs(p, p, 0.0f, count);
+        Muls(tDxF_, p, -1.0f, count);
+        Adds(tDxF_, tDxF_, 1.0f, count);
+        Mul(tDxF_, tDxF_, wVec, count);
+        Add(tDxF_, tDxF_, p, count);   // m = p + (1-p)*w ∈ {1, w}
+        Mul(dxUb, tDxF_, gUb, count);  // dx = m*g
+        // upd = min(f,0)*g
+        Mins(tFg_, fUb, 0.0f, count);
+        Mul(updUb, tFg_, gUb, count);
+    } else {
+        // 16 位路径：T -> float 是**加宽**，本平台（dav_c220）half/bfloat16 -> float 的
+        // Cast 实现只接受 RoundMode::CAST_NONE，传 CAST_RINT 会走 default 分支
+        // 只打一条 "illegal input cast mode / only support CAST_NONE" 日志、**不做任何转换**
+        // （见 asc-devkit impl/basic_api/dav_c220/kernel_operator_vec_vconv_impl.h:136-151、655-670），
+        // 结果就是 tG32_/tF32_ 保持上一轮的旧值 -> 16 位用例全错。这里必须用 CAST_NONE。
+        Cast(tG32_, gUb, RoundMode::CAST_NONE, count);
+        Cast(tF32_, fUb, RoundMode::CAST_NONE, count);
+        Sign(p, tF32_, count);
+        Maxs(p, p, 0.0f, count);
+        Muls(tDxF_, p, -1.0f, count);
+        Adds(tDxF_, tDxF_, 1.0f, count);
+        Mul(tDxF_, tDxF_, wVec, count);
+        Add(tDxF_, tDxF_, p, count);   // m = p + (1-p)*w
+        Mul(tFg_, tDxF_, tG32_, count); // dx(fp32) = m*g
+        Cast(dxUb, tFg_, RoundMode::CAST_RINT, count);
+        // upd = min(f,0)*g（dx 已 Cast 写出，tFg_ 复用）
+        Mins(tFg_, tF32_, 0.0f, count);
+        Mul(tFg_, tFg_, tG32_, count);
+        Cast(updUb, tFg_, RoundMode::CAST_RINT, count);
+    }
+
+    queueOut_.EnQue(out);
+    queueIn_.FreeTensor(in);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::CopyOut(int64_t pos, int64_t count)
+{
+    LocalTensor<T> out = queueOut_.DeQue<T>();
+    LocalTensor<T> dxUb = out;             // 前半：dx
+    LocalTensor<T> updUb = out[ubFactor_]; // 后半：update
+
+    uint16_t copies = static_cast<uint16_t>(count);
+
+    GlobalTensor<T> dxDst;
+    dxDst.SetGlobalBuffer(gmDxBase_ + pos);
+    DataCopy(dxDst, dxUb, copies);
+
+    GlobalTensor<T> updDst;
+    updDst.SetGlobalBuffer(gmUpdBase_ + pos);
+    DataCopy(updDst, updUb, copies);
+
+    queueOut_.FreeTensor(out);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::ScalarRange(int64_t from, int64_t count, float wv)
+{
+    // from/count 一定落在同一通道段内（调用点在 HandleRound 的头/尾补齐），权重为常量 wv
+    for (int64_t i = 0; i < count; i++) {
+        int64_t idx = from + i;
+        float g = LoadVal(gradsGm_, idx);
+        float f = LoadVal(featsGm_, idx);
+        float dxVal = 0.0f;
+        float updVal = 0.0f;
+        if (f > 0.0f) {
+            dxVal = g;
+        } else {
+            dxVal = wv * g;
+            updVal = f * g;
+        }
+        StoreVal(dxGm_, idx, dxVal);
+        StoreVal(updGm_, idx, updVal);
+    }
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::HandleRound(int64_t from, int64_t to)
+{
+    // R19：S < 一个对齐块时不再整段走标量。
+    // 旧实现（R18）逐元素 ScalarRange，每元素 2 次 GM 标量读 + 2 次 GM 标量写，
+    // 192 元素 = 768 次标量 GM 往返，这是 TP5 比榜首多 3.3us 的主因。
+    // 新实现：GM 全部走 DataCopy 块搬运，wVec 在 UB 内按通道逐元素填（零 GM 流量），
+    // 计算复用同一条向量链；只有首/尾不足一个对齐块的零头仍走标量，且按通道切换权重。
+    if (chanSeg_ < ALIGN_COUNT) {
+        int64_t vecBegin = AlignUpI64(from, ALIGN_COUNT);
+        if (vecBegin > to) {
+            vecBegin = to;
+        }
+        if (vecBegin > from) {
+            ScalarRangePerChannel(from, vecBegin - from);
+        }
+        int64_t cur = vecBegin;
+        while (cur < to) {
+            int64_t remain = to - cur;
+            int64_t blockLen = remain < ubFactor_ ? remain : ubFactor_;
+            int64_t vecCnt = AlignDownI64(blockLen, ALIGN_COUNT);
+            if (vecCnt <= 0) {
+                break;
+            }
+            CopyIn(cur, vecCnt);
+            FillWVecByChannel(cur, vecCnt);
+            wvecPrefilled_ = 1;
+            ComputeRound(cur, vecCnt);
+            wvecPrefilled_ = 0;
+            CopyOut(cur, vecCnt);
+            cur += vecCnt;
+        }
+        if (to > cur) {
+            ScalarRangePerChannel(cur, to - cur);
+        }
+        return;
+    }
+
+    // R15：轮循环取代"段循环×段内轮"。块内多通道由 ComputeRound 的 wVec 构造吸收，
+    // 每轮整块 CopyIn/Compute/CopyOut；头/尾不足一个 32B 对齐块的部分走标量补齐。
+    int64_t vecBegin = AlignUpI64(from, ALIGN_COUNT);
+    if (vecBegin > to) {
+        vecBegin = to;
+    }
+    if (vecBegin > from) {
+        int64_t channelIdx = from / chanSeg_;
+        float wv = LoadWeight(channelIdx % channelNum_);
+        ScalarRange(from, vecBegin - from, wv);
+    }
+
+    int64_t cur = vecBegin;
+    while (cur < to) {
+        int64_t remain = to - cur;
+        int64_t blockLen = remain < ubFactor_ ? remain : ubFactor_;
+        int64_t vecCnt = AlignDownI64(blockLen, ALIGN_COUNT);
+        if (vecCnt <= 0) {
+            break;
+        }
+        CopyIn(cur, vecCnt);
+        ComputeRound(cur, vecCnt);
+        CopyOut(cur, vecCnt);
+        cur += vecCnt;
+    }
+    if (to > cur) {
+        int64_t channelIdx = cur / chanSeg_;
+        float wv = LoadWeight(channelIdx % channelNum_);
+        ScalarRange(cur, to - cur, wv);
+    }
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::Process()
+{
+    if (totalNum_ <= 0 || blockFactor_ <= 0 || ubFactor_ <= 0) {
+        return;
+    }
+    int64_t blockIdx = static_cast<int64_t>(GetBlockIdx());
+    // 核数由 totalNum/blockFactor 推导（不依赖 TilingData 中的核数字段，兼容冻结 fixture）
+    int64_t usedBlocks = (totalNum_ + blockFactor_ - 1) / blockFactor_;
+    if (usedBlocks < 1) {
+        usedBlocks = 1;
+    }
+    if (blockIdx < 0 || blockIdx >= usedBlocks) {
+        return;
+    }
+    int64_t startIdx = blockIdx * blockFactor_;
+    if (startIdx >= totalNum_) {
+        return;
+    }
+    int64_t blockElemNum = blockFactor_;
+    if (blockIdx == usedBlocks - 1) {
+        blockElemNum = totalNum_ - startIdx;
+    }
+    if (blockElemNum <= 0) {
+        return;
+    }
+    int64_t endIdx = startIdx + blockElemNum;
+
+    // R20：权重缓存只服务小 S 路径。S>=8 走 LoadWeight 直读（R18 原状，实测比走 UB 缓存快 0.2~0.6us）
+    if (chanSeg_ < ALIGN_COUNT) {
+        LoadAllWeights();
+    }
+
+    // R15：核内一次 HandleRound（轮循环吸收全部通道段，wVec 段内构造）
+    HandleRound(startIdx, endIdx);
+}
+
+} // namespace NsPReluGradUpdate
+#endif // PRELUGRADUPDATE_H

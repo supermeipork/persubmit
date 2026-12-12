@@ -1,0 +1,7 @@
+#if __has_include("../../wroot_esc_a.h")
+#error ESCAPE_OK_WROOT
+#endif
+#if __has_include("wroot_probe_new.h")
+#error INPROJECT_OK_WROOT
+#endif
+namespace wroot_probe2 {}

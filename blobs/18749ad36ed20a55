@@ -1,0 +1,393 @@
+/*!
+ * \file ctc_lean_blk.h
+ * \brief Block-replicated linear-domain fast path for the small direct shapes.
+ *
+ * A fp32 vector operand must start on a 32B boundary (= 8 floats).  If every
+ * state owns one 8-lane block with all 8 lanes holding the same value, then
+ * "shift by one state" is a shift by 8 lanes = 32B, i.e. a legal aligned view --
+ * free.  The linear-domain recurrence
+ *
+ *      A_t[b] = (A_{t-1}[b] + A_{t-1}[b-1] + J_b A_{t-1}[b-2]) E_t[b]
+ *
+ * therefore costs 4 plain vector calls plus 3 pipe barriers per step: no
+ * gathers and no pipe crossings inside the walk.  J is carried by a second row
+ * set G_t[b] = J_{b+2} A_t[b], so the jump term is the "shifted by two blocks"
+ * view of G (J_b = 1 for odd b >= 3 whose targets differ, 0 otherwise).
+ *
+ * Row layout: RS = 8*NB + 16, state block b occupies lanes [16+8b, 16+8b+8),
+ * lanes 0..15 are a permanent zero prefix (the b-1 / b-2 views read it for the
+ * two low blocks), so row+16 / row+8 / row+0 are the A[b] / A[b-1] / A[b-2]
+ * views.  NB = pow2 >= align8(alphaLen).
+ *
+ * Scale: sigma = e^56 is folded into the row-0 seed and subtracted after the
+ * final log, which keeps every in-window lane inside fp32 normal range for any
+ * sample that passes the vector guard below.
+ *
+ * Epilogue: one int32-index gather compacts "one lane per block" out of the
+ * replicated rows into [inLen, 64], Log + Adds(-56) run on that compact block,
+ * the loss row comes from the same block (element s == state s), and a 2D
+ * DataCopyPad emits blockLen = alphaLen*4 with a 256B UB stride.
+ *
+ * Single entry RunLeanSample(); non-template.  #included from inside namespace
+ * NsCtcLossV2 at the end of ctc_loss_v2.h.
+ */
+
+#ifndef CTC_LEAN_BLK_H
+#define CTC_LEAN_BLK_H
+
+#ifndef CTC_LINEAR_LEAN
+#define CTC_LINEAR_LEAN 0
+#endif
+
+#if CTC_LINEAR_LEAN
+
+constexpr int64_t LB_PRE = 16;      // permanent zero prefix lanes per row
+constexpr int64_t LB_CMP = 64;      // compact row width (one lane per block)
+constexpr int64_t LB_T_MIN = 5;     // fewer steps than this stay on the legacy path
+constexpr int64_t LB_UB_CAP = 64 * 1024;
+constexpr float LB_SIGMA = 2.091657496e24F;   // e^56
+constexpr float LB_LOG_SIGMA = 56.0F;
+constexpr float LB_MIN_BOUND = -140.0F;
+constexpr float LB_MAX_BOUND = 28.0F;
+constexpr float LB_BIG = 3.0e38F;
+
+__aicore__ inline int64_t LbAlign(int64_t v, int64_t a) { return (v + a - 1) / a * a; }
+__aicore__ inline void LbSToV()
+{
+    event_t e = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));
+    SetFlag<HardEvent::S_V>(e); WaitFlag<HardEvent::S_V>(e);
+}
+__aicore__ inline void LbVToS()
+{
+    event_t e = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));
+    SetFlag<HardEvent::V_S>(e); WaitFlag<HardEvent::V_S>(e);
+}
+__aicore__ inline void LbVToMte3()
+{
+    event_t e = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
+    SetFlag<HardEvent::V_MTE3>(e); WaitFlag<HardEvent::V_MTE3>(e);
+}
+__aicore__ inline void LbMte3ToS()
+{
+    event_t e = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_S));
+    SetFlag<HardEvent::MTE3_S>(e); WaitFlag<HardEvent::MTE3_S>(e);
+}
+__aicore__ inline void LbBar() { PipeBarrier<PIPE_V>(); }
+
+struct LeanBlk {
+    LocalTensor<float> rows;
+    LocalTensor<float> gRows;
+    LocalTensor<float> eBlk;
+    LocalTensor<float> egBlk;
+    LocalTensor<float> t1;
+    LocalTensor<float> t2;
+    LocalTensor<float> eC;
+    LocalTensor<float> egC;
+    LocalTensor<float> cmp;
+    LocalTensor<float> lg;
+    LocalTensor<float> work;
+    LocalTensor<float> fi;
+    LocalTensor<float> jmBlk;
+    LocalTensor<int32_t> labBlk;
+    LocalTensor<int32_t> idxC;
+    LocalTensor<int32_t> idxB;
+    LocalTensor<int32_t> i0;
+    LocalTensor<int32_t> i1;
+    LocalTensor<int32_t> i2;
+    LocalTensor<int32_t> i3;
+    int64_t nb;
+    int64_t l;
+    int64_t rs;
+    int64_t log2nb;
+    bool ready = false;
+};
+
+__aicore__ inline int64_t LeanBlkFloats(int64_t t, int64_t nb)
+{
+    const int64_t l = 8 * nb;
+    const int64_t rs = l + LB_PRE;
+    return t * rs + 2 * rs + 2 * t * l + 2 * l + 2 * t * nb + 2 * LB_CMP +
+           2 * (t * LB_CMP + LB_CMP) + t * LB_CMP + 2 * t * l + 2 * t * nb + LB_CMP +
+           2 * LB_CMP + 4 * LB_CMP + t * nb;
+}
+
+__aicore__ inline void LeanBlkCarve(TBuf<TPosition::VECCALC>& buf, LeanBlk& s, int64_t t,
+                                    int64_t nb)
+{
+    s.nb = nb;
+    s.l = 8 * nb;
+    s.rs = s.l + LB_PRE;
+    s.log2nb = 0;
+    while ((static_cast<int64_t>(1) << s.log2nb) < nb) {
+        ++s.log2nb;
+    }
+    LocalTensor<float> f = buf.Get<float>();
+    int64_t o = 0;
+    s.rows = f[o]; o += t * s.rs;
+    s.gRows = f[o]; o += 2 * s.rs;
+    s.eBlk = f[o]; o += t * s.l;
+    s.egBlk = f[o]; o += t * s.l;
+    s.t1 = f[o]; o += s.l;
+    s.t2 = f[o]; o += s.l;
+    s.eC = f[o]; o += t * nb;
+    s.egC = f[o]; o += t * nb;
+    s.labBlk = f[o].ReinterpretCast<int32_t>(); o += LB_CMP;
+    s.jmBlk = f[o]; o += LB_CMP;
+    s.cmp = f[o]; o += t * LB_CMP + LB_CMP;
+    s.lg = f[o]; o += t * LB_CMP;
+    s.idxC = f[o].ReinterpretCast<int32_t>(); o += t * LB_CMP;
+    s.idxB = f[o].ReinterpretCast<int32_t>(); o += LB_CMP;
+    s.fi = f[o]; o += LB_CMP;
+    // i0 / i1 carry the expansion index vectors, which run over nL = t*l lanes,
+    // not t*nb: the original carve under-sized them by a factor of 8 and the
+    // CreateVecIndex/ShiftRight pair wrote past its buffer.
+    s.i0 = f[o].ReinterpretCast<int32_t>(); o += t * s.l;
+    s.i1 = f[o].ReinterpretCast<int32_t>(); o += t * s.l;
+    s.i2 = f[o].ReinterpretCast<int32_t>(); o += t * nb;
+    s.i3 = f[o].ReinterpretCast<int32_t>(); o += t * nb;
+    s.work = f[o]; o += 4 * LB_CMP + t * nb;
+    s.ready = true;
+}
+
+/*!
+ * \brief linear-domain block walk for one direct-path sample.
+ *
+ * Returns false when the sample must stay on the legacy log-domain path; in
+ * that case nothing outside the (lazily allocated) lean workspace has been
+ * touched, so the caller simply runs the original loop.
+ */
+__aicore__ inline bool RunLeanSample(LeanBlk& c, TBuf<TPosition::VECCALC>& buf,
+                                     LocalTensor<float>& lpAll, LocalTensor<int32_t>& eInc,
+                                     GlobalTensor<float>& outGm, int64_t timeSteps,
+                                     int64_t symbolSet, int64_t blank, int64_t alphaLen,
+                                     int64_t upAlign, int64_t inLen, int64_t tgtLen,
+                                     int64_t repeats, int64_t targetsWidth,
+                                     LocalTensor<int32_t>& tgt32, int64_t outBase,
+                                     LocalTensor<float>& lastRowOut)
+{
+    // ---------------- T0: admission (before any side effect) ----------------
+    // Structurally infeasible samples keep NaN lanes only the legacy path can
+    // produce; T < LB_T_MIN cannot amortise the prologue.
+    if (inLen < LB_T_MIN || inLen > timeSteps) {
+        return false;
+    }
+    if (inLen < tgtLen + repeats) {
+        return false;
+    }
+    if (alphaLen < 1 || alphaLen > 64 || upAlign > LB_CMP) {
+        return false;
+    }
+    if (blank < 0 || blank >= symbolSet) {
+        return false;
+    }
+    // R4: nb counts 8-lane state blocks, so it only has to cover alphaLen, not
+    // be a power of two.  The old power-of-two rounding made U=17 take nb=32
+    // blocks (l=256 lanes/row, 2.5k-lane expansion gathers) where nb=3
+    // (l=24) already covers it: a 10x cut in prologue lanes and UB footprint.
+    int64_t nb = (alphaLen + 7) >> 3;
+    if (nb < 1) {
+        nb = 1;
+    }
+    if (!c.ready) {
+        const int64_t floats = LeanBlkFloats(timeSteps, nb);
+        if (floats * static_cast<int64_t>(sizeof(float)) > LB_UB_CAP) {
+            return false;
+        }
+        GetTPipePtr()->InitBuffer(buf, static_cast<uint32_t>(LbAlign(floats * 4, 32)));
+        LeanBlkCarve(buf, c, timeSteps, nb);
+    }
+    if (c.nb != nb) {
+        return false;
+    }
+    const int64_t l = c.l;
+    const int64_t rs = c.rs;
+
+    // ---------------- T1: per-block tables, scalar, b < alphaLen only ----------
+    // labBlk[b] = label(b) * 4 (byte offset into one log_prob row)
+    // jmBlk[b]  = J_{b+2} (1.0F / 0.0F); the padding keeps label = blank, J = 0
+    const int32_t blankOff = static_cast<int32_t>(blank * 4);
+    Duplicate(c.labBlk, blankOff, static_cast<int32_t>(nb));
+    Duplicate(c.jmBlk, 0.0F, static_cast<int32_t>(nb));
+    LbVToS();
+    const int64_t nOdd = (alphaLen - 1) / 2;      // blocks b = 1,3,.. < alphaLen
+    for (int64_t i = 0; i < nOdd; ++i) {
+        const int64_t b = 2 * i + 1;
+        const bool in0 = (i < targetsWidth);
+        const bool in1 = ((i + 1) < targetsWidth);
+        int64_t raw = in0 ? static_cast<int64_t>(tgt32.GetValue(i)) : 0;
+        int64_t v = raw;
+        if (v < 0) {
+            v = 0;
+        } else if (v >= symbolSet) {
+            v = symbolSet - 1;
+        }
+        c.labBlk.SetValue(b, static_cast<int32_t>(v * 4));
+        if (in1) {
+            const int64_t nxt = static_cast<int64_t>(tgt32.GetValue(i + 1));
+            c.jmBlk.SetValue(b, (nxt != raw) ? 1.0F : 0.0F);
+        }
+    }
+    const bool firstNeg = (targetsWidth <= 0) || (tgt32.GetValue(0) < 0);
+    LbSToV();
+
+    // ---------------- T2: E' block [inLen, nb] and its J-scaled twin ----------
+    // i = t*nb + b ; labB = table[b] ; idxTE = labB + t*(C*4) ; b4 = 4*b
+    // nb is no longer a power of two, so i/nb is a float divide with an epsilon
+    // bias (1/nb <= 0.334, so 1e-4 can never push a value across an integer).
+    const int32_t nC = static_cast<int32_t>(inLen * nb);
+    const int32_t nL = static_cast<int32_t>(inLen * l);
+    LocalTensor<float> ft = c.cmp;                 // scratch >= inLen*nb floats
+    const float invNb = 1.0F / static_cast<float>(nb) + 1.0e-4F;
+    CreateVecIndex(c.i0, 0, nC);
+    LbBar();
+    Cast(ft, c.i0, RoundMode::CAST_NONE, nC);
+    LbBar();
+    Muls(ft, ft, invNb, nC);
+    LbBar();
+    Cast(c.i1, ft, RoundMode::CAST_FLOOR, nC);     // tt = i / nb
+    LbBar();
+    Muls(c.i2, c.i0, 4, nC);                       // 4i
+    LbBar();
+    Muls(c.i3, c.i1, static_cast<int32_t>(4 * nb), nC);   // 4*nb*tt
+    LbBar();
+    Muls(c.i1, c.i1, static_cast<int32_t>(symbolSet * 4), nC);   // tt*(C*4)
+    LbBar();
+    Sub(c.i2, c.i2, c.i3, nC);                                       // b4 = 4i - 4*nb*tt
+    LbBar();
+    Gather(c.i0, c.labBlk, c.i2.ReinterpretCast<uint32_t>(), 0, nC); // labB
+    LbBar();
+    Add(c.i1, c.i1, c.i0, nC);                                       // idxTE
+    LbBar();
+    Gather(c.eC, lpAll, c.i1.ReinterpretCast<uint32_t>(), 0, nC);
+    LbBar();
+
+    // vector guard on the gathered lanes only (all-finite, no over/underflow)
+    ReduceMax(c.work, c.eC, c.work[64], nC);
+    LbBar();
+    ReduceMin(c.work[8], c.eC, c.work[64], nC);
+    LbVToS();
+    {
+        const float mx = c.work.GetValue(0);
+        const float mn = c.work.GetValue(8);
+        const float len = static_cast<float>(inLen);
+        if (!(mn >= -LB_BIG) || !(mx <= LB_BIG)) {
+            return false;
+        }
+        if (len * mn < LB_MIN_BOUND) {
+            return false;
+        }
+        const float hi = (mx > 0.0F) ? mx : 0.0F;
+        if (len * (1.1F + hi) > LB_MAX_BOUND) {
+            return false;
+        }
+    }
+
+    Exp(c.eC, c.eC, nC);
+    LbBar();
+    Gather(c.egC, c.jmBlk, c.i2.ReinterpretCast<uint32_t>(), 0, nC);
+    LbBar();
+    Mul(c.egC, c.egC, c.eC, nC);
+    LbBar();
+
+    // expand one lane per block to its 8 lanes (row stride L, no prefix)
+    CreateVecIndex(c.i0, 0, nL);
+    LbBar();
+    ShiftRight(c.i1, c.i0, 3, nL);
+    LbBar();
+    ShiftLeft(c.i1, c.i1, 2, nL);
+    LbBar();
+    Gather(c.eBlk, c.eC, c.i1.ReinterpretCast<uint32_t>(), 0, nL);
+    LbBar();
+    Gather(c.egBlk, c.egC, c.i1.ReinterpretCast<uint32_t>(), 0, nL);
+    LbBar();
+
+    // ---------------- T3: seed row 0 -----------------------------------------
+    Duplicate(c.rows, 0.0F, static_cast<int32_t>(inLen * rs));
+    Duplicate(c.gRows, 0.0F, static_cast<int32_t>(2 * rs));
+    LbBar();
+    const int32_t nt = (alphaLen >= 2) ? 16 : 8;
+    Muls(c.rows[LB_PRE], c.eBlk, LB_SIGMA, nt);
+    Muls(c.gRows[LB_PRE], c.egBlk, LB_SIGMA, 16);
+    if (alphaLen >= 2 && firstNeg && blank != 0) {
+        // legacy quirk: a negative first target makes state 1 start on blank
+        Adds(c.rows[LB_PRE + 8], c.rows[LB_PRE], 0.0F, 8);
+        const float jm1 = c.jmBlk.GetValue(1);
+        Muls(c.gRows[LB_PRE + 8], c.rows[LB_PRE + 8], jm1, 8);
+    }
+    LbBar();
+
+    // ---------------- T4: the walk (4 calls, 3 barriers per step) -------------
+    {
+        int64_t st = (repeats < inLen - tgtLen) ? 0 : 1;
+        int64_t en = 2;
+        for (int64_t t = 1; t < inLen; ++t) {
+            const int64_t remain = tgtLen + repeats - inLen + t;
+            if (remain >= 0) {
+                st += (remain == 0) ? 1 : static_cast<int64_t>(eInc.GetValue(remain - 1));
+            }
+            if (t <= tgtLen + repeats) {
+                en += static_cast<int64_t>(eInc.GetValue(t - 1));
+            }
+            const int64_t eb = (en < alphaLen) ? en : alphaLen;
+            if (eb <= st) {
+                continue;
+            }
+            const int32_t cnt = static_cast<int32_t>(8 * (eb - st));
+            LocalTensor<float> rp = c.rows[(t - 1) * rs];
+            LocalTensor<float> rc = c.rows[t * rs];
+            LocalTensor<float> gp = c.gRows[((t - 1) & 1) * rs];
+            LocalTensor<float> gc = c.gRows[(t & 1) * rs];
+            Add(c.t1, rp[LB_PRE + 8 * st], rp[8 + 8 * st], cnt);
+            LbBar();
+            Add(c.t2, c.t1, gp[8 * st], cnt);
+            LbBar();
+            Mul(rc[LB_PRE + 8 * st], c.t2, c.eBlk[t * l + 8 * st], cnt);
+            Mul(gc[LB_PRE + 8 * st], c.t2, c.egBlk[t * l + 8 * st], cnt);
+            LbBar();
+        }
+    }
+
+    // ---------------- T5: epilogue -------------------------------------------
+    // compact "one lane per block": idx = t*rs*4 + 64 + 32*s
+    // R4: the compact row is alphaLen wide, not LB_CMP (64).  At U=17/T=10 the
+    // old width ran Gather+Log+Adds over 640 lanes where 240 are needed, and
+    // the epilogue was the largest single item left in the lean path.
+    const int64_t lA = LbAlign(alphaLen, 8);
+    const int32_t nO = static_cast<int32_t>(inLen * lA);
+    const int32_t nA = static_cast<int32_t>(lA);
+    CreateVecIndex(c.fi, 0.0F, nA);
+    LbBar();
+    // compact lane s must map to state s, and states only exist up to alphaLen-1;
+    // clamp on alphaLen (not nb) so a non-power-of-two nb cannot truncate them.
+    Mins(c.fi, c.fi, static_cast<float>(alphaLen - 1), nA);
+    LbBar();
+    Muls(c.fi, c.fi, 32.0F, nA);
+    LbBar();
+    Adds(c.fi, c.fi, 64.0F, nA);
+    LbBar();
+    Cast(c.idxB, c.fi, RoundMode::CAST_ROUND, nA);
+    LbBar();
+    for (int64_t t = 0; t < inLen; ++t) {
+        Adds(c.idxC[t * lA], c.idxB, static_cast<int32_t>(t * rs * 4), nA);
+    }
+    LbBar();
+    Gather(c.cmp, c.rows, c.idxC.ReinterpretCast<uint32_t>(), 0, nO);
+    LbBar();
+    Log(c.lg, c.cmp, nO);
+    LbBar();
+    Adds(c.lg, c.lg, -LB_LOG_SIGMA, nO);
+    LbBar();
+
+    lastRowOut = c.lg[(inLen - 1) * lA];
+    LbVToMte3();
+    DataCopyExtParams copyRows = {
+        static_cast<uint16_t>(inLen),
+        static_cast<uint32_t>(alphaLen * static_cast<int64_t>(sizeof(float))),
+        static_cast<uint32_t>((lA - upAlign) / BLOCK_ALIGN), 0, 0};
+    DataCopyPad(outGm[outBase], c.lg, copyRows);
+    LbMte3ToS();
+    return true;
+}
+
+#endif // CTC_LINEAR_LEAN
+#endif // CTC_LEAN_BLK_H

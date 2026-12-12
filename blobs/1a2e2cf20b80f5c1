@@ -1,0 +1,128 @@
+/*!
+ * \file concat_d.h
+ * \brief ConcatD kernel - minimal-size pure data movement.
+ *
+ * Concat performs no arithmetic, and at the sizes this operator is measured at
+ * it never becomes bandwidth-bound either. Profiling on this board shows the
+ * task dominated by fixed launch cost, which tracks the amount of code the
+ * kernel executes rather than the bytes it moves:
+ *
+ *     empty kernel 3.54us  +tiling 3.66us  +buffer 4.12us  +minimal DMA 5.06us
+ *
+ * So the implementation is small and flat: two paths (contiguous output, or
+ * row-strided), sharing one copy routine, with no dispatch tree and no
+ * per-shape specialisation. Each added branch showed up as a slower cold start
+ * than the work it saved.
+ *
+ * Byte-transparent: data moves as raw bytes and concatenation is bit-identical
+ * under reinterpretation, so one binary serves every dtype.
+ */
+
+#ifndef CONCATD_H
+#define CONCATD_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "interface/kernel_operator_list_tensor_intf.h"
+#include "concat_d_tiling_data.h"
+
+namespace NsConcatD {
+
+using namespace AscendC;
+
+class ConcatD {
+public:
+    __aicore__ inline ConcatD() {}
+
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR y, const ConcatDTilingData* t)
+    {
+        x_ = x;
+        out_ = y;
+        t_ = t;
+        in_.Init(reinterpret_cast<__gm__ void*>(x));
+        pipe_.InitBuffer(q_, 2, static_cast<uint32_t>(t->tile));
+    }
+
+    __aicore__ inline void Process()
+    {
+        const int64_t nb = static_cast<int64_t>(GetBlockNum());
+        const int64_t bi = static_cast<int64_t>(GetBlockIdx());
+        const int64_t total = t_->total;
+        // Equal split of the output. Two divisions per block, no more.
+        const int64_t b = total * bi / nb;
+        const int64_t e = total * (bi + 1) / nb;
+        if (b >= e) {
+            return;
+        }
+        const int64_t outRow = t_->outRow;
+        if (outRow == total) {
+            // Contiguous output: each input is one run, back to back.
+            int64_t base = 0;
+            for (int32_t i = 0; i < t_->num; ++i) {
+                const int64_t len = t_->rows[i];
+                const int64_t lo = b > base ? b : base;
+                const int64_t hi = (base + len) < e ? (base + len) : e;
+                if (lo < hi) {
+                    Copy(in_.GetDataPtr<uint8_t>(static_cast<uint32_t>(i)) + (lo - base), out_ + lo, hi - lo);
+                }
+                base += len;
+                if (base >= e) {
+                    break;
+                }
+            }
+            return;
+        }
+        // Row-strided: walk the rows this block owns and copy each input's
+        // slice of them as one multi-row transfer.
+        const int64_t r0 = b / outRow;
+        const int64_t r1 = (e - 1) / outRow + 1;
+        for (int64_t r = r0; r < r1; ++r) {
+            const int64_t rowB = r * outRow;
+            const int64_t rowE = rowB + outRow;
+            const int64_t lo = b > rowB ? b : rowB;
+            const int64_t hi = rowE < e ? rowE : e;
+            int64_t base = rowB;
+            for (int32_t i = 0; i < t_->num && base < hi; ++i) {
+                const int64_t stop = base + t_->rows[i];
+                const int64_t a = lo > base ? lo : base;
+                const int64_t z = stop < hi ? stop : hi;
+                if (a < z) {
+                    Copy(in_.GetDataPtr<uint8_t>(static_cast<uint32_t>(i)) + (r * t_->rows[i] + (a - base)),
+                         out_ + a, z - a);
+                }
+                base = stop;
+            }
+        }
+    }
+
+private:
+    __aicore__ inline void Copy(__gm__ uint8_t* src, __gm__ uint8_t* dst, int64_t n)
+    {
+        const int64_t tile = t_->tile;
+        for (int64_t off = 0; off < n; off += tile) {
+            const int64_t m = (n - off) < tile ? (n - off) : tile;
+            GlobalTensor<uint8_t> s;
+            GlobalTensor<uint8_t> d;
+            s.SetGlobalBuffer(src + off, m + 1);
+            d.SetGlobalBuffer(dst + off, m + 1);
+            LocalTensor<uint8_t> u = q_.AllocTensor<uint8_t>();
+            const DataCopyExtParams cp{1U, static_cast<uint32_t>(m), 0U, 0U, 0U};
+            const DataCopyPadExtParams<uint8_t> np{false, 0U, 0U, 0U};
+            DataCopyPad(u, s, cp, np);
+            q_.EnQue(u);
+            u = q_.DeQue<uint8_t>();
+            DataCopyPad(d, u, cp);
+            q_.FreeTensor(u);
+        }
+    }
+
+    TPipe pipe_;
+    TQueBind<QuePosition::VECIN, QuePosition::VECOUT, 2> q_;
+    ListTensorDesc in_;
+    GM_ADDR out_ = nullptr;
+    GM_ADDR x_ = nullptr;
+    const ConcatDTilingData* t_ = nullptr;
+};
+
+}  // namespace NsConcatD
+#endif  // CONCATD_H

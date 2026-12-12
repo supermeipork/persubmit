@@ -1,0 +1,30 @@
+/*!
+ * \file p_relu_grad_update_tiling_data.h
+ * \brief tiling data struct
+ *
+ * 注意（平台冻结约束）：原有三字段 totalNum/blockFactor/ubFactor 的名字、类型、
+ * 声明顺序不可改动（kernel UT fixture 按字段名赋值、host UT 按声明顺序序列化比对）；
+ * 新增信息（通道数 C、每通道连续元素数 S）只能追加在结构体末尾。
+ */
+
+#ifndef _PRELUGRADUPDATE_TILING_DATA_H_
+#define _PRELUGRADUPDATE_TILING_DATA_H_
+
+struct PReluGradUpdateTilingData {
+    int64_t totalNum = 0;     // 总元素数量
+    int64_t blockFactor = 1;  // 每个核处理的元素数量
+    int64_t ubFactor = 0;     // 每次 UB 循环处理的元素数量
+    // ---- 以下为追加字段（零值/垃圾值由 kernel 守卫兜底）----
+    int64_t channelNum = 1;   // 通道数 C（shape dim1）
+    int64_t chanSegNum = 1;   // 每通道连续元素数 S = totalNum / (N * C)
+    int64_t weightsDtype = 0; // weights 的 dtype 码：0=float32，1=float16，2=bf16（混合 dtype 支持）
+    // ---- R54：打包快路径（只追加，不改前三字段）----
+    // 六个字段原本是 6 次 GM 标量读（实测每次 ~86ns，合计 ≈0.5us，是每个 block 的固定税）。
+    // host 把同样的信息压进 2 个 int64，kernel 先读 cfgPack0 的最高字节做 magic 校验：
+    // 命中则只读 2 个 int64，未命中（如 CPU UT 只填前 6 个字段）自动回退逐字段读。
+    // cfgPack0 = magic(0x5A, bit56..63) | totalNum(bit0..27) | blockFactor(bit28..55)
+    // cfgPack1 = ubFactor(bit0..15) | channelNum(bit16..31) | chanSegNum(bit32..55) | weightsDtype(bit56..57)
+    int64_t cfgPack0 = 0;
+    int64_t cfgPack1 = 0;
+};
+#endif

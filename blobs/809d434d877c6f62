@@ -1,0 +1,42 @@
+/*!
+ * \file strided_slice_grad_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _STRIDEDSLICEGRAD_TILING_DATA_H_
+#define _STRIDEDSLICEGRAD_TILING_DATA_H_
+
+struct StridedSliceGradTilingData {
+    int64_t totalNum = 0;     // dy 总元素数量
+    int64_t blockFactor = 1;  // 每个核处理的 dy 元素数量
+    int64_t ubFactor = 0;     // UB 每次循环处理的元素数量（32B 对齐）
+    // ---- R1 追加字段（只在末尾追加，不改原字段名/序）----
+    int64_t usedCores = 1;      // 实际启用核数（与 SetBlockDim 一致）
+    int64_t rank = 0;           // shape 输入的元素个数（原张量秩）
+    int64_t beginMask = 0;      // 5 个 mask 属性由 tiling 从 attr 透传
+    int64_t endMask = 0;
+    int64_t ellipsisMask = 0;
+    int64_t newAxisMask = 0;
+    int64_t shrinkAxisMask = 0;
+    int64_t idxIsInt64 = 0;     // shape/begin/end/strides 是否为 int64（1=是）
+    int64_t specLen = 0;        // begin/end/strides 的元素个数（slice 规格数，R6 追加）
+    // ---- R13 追加字段：三个下标张量各自的元素个数（允许互不相同，官方 infershape 的
+    //      GetMaxStridedLen 就是取 max）。kernel 对「短张量」用默认值补齐，杜绝越界读。
+    int64_t lenBegin = 0;
+    int64_t lenEnd = 0;
+    int64_t lenStrides = 0;
+    // ---- R15 追加字段：四个下标张量**各自**是否 int64（官方 ST 用例允许混合，
+    //      8/10 行就是混合的）。bit3=shape, bit2=begin, bit1=end, bit0=strides。
+    //      旧字段 idxIsInt64 保留 = bit3（向下兼容），kernel 只看 idx64Mask。
+    int64_t idx64Mask = 0;
+    // ---- R24 追加字段：**清零核数**（≥ usedCores）。清零用 zeroCores 分片、散写用
+    //      usedCores 分片，两者不同核数是为了让「清零分片 < 散写分片」恒成立，
+    //      从而在完全不用 SyncAll 的前提下保证「别核清零不会踩到本核刚写的值」。
+    int64_t zeroCores = 1;
+    // ---- S78 追加：纯拷贝快路所需。tiling 同时知道 dy 与 y 的元素数，
+    //      dyNum==outNum 时切片体积等于整数组体积，只需再确认 begin 全 0、
+    //      strides 全 1 即可判定「dy 按行主序铺满 y」⇒ 省掉 shape/end 两次下标 DMA。
+    int64_t outNum = 0;
+    int64_t copyCand = 0;     // 1 = dyNum == outNum（体积相等，可试纯拷贝）
+};
+#endif

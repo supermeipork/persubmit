@@ -1,0 +1,68 @@
+/*!
+ * \file ctc_loss_v2_infershape.cpp
+ * \brief CtcLossV2 算子形状推导实现
+ */
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+
+using namespace ge;
+
+namespace ops {
+
+// targets 的列数 S：(N, S) 直接取 dim1；一维长度 L 时，N == 1 视为 (1, L)，否则视为 (L, 1)
+// （与 samples/reference.py 中 targets_np.ndim == 1 的reshape规则一致）
+static bool GetTargetColNum(const gert::Shape* logProbsShape, const gert::Shape* targetsShape, int64_t& targetCols)
+{
+    if (targetsShape->GetDimNum() == 2) {
+        targetCols = targetsShape->GetDim(1);
+        return true;
+    }
+    if (targetsShape->GetDimNum() == 1) {
+        targetCols = (logProbsShape->GetDim(1) == 1) ? targetsShape->GetDim(0) : 1;
+        return true;
+    }
+    return false;
+}
+
+static ge::graphStatus InferShapeCtcLossV2(gert::InferShapeContext* context)
+{
+    const gert::Shape* logProbsShape = context->GetInputShape(0);
+    const gert::Shape* targetsShape = context->GetInputShape(1);
+    if (logProbsShape == nullptr || targetsShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    if (logProbsShape->GetDimNum() != 3) {
+        // log_probs 必须是 (T, N, C)
+        return ge::GRAPH_FAILED;
+    }
+    int64_t targetCols = 0;
+    if (!GetTargetColNum(logProbsShape, targetsShape, targetCols)) {
+        return ge::GRAPH_FAILED;
+    }
+    const int64_t batchN = logProbsShape->GetDim(1);
+    const int64_t timeT = logProbsShape->GetDim(0);
+
+    gert::Shape* negLogLikelihoodShape = context->GetOutputShape(0);
+    gert::Shape* logAlphaShape = context->GetOutputShape(1);
+    if (negLogLikelihoodShape == nullptr || logAlphaShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+
+    // neg_log_likelihood: (N,)
+    negLogLikelihoodShape->SetDimNum(1);
+    negLogLikelihoodShape->SetDim(0, batchN);
+
+    // log_alpha: (N, T, 2*S+1)。
+    // reference 的输出末维是 2*max(target_lengths)+1，取决于输入张量的值，host 侧无法读取；
+    // 用例约束 S == max(target_lengths)，此时两者相同。
+    logAlphaShape->SetDimNum(3);
+    logAlphaShape->SetDim(0, batchN);
+    logAlphaShape->SetDim(1, timeT);
+    logAlphaShape->SetDim(2, 2 * targetCols + 1);
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(CtcLossV2).InferShape(InferShapeCtcLossV2);
+
+} // namespace ops

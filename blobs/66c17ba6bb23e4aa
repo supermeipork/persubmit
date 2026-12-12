@@ -1,0 +1,43 @@
+/*!
+ * \file sync_batch_norm_gather_stats_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _SYNCBATCHNORMGATHERSTATS_TILING_DATA_H_
+#define _SYNCBATCHNORMGATHERSTATS_TILING_DATA_H_
+
+struct SyncBatchNormGatherStatsTilingData {
+    // === 冻结的前三个字段：名字 / 类型 / 顺序一律不许改动 ===
+    // （kernel UT fixture 按名赋值 totalNum=blockFactor=ubFactor=6，
+    //   host UT 按声明序把整块序列化成 int64 文本）
+    int64_t totalNum = 0;     // 总元素数量（通道数 C）
+    int64_t blockFactor = 1;  // 每个核处理的元素数量
+    int64_t ubFactor = 0;     // 每次 UB 分轮处理的元素数量
+
+    // === 以下字段只能在末尾追加 ===
+    float momentum = 0.0f;      // 动量因子（host 从 Attr 读入，缺省 0.1）
+    float eps = 0.0f;           // 数值稳定项（host 从 Attr 读入，缺省 1e-5）
+    int64_t worldSize = 1;      // total_sum / total_square_sum 的设备维 W（<=0 视为 1）
+    int64_t countIsInt64 = 0;   // sample_count dtype 标志：1=int64，其它=按 int32
+    int64_t coreNum = 1;        // 本次使用的核数（<=0 视为 1，kernel 仅作冗余信息）
+    // 各输入实际 dtype 码：1=float32，2=float16，0=缺省（回退 tilingKey 位宽）。
+    // 用途：def.cpp 每输入 dtype 独立声明，泛化用例可能给出混合 dtype——
+    // kernel 必须按各自宽度读取，否则宽读窄张量触发 GM 越界（题 2332 TP3 RE 嫌疑）。
+    int64_t sumDtype = 0;
+    int64_t sqDtype = 0;
+    int64_t meanDtype = 0;
+    int64_t varDtype = 0;
+    // 参与求和的 sample_count 元素个数（= 设备维 N）。
+    // 官方语义：batchMean = Σ total_sum[i] / Σ sample_count[i]，分母是**所有设备 count 之和**；
+    // 本套可见用例恒 W=1（等价于只读第 0 个），W>1 时若仍只读 [0] 会整片算错。
+    int64_t countNum = 1;
+    // golden 的 momentum 是 fp64，而 Attr 只给 fp32。momLo 是 host 用"最短往返十进制"
+    // 从 fp32 attr 还原出的 fp64 值的残差修正（mom64 = momentum + momLo，误差 <2^-48 相对）。
+    // new_var 的系数 A=mom*n/(n-1) 若不吸收它，系数舍入误差就吃满整条链的误差预算。
+    float momLo = 0.0f;
+    // (1 - mom64) 的 fp32 值。golden 是 np.float32(1.0 - np.float64(momentum))，
+    // 而 kernel 若写 `1.0f - momentum` 会在 mom>0.5（Sterbenz 使减法精确）时偏出：
+    // mom=0.9 差 3 ulp、mom=0.99 差 10 ulp、mom=0.999 差 111 ulp（mom<=0.5 逐位相同）。
+    float oneMinusMom = 0.0f;
+};
+#endif

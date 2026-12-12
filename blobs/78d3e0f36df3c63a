@@ -1,0 +1,378 @@
+/*!
+ * \file concat_d.h
+ * \brief ConcatD kernel - minimal round-trip pure data movement.
+ *
+ * Concat performs no arithmetic, and at the sizes this operator is measured at
+ * it never becomes bandwidth-bound either. What is left is the cold dependency
+ * chain and the number of MTE round trips per core:
+ *
+ *     launch 3.4~3.5us + per-hop GM latency (~600ns cold) + per-round-trip
+ *     MTE2/MTE3 latency (~2 x 300ns)
+ *
+ * So the implementation is one flat path with three rules:
+ *   1. Description (ptr table) and lengths are resolved once, up front, in one
+ *      concurrent batch instead of one dependent GM read per input.
+ *   2. The UB buffer is sized to the bytes this core actually moves, not to the
+ *      tile ceiling: InitBuffer tax scales with the requested size.
+ *   3. A core pays exactly ONE MTE2->MTE3 round trip: every input's run is
+ *      loaded into its own 32B-aligned slot (contiguous case) or into its own
+ *      column slot of the row block (row-strided case), then one event wait
+ *      covers them all and the stores go out back to back. The trailing
+ *      MTE3->MTE2 wait is mandatory: a leftover flag is consumed by the next
+ *      kernel launch (13/98 cases corrupted without it on this board).
+ *
+ * Byte-transparent: data moves as raw bytes and concatenation is bit-identical
+ * under reinterpretation, so one binary serves every dtype.
+ */
+
+#ifndef CONCATD_H
+#define CONCATD_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "interface/kernel_operator_list_tensor_intf.h"
+#include "concat_d_tiling_data.h"
+
+namespace NsConcatD {
+
+using namespace AscendC;
+
+//! inputValues 的 GM 布局: +0x00 = u64 ptrOffset，自 +ptrOffset 起是 u64 指针表（步长 8）。
+//! 合法 ptrOffset 远小于此上界（实测 ~2.4KB），越界即判为布局异常并回退 ListTensorDesc。
+constexpr uint64_t DESC_OFF_MAX = 64 * 1024;
+
+class ConcatD {
+public:
+    __aicore__ inline ConcatD() {}
+
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR y, const ConcatDTilingData* t, uint64_t descWord)
+    {
+        x_ = x;
+        out_ = y;
+        t_ = t;
+        uint64_t off = descWord;
+        if (off > DESC_OFF_MAX) {
+            off &= 0xFFFFFFFFull;  // 兼容高位打包格式
+        }
+        descOff_ = (off <= DESC_OFF_MAX) ? off : UINT64_MAX;
+        in_.Init(reinterpret_cast<__gm__ void*>(x));
+    }
+
+    __aicore__ inline void Process()
+    {
+        const int64_t nb = static_cast<int64_t>(GetBlockNum());
+        const int64_t bi = static_cast<int64_t>(GetBlockIdx());
+        const int64_t total = t_->total;
+        // Equal split of the output. Two divisions per block, no more.
+        const int64_t b = total * bi / nb;
+        const int64_t e = total * (bi + 1) / nb;
+        if (b >= e) {
+            return;
+        }
+        const int32_t num = (t_->num > 0)
+                                ? (t_->num < CONCATD_MAX_INPUTS ? t_->num : CONCATD_MAX_INPUTS)
+                                : 0;
+        // 批 2：N 路指针并发读（彼此独立，N 次延迟重叠成一次）
+        ResolvePtrs(num);
+        const int64_t outRow = t_->outRow;
+        if (outRow == total) {
+            Contiguous(b, e, num);
+            return;
+        }
+        RowStrided(b, e, num);
+    }
+
+private:
+    //! 指针表批量解析。布局异常时回退框架 ListTensorDesc 保正确性。
+    __aicore__ inline void ResolvePtrs(int32_t num)
+    {
+        if (descOff_ == UINT64_MAX) {
+            for (int32_t k = 0; k < num; ++k) {
+                p_[k] = in_.GetDataPtr<uint8_t>(static_cast<uint32_t>(k));
+            }
+            return;
+        }
+        const __gm__ uint64_t* tab = reinterpret_cast<const __gm__ uint64_t*>(
+            reinterpret_cast<const __gm__ uint8_t*>(x_) + descOff_);
+        for (int32_t k = 0; k < num; ++k) {
+            p_[k] = reinterpret_cast<__gm__ uint8_t*>(static_cast<uintptr_t>(tab[k]));
+        }
+        // 交叉校验（热缓存，~几十 ns）：首路指针与框架解析不一致则整体回退
+        if ((num > 0) && (in_.GetDataPtr<uint8_t>(0) != p_[0])) {
+            for (int32_t k = 0; k < num; ++k) {
+                p_[k] = in_.GetDataPtr<uint8_t>(static_cast<uint32_t>(k));
+            }
+        }
+    }
+
+    //! 连续输出（outer == 1）：各输入就是首尾相接的一段。全部装进 UB 的
+    //! 32B 对齐槽位后一次事件同步，再逐段写回 —— 每核一次往返。
+    __aicore__ inline void Contiguous(int64_t b, int64_t e, int32_t num)
+    {
+        const int64_t tile = t_->tile;
+        int64_t need = 0;
+        int64_t base = 0;
+        for (int32_t i = 0; i < num; ++i) {
+            const int64_t len = t_->rows[i];
+            const int64_t lo = b > base ? b : base;
+            const int64_t hi = (base + len) < e ? (base + len) : e;
+            if (lo < hi) {
+                need += (hi - lo + 31) & ~static_cast<int64_t>(31);
+            }
+            base += len;
+            if (base >= e) {
+                break;
+            }
+        }
+        int64_t sz = need < tile ? need : tile;
+        if (sz < 32) {
+            sz = 32;
+        }
+        ubChunk_ = sz;
+        pipe_.InitBuffer(ub_, static_cast<uint32_t>(ubChunk_));
+        LocalTensor<uint8_t> u = ub_.Get<uint8_t>();
+        if (need <= tile) {
+            int64_t so = 0;
+            base = 0;
+            for (int32_t i = 0; i < num; ++i) {
+                const int64_t len = t_->rows[i];
+                const int64_t lo = b > base ? b : base;
+                const int64_t hi = (base + len) < e ? (base + len) : e;
+                if (lo < hi) {
+                    const int64_t m = hi - lo;
+                    GlobalTensor<uint8_t> s;
+                    s.SetGlobalBuffer(p_[i] + (lo - base), m);
+                    const DataCopyExtParams cp{1U, static_cast<uint32_t>(m), 0U, 0U, 0U};
+                    const DataCopyPadExtParams<uint8_t> np{false, 0U, 0U, 0U};
+                    DataCopyPad(u[so], s, cp, np);
+                    so += (m + 31) & ~static_cast<int64_t>(31);
+                }
+                base += len;
+                if (base >= e) {
+                    break;
+                }
+            }
+            SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            GlobalTensor<uint8_t> d;
+            d.SetGlobalBuffer(out_, t_->total);
+            so = 0;
+            base = 0;
+            for (int32_t i = 0; i < num; ++i) {
+                const int64_t len = t_->rows[i];
+                const int64_t lo = b > base ? b : base;
+                const int64_t hi = (base + len) < e ? (base + len) : e;
+                if (lo < hi) {
+                    const int64_t m = hi - lo;
+                    const DataCopyExtParams cp{1U, static_cast<uint32_t>(m), 0U, 0U, 0U};
+                    DataCopyPad(d[lo], u[so], cp);
+                    so += (m + 31) & ~static_cast<int64_t>(31);
+                }
+                base += len;
+                if (base >= e) {
+                    break;
+                }
+            }
+            // 写回必须显式等待：残留 flag 会被下一次 kernel 启动误消费
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+            return;
+        }
+        // 单核字节数超 UB：退回按 ubChunk_ 分块逐段搬运（大 shape 走这里）
+        base = 0;
+        for (int32_t i = 0; i < num; ++i) {
+            const int64_t len = t_->rows[i];
+            const int64_t lo = b > base ? b : base;
+            const int64_t hi = (base + len) < e ? (base + len) : e;
+            if (lo < hi) {
+                Copy(p_[i] + (lo - base), out_ + lo, hi - lo);
+            }
+            base += len;
+            if (base >= e) {
+                break;
+            }
+        }
+    }
+
+    //! 行跨步输出（outer > 1）：被字节切分劈开的首尾行逐段搬，中间整行块
+    //! 一次装齐后一条连续 MTE3 写出（行内 32B 对齐时），否则每路各自 2D 搬运。
+    __aicore__ inline void RowStrided(int64_t b, int64_t e, int32_t num)
+    {
+        const int64_t tile = t_->tile;
+        const int64_t outRow = t_->outRow;
+        const int64_t r0 = b / outRow;
+        const int64_t r1 = (e - 1) / outRow + 1;
+        const int64_t f0 = (b % outRow) != 0 ? r0 + 1 : r0;
+        const int64_t f1 = (e % outRow) != 0 ? r1 - 1 : r1;
+        const int64_t rowsWhole = f1 > f0 ? (f1 - f0) : 0;
+
+        int64_t maxRun = 0;
+        bool aligned = (outRow & 31) == 0;
+        for (int32_t i = 0; i < num; ++i) {
+            const int64_t run = t_->rows[i];
+            if (run > maxRun) {
+                maxRun = run;
+            }
+            if ((run & 31) != 0) {
+                aligned = false;
+            }
+        }
+        // UB 尺寸：整块（对齐路径的行块 / 非对齐路径的单路行批）封顶 tile
+        int64_t sz = aligned ? (outRow * (rowsWhole > 0 ? rowsWhole : 1))
+                             : (((maxRun + 31) & ~static_cast<int64_t>(31)) * (rowsWhole > 0 ? rowsWhole : 1));
+        if (sz > tile) {
+            sz = tile;
+        }
+        if (sz < 32) {
+            sz = 32;
+        }
+        ubChunk_ = sz;
+        pipe_.InitBuffer(ub_, static_cast<uint32_t>(ubChunk_));
+
+        for (int64_t r = r0; r < f0; ++r) {
+            CopyRow(r, b, e, num);
+        }
+        for (int64_t r = (f1 > f0 ? f1 : f0); r < r1; ++r) {
+            CopyRow(r, b, e, num);
+        }
+        if (rowsWhole > 0) {
+            if (aligned && outRow <= ubChunk_) {
+                BatchRowsAll(f0, rowsWhole, num, outRow);
+            } else {
+                int64_t off = 0;
+                for (int32_t i = 0; i < num; ++i) {
+                    const int64_t run = t_->rows[i];
+                    if (run > 0) {
+                        const int64_t slot = (run + 31) & ~static_cast<int64_t>(31);
+                        if (slot <= ubChunk_) {
+                            BatchRows(p_[i], out_ + off, f0, rowsWhole, run, outRow);
+                        } else {
+                            // 单行超 UB：逐行分块搬
+                            for (int64_t r = f0; r < f1; ++r) {
+                                Copy(p_[i] + r * run, out_ + r * outRow + off, run);
+                            }
+                        }
+                    }
+                    off += run;
+                }
+            }
+        }
+    }
+
+    //! 边界行（被分核劈开的那一两行）：逐输入段搬。
+    __aicore__ inline void CopyRow(int64_t r, int64_t b, int64_t e, int32_t num)
+    {
+        const int64_t outRow = t_->outRow;
+        const int64_t rowB = r * outRow;
+        const int64_t rowE = rowB + outRow;
+        const int64_t lo = b > rowB ? b : rowB;
+        const int64_t hi = rowE < e ? rowE : e;
+        int64_t base = rowB;
+        for (int32_t i = 0; i < num && base < hi; ++i) {
+            const int64_t len = t_->rows[i];
+            const int64_t stop = base + len;
+            const int64_t a = lo > base ? lo : base;
+            const int64_t z = stop < hi ? stop : hi;
+            if (a < z) {
+                Copy(p_[i] + (r * len + (a - base)), out_ + a, z - a);
+            }
+            base = stop;
+        }
+    }
+
+    //! 整行块一次装齐：第 i 路装进行内它自己的列起点（UB 侧 dstStride 以 32B
+    //! 块计），全部装完后一条连续 MTE3 把 rr * outRow 字节写回。
+    __aicore__ inline void BatchRowsAll(int64_t f0, int64_t rowsWhole, int32_t num, int64_t outRow)
+    {
+        const int64_t maxRows = ubChunk_ / outRow;
+        const int64_t rEnd = f0 + rowsWhole;
+        LocalTensor<uint8_t> u = ub_.Get<uint8_t>();
+        GlobalTensor<uint8_t> d;
+        d.SetGlobalBuffer(out_, t_->total);
+        const DataCopyPadExtParams<uint8_t> np{false, 0U, 0U, 0U};
+        for (int64_t r = f0; r < rEnd; r += maxRows) {
+            const int64_t rr = (rEnd - r) < maxRows ? (rEnd - r) : maxRows;
+            int64_t col = 0;
+            for (int32_t i = 0; i < num; ++i) {
+                const int64_t run = t_->rows[i];
+                if (run > 0) {
+                    GlobalTensor<uint8_t> s;
+                    s.SetGlobalBuffer(p_[i] + r * run, rr * run);
+                    const DataCopyExtParams in{static_cast<uint16_t>(rr), static_cast<uint32_t>(run), 0U,
+                                               static_cast<uint32_t>((outRow - run) >> 5), 0U};
+                    DataCopyPad(u[col], s, in, np);
+                    col += run;
+                }
+            }
+            SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            const DataCopyExtParams cp{1U, static_cast<uint32_t>(rr * outRow), 0U, 0U, 0U};
+            DataCopyPad(d[r * outRow], u, cp);
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+        }
+    }
+
+    //! 单路行批：每批 rr 行用一条 2D pad 装入 roundUp32(run) 槽位（srcStride=0），
+    //! 再用 dstStride=(outRow-run) 的 2D pad 散写回。
+    __aicore__ inline void BatchRows(__gm__ uint8_t* src, __gm__ uint8_t* dst, int64_t rStart,
+                                     int64_t rowsTotal, int64_t run, int64_t outRow)
+    {
+        const int64_t slot = (run + 31) & ~static_cast<int64_t>(31);
+        const int64_t maxRows = ubChunk_ / slot;
+        const int64_t rEnd = rStart + rowsTotal;
+        LocalTensor<uint8_t> u = ub_.Get<uint8_t>();
+        const DataCopyPadExtParams<uint8_t> np{false, 0U, 0U, 0U};
+        for (int64_t r = rStart; r < rEnd; r += maxRows) {
+            const int64_t rr = (rEnd - r) < maxRows ? (rEnd - r) : maxRows;
+            GlobalTensor<uint8_t> s;
+            GlobalTensor<uint8_t> d;
+            s.SetGlobalBuffer(src + r * run, rr * run);
+            d.SetGlobalBuffer(dst + r * outRow, (rr - 1) * outRow + run + 1);
+            const DataCopyExtParams in{static_cast<uint16_t>(rr), static_cast<uint32_t>(run), 0U, 0U, 0U};
+            DataCopyPad(u, s, in, np);
+            SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            const DataCopyExtParams out{static_cast<uint16_t>(rr), static_cast<uint32_t>(run), 0U,
+                                        static_cast<uint32_t>(outRow - run), 0U};
+            DataCopyPad(d, u, out);
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+        }
+    }
+
+    //! 1D 分块搬运（n 超过 ubChunk_ 时切块）。
+    __aicore__ inline void Copy(__gm__ uint8_t* src, __gm__ uint8_t* dst, int64_t n)
+    {
+        const int64_t chunk = ubChunk_;
+        GlobalTensor<uint8_t> s;
+        GlobalTensor<uint8_t> d;
+        s.SetGlobalBuffer(src, n);
+        d.SetGlobalBuffer(dst, n);
+        LocalTensor<uint8_t> u = ub_.Get<uint8_t>();
+        const DataCopyPadExtParams<uint8_t> np{false, 0U, 0U, 0U};
+        for (int64_t off = 0; off < n; off += chunk) {
+            const int64_t m = (n - off) < chunk ? (n - off) : chunk;
+            const DataCopyExtParams cp{1U, static_cast<uint32_t>(m), 0U, 0U, 0U};
+            DataCopyPad(u, s[off], cp, np);
+            SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            DataCopyPad(d[off], u, cp);
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+        }
+    }
+
+    TPipe pipe_;
+    TBuf<TPosition::VECCALC> ub_;
+    ListTensorDesc in_;
+    __gm__ uint8_t* p_[CONCATD_MAX_INPUTS];
+    GM_ADDR out_ = nullptr;
+    GM_ADDR x_ = nullptr;
+    const ConcatDTilingData* t_ = nullptr;
+    uint64_t descOff_ = UINT64_MAX;
+    int64_t ubChunk_ = 32;
+};
+
+}  // namespace NsConcatD
+#endif  // CONCATD_H

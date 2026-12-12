@@ -1,0 +1,33 @@
+/*!
+ * \file multilabel_margin_loss_tiling_key.h
+ * \brief Tiling 模板参数定义
+ *
+ * schMode 只编码“输入 x 的硬件数据类型”，计算路径完全相同：
+ *   0 = float16, 1 = float32, 2 = bfloat16
+ * 之所以按 dtype 生成不同的 TilingKey，是为了让编译器为每种 dtype 生成
+ * 独立的 kernel 二进制，避免运行期分支打断 Vector 流水。
+ */
+
+#ifndef _MULTILABELMARGINLOSS_TILING_KEY_H_
+#define _MULTILABELMARGINLOSS_TILING_KEY_H_
+
+#include "ascendc/host_api/tiling/template_argument.h"
+
+#define MULTILABELMARGINLOSS_TPL_SCH_MODE_0 0  // float16
+#define MULTILABELMARGINLOSS_TPL_SCH_MODE_1 1  // float32
+#define MULTILABELMARGINLOSS_TPL_SCH_MODE_2 2  // bfloat16
+
+ASCENDC_TPL_ARGS_DECL(
+    MultilabelMarginLoss,
+    ASCENDC_TPL_UINT_DECL(schMode, 2, ASCENDC_TPL_UI_LIST,
+        MULTILABELMARGINLOSS_TPL_SCH_MODE_0,
+        MULTILABELMARGINLOSS_TPL_SCH_MODE_1,
+        MULTILABELMARGINLOSS_TPL_SCH_MODE_2));
+
+ASCENDC_TPL_SEL(ASCENDC_TPL_ARGS_SEL(
+    ASCENDC_TPL_UINT_SEL(schMode, ASCENDC_TPL_UI_LIST,
+        MULTILABELMARGINLOSS_TPL_SCH_MODE_0,
+        MULTILABELMARGINLOSS_TPL_SCH_MODE_1,
+        MULTILABELMARGINLOSS_TPL_SCH_MODE_2)));
+
+#endif // _MULTILABELMARGINLOSS_TILING_KEY_H_

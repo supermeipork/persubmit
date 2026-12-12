@@ -1,0 +1,35 @@
+/*!
+ * \file ctc_loss_v2_tiling_data.h
+ * \brief CtcLossV2 tiling data
+ *
+ * The layout mirrors the 910B TBE implementation:
+ *   - log_alpha is a [N, T, 2 * max(target_lengths) + 1] float32 tensor.
+ *   - A sample block is placed at n * T * align8(2 * maxTargetLength + 1),
+ *     while the rows inside the block advance by alphaLen elements.
+ *
+ * The kernel keeps a rolling block of log_alpha rows in UB and flushes it with
+ * one multi-row DMA, so the host also freezes the block geometry.
+ */
+
+#ifndef _CTCLOSSV2_TILING_DATA_H_
+#define _CTCLOSSV2_TILING_DATA_H_
+
+struct CtcLossV2TilingData {
+    int64_t batchSize = 0;          // N
+    int64_t timeSteps = 0;          // T
+    int64_t symbolSet = 0;          // C
+    int64_t maxTargetLength = 0;    // max(target_lengths)
+    int64_t targetsWidth = 0;       // physical row width of targets
+    int64_t targetsDim = 0;         // 1 or 2
+    int64_t blank = 0;
+    int64_t zeroInfinity = 0;       // bool
+    int64_t alphaLen = 0;           // 2 * maxTargetLength + 1
+    int64_t usedCoreNum = 1;
+    int64_t useDirect = 0;          // reserved (single dataflow now)
+    int64_t rowStride = 0;          // alpha row stride in floats (align8 + 8)
+    int64_t lpRowStride = 0;        // log_probs row stride in floats (align8(C))
+    int64_t lpChunkRows = 0;        // time rows staged per MTE2 copy
+    int64_t alphaBlockRows = 0;     // time rows per MTE3 flush
+};
+
+#endif // _CTCLOSSV2_TILING_DATA_H_

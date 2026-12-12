@@ -1,0 +1,34 @@
+/*!
+ * \file ctc_loss_v2.cpp
+ * \brief CtcLossV2 算子 kernel 入口
+ */
+
+#include "ctc_loss_v2.h"
+
+enum class CtcLossV2TilingKey : uint32_t
+{
+    TILING_KEY_CTCLOSSV2_MODE_0 = 0,
+    TILING_KEY_CTCLOSSV2_MODE_1 = 1,
+};
+
+template <uint32_t schMode>
+__global__ __aicore__ void ctc_loss_v2(GM_ADDR log_probs, GM_ADDR targets, GM_ADDR input_lengths, GM_ADDR target_lengths, GM_ADDR neg_log_likelihood, GM_ADDR log_alpha, GM_ADDR workspace, GM_ADDR tiling)
+{
+#ifdef KERNEL_TASK_TYPE_DEFAULT
+    // 纯 Vector 算子：按 AIV 任务类型编译运行
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#endif
+    REGISTER_TILING_DEFAULT(CtcLossV2TilingData);
+    GET_TILING_DATA_WITH_STRUCT(CtcLossV2TilingData, tilingData, tiling);
+    // log_probs 仅支持 float32：两个 schMode 均实例化 float 实现（host 恒设 schMode = 1）
+    if constexpr (schMode == static_cast<uint32_t>(CtcLossV2TilingKey::TILING_KEY_CTCLOSSV2_MODE_0)) {
+        NsCtcLossV2::CtcLossV2<float> op;
+        op.Init(log_probs, targets, input_lengths, target_lengths, neg_log_likelihood, log_alpha, &tilingData);
+        op.Process();
+    }
+    if constexpr (schMode == static_cast<uint32_t>(CtcLossV2TilingKey::TILING_KEY_CTCLOSSV2_MODE_1)) {
+        NsCtcLossV2::CtcLossV2<float> op;
+        op.Init(log_probs, targets, input_lengths, target_lengths, neg_log_likelihood, log_alpha, &tilingData);
+        op.Process();
+    }
+}

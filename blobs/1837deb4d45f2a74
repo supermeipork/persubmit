@@ -1,0 +1,21 @@
+/*!
+ * \file pad_v3_grad.cpp
+ * \brief PadV3Grad kernel entry
+ */
+
+#include "pad_v3_grad.h"
+
+#ifndef DTYPE_X
+#define DTYPE_X float
+#endif
+
+__global__ __aicore__ void pad_v3_grad(GM_ADDR x, GM_ADDR paddings, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    REGISTER_TILING_DEFAULT(PadV3GradTilingData);
+    GET_TILING_DATA_WITH_STRUCT(PadV3GradTilingData, tilingData, tiling);
+    (void)workspace;
+    NsPadV3Grad::PadV3Grad<DTYPE_X> op;
+    op.Init(x, paddings, y, &tilingData);
+    op.Process();
+}

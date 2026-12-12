@@ -1,0 +1,237 @@
+// ctc_loss_v2_tiling.cpp : CtcLossV2 算子 Tiling 实现
+//
+// 朴素初稿：不做性能调参，只做三件事
+//   1. 从 PlatformAscendC 动态取 AIV 核数与 UB 容量（不硬编码）；
+//   2. 按 batch 维连续切分：每核 blockFactor 个样本（CTC_NLL_GROUP 的整数倍），blockDim = ceil(N / blockFactor)；
+//   3. 按最坏情况（S 列标签）规划 UB 布局并校验容量，UB 不足时明确报错而非越界。
+// UB 布局公式与 op_kernel/ctc_loss_v2.h::Init 严格一致（单位：4B 元素）：
+//   [rowPrev: up] [rowCur: up] [vecBlk x9] [sInc: up] [eInc: up] [idx: idxCap] [lp: CtcLpSegElems]
+//   [blk: ubFactor*up] [nllLoc: 8] [b3: up] [cidx: up] [iota: vecBlk]
+// （vecBlk x9 = vL1/vL2/vL3/vMax/vC/vK1/vK2/vK3 八个 float 向量块 + vBad 一个 int32 块；
+//   b3/cidx 为每样本预计算的逐状态偏置与 log_probs 列号，iota 为常量步长索引（Init 写一次），
+//   三者供整块向量化 alpha 递推使用）
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/ctc_loss_v2_tiling_data.h"
+#include "../op_kernel/ctc_loss_v2_tiling_key.h"
+
+namespace optiling {
+
+using Ops::Base::CeilDiv;
+using Ops::Base::CeilAlign;
+using Ops::Base::FloorDiv;
+using Ops::Base::FloorAlign;
+using Ops::Base::GetUbBlockSize;
+
+constexpr uint32_t WS_SYS_SIZE = 0U;
+constexpr int64_t CTC_ELEM_BYTES = 4;
+
+static inline int64_t CtcAlignUp(int64_t v, int64_t align)
+{
+    return (v + align - 1) / align * align;
+}
+
+static inline int64_t CtcMin(int64_t a, int64_t b)
+{
+    return a < b ? a : b;
+}
+
+static inline int64_t CtcMax(int64_t a, int64_t b)
+{
+    return a > b ? a : b;
+}
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();  // kernel 为纯 Vector（KERNEL_TYPE_AIV_ONLY）
+    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    currentWorkspace[0] = WS_SYS_SIZE;
+    return ge::GRAPH_SUCCESS;
+}
+
+static bool IsIndexDtype(ge::DataType dt)
+{
+    return dt == ge::DT_INT32 || dt == ge::DT_INT64;
+}
+
+static ge::graphStatus CtcLossV2TilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize;
+    int64_t coreNum;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+
+    OP_CHECK_IF(
+        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    // ---------- 形状 ----------
+    const gert::StorageShape* logProbsShape = context->GetInputShape(0);
+    const gert::StorageShape* targetsShape = context->GetInputShape(1);
+    const gert::StorageShape* alphaShape = context->GetOutputShape(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, logProbsShape);
+    OP_CHECK_NULL_WITH_CONTEXT(context, targetsShape);
+    OP_CHECK_NULL_WITH_CONTEXT(context, alphaShape);
+    OP_CHECK_IF(
+        logProbsShape->GetStorageShape().GetDimNum() != 3 || targetsShape->GetStorageShape().GetDimNum() != 2,
+        OP_LOGE(context, "CtcLossV2 expects log_probs (T,N,C) and targets (N,S)"),
+        return ge::GRAPH_FAILED);
+
+    const int64_t framesT = logProbsShape->GetStorageShape().GetDim(0);
+    const int64_t batchN = logProbsShape->GetStorageShape().GetDim(1);
+    const int64_t classesC = logProbsShape->GetStorageShape().GetDim(2);
+    const int64_t maxLabelsS = targetsShape->GetStorageShape().GetDim(1);
+    OP_CHECK_IF(
+        framesT < 0 || batchN < 0 || classesC < 0 || maxLabelsS < 0 ||
+            targetsShape->GetStorageShape().GetDim(0) != batchN,
+        OP_LOGE(context, "CtcLossV2 got negative or inconsistent dims"),
+        return ge::GRAPH_FAILED);
+
+    // ---------- Dtype ----------
+    const gert::StorageShape* inputLensShape = context->GetInputShape(2);
+    const gert::StorageShape* targetLensShape = context->GetInputShape(3);
+    OP_CHECK_NULL_WITH_CONTEXT(context, inputLensShape);
+    OP_CHECK_NULL_WITH_CONTEXT(context, targetLensShape);
+    OP_CHECK_IF(
+        inputLensShape->GetStorageShape().GetDimNum() != 1 || targetLensShape->GetStorageShape().GetDimNum() != 1 ||
+            inputLensShape->GetStorageShape().GetDim(0) != batchN ||
+            targetLensShape->GetStorageShape().GetDim(0) != batchN,
+        OP_LOGE(context, "CtcLossV2 expects input_lengths (N,) and target_lengths (N,)"),
+        return ge::GRAPH_FAILED);
+
+    auto logProbsDesc = context->GetInputDesc(0);
+    auto targetsDesc = context->GetInputDesc(1);
+    auto inputLensDesc = context->GetInputDesc(2);
+    auto targetLensDesc = context->GetInputDesc(3);
+    OP_CHECK_NULL_WITH_CONTEXT(context, logProbsDesc);
+    OP_CHECK_NULL_WITH_CONTEXT(context, targetsDesc);
+    OP_CHECK_NULL_WITH_CONTEXT(context, inputLensDesc);
+    OP_CHECK_NULL_WITH_CONTEXT(context, targetLensDesc);
+    // 算子定义只允许 float32 log_probs：非 float 一律拒绝（不选 half 模板 Key）
+    OP_CHECK_IF(
+        logProbsDesc->GetDataType() != ge::DT_FLOAT,
+        OP_LOGE(context, "CtcLossV2 only supports float32 log_probs"),
+        return ge::GRAPH_FAILED);
+    const ge::DataType targetsDt = targetsDesc->GetDataType();
+    const ge::DataType inputLensDt = inputLensDesc->GetDataType();
+    const ge::DataType targetLensDt = targetLensDesc->GetDataType();
+    OP_CHECK_IF(
+        !IsIndexDtype(targetsDt) || !IsIndexDtype(inputLensDt) || !IsIndexDtype(targetLensDt),
+        OP_LOGE(context, "CtcLossV2 targets/input_lengths/target_lengths must be int32 or int64"),
+        return ge::GRAPH_FAILED);
+
+    // ---------- 属性 ----------
+    auto attrs = context->GetAttrs();
+    OP_CHECK_NULL_WITH_CONTEXT(context, attrs);
+    const int64_t* blankPtr = attrs->GetAttrPointer<int64_t>(0);
+    const bool* zeroInfPtr = attrs->GetAttrPointer<bool>(2);
+    const int64_t blank = (blankPtr != nullptr) ? *blankPtr : 0;
+    const bool zeroInfinity = (zeroInfPtr != nullptr) ? *zeroInfPtr : false;
+    // reduction 仅作接口对齐，不参与计算（与 reference 一致）
+
+    // ---------- TilingData ----------
+    CtcLossV2TilingData* tiling = context->GetTilingData<CtcLossV2TilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+    const int64_t alphaLastDim = (alphaShape->GetStorageShape().GetDimNum() == 3)
+                                     ? alphaShape->GetStorageShape().GetDim(2)
+                                     : 0;
+    tiling->totalNum = (framesT > 0) ? batchN * framesT * alphaLastDim : 0;
+    tiling->blockFactor = 1;
+    tiling->ubFactor = 0;
+    tiling->batchN = batchN;
+    tiling->framesT = framesT;
+    tiling->classesC = classesC;
+    tiling->maxLabelsS = maxLabelsS;
+    tiling->blankIdx = blank;
+    tiling->zeroInfinity = zeroInfinity ? 1 : 0;
+    tiling->idxDtypeMask = (targetsDt == ge::DT_INT64 ? 1 : 0) | (inputLensDt == ge::DT_INT64 ? 2 : 0) |
+                           (targetLensDt == ge::DT_INT64 ? 4 : 0);
+
+    context->SetBlockDim(1);
+    if (batchN == 0) {
+        // 空 batch：输出为空，kernel 不执行任何计算
+        context->SetTilingKey(GET_TPL_TILING_KEY(CTCLOSSV2_TPL_SCH_MODE_1));
+        return ge::GRAPH_SUCCESS;
+    }
+    OP_CHECK_IF(
+        framesT == 0 || classesC == 0,
+        OP_LOGE(context, "CtcLossV2 requires non-empty T and C"),
+        return ge::GRAPH_FAILED);
+
+    // ---------- UB 规划（与 kernel Init 的布局公式一致） ----------
+    const int64_t widthUb = 2 * maxLabelsS + 1;  // s_max <= S 时的 U 上界
+    const int64_t up = CtcAlignUp(widthUb, CTC_UB_ALIGN_ELEMS);
+    const int64_t vecBlk = CtcMin(CTC_VEC_BLK_MAX, CtcAlignUp(CtcMax(widthUb, CTC_UB_ALIGN_ELEMS), CTC_UB_ALIGN_ELEMS));
+    const bool anyIdx64 = (targetsDt == ge::DT_INT64) || (inputLensDt == ge::DT_INT64) || (targetLensDt == ge::DT_INT64);
+    const int64_t idxWords = anyIdx64 ? 2 : 1;
+    // 段大小均由 tiling_data.h 的 constexpr 函数给出并按 32B 对齐，与 kernel Init 的布局逐字节一致
+    // 2 个 CTC_UB_ALIGN_ELEMS 为两行前方的常驻 -inf padding（kernel 侧首块可从 floor8(start) 起算所需）
+    const int64_t idxCap = CtcIdxSegElems(idxWords, CtcMax(maxLabelsS, CTC_LEN_SCAN_ELEMS));
+    const int64_t rowCap = CtcMin(classesC, CTC_ROW_CAP_MAX);
+    const int64_t fixedElems = 2 * CTC_UB_ALIGN_ELEMS + 2 * up + 9 * vecBlk + 2 * up + idxCap +
+                               CtcLpSegElems(rowCap) + CTC_NLL_UB_ELEMS + 2 * up + vecBlk;
+    const int64_t availElems = (static_cast<int64_t>(ubSize) - CTC_UB_RESERVE_BYTES) / CTC_ELEM_BYTES;
+
+    int64_t chunkRows = 0;
+    if (fixedElems + up <= availElems) {
+        // 写回块行数取 8 的倍数以保证每个写回块起点 32B 对齐；放不下 8 行时退化为单行块
+        const int64_t maxRows = (availElems - fixedElems) / up;
+        const int64_t alignedRows = maxRows / CTC_UB_ALIGN_ELEMS * CTC_UB_ALIGN_ELEMS;
+        chunkRows = (alignedRows >= CTC_UB_ALIGN_ELEMS) ? alignedRows : 1;
+    }
+    OP_CHECK_IF(
+        chunkRows <= 0,
+        OP_LOGE(context, "CtcLossV2 UB insufficient: need fixed=%ld + row=%ld elems, avail=%ld elems (ubSize=%lu)",
+                fixedElems, up, availElems, ubSize),
+        return ge::GRAPH_FAILED);
+
+    // ---------- batch 维连续切分（每核的样本数必须是 CTC_NLL_GROUP 的整数倍） ----------
+    // neg_log_likelihood 每相邻 4B 若由不同核各自标量写会随机丢写（云端实测），所以按"每 CTC_NLL_GROUP
+    // 个样本 = 一个 32B 块"为所有权单位分核：loss 在 UB 攒满一块后由拥有者整块 MTE3 写出。
+    // 并行度因此是 ceil(N / 8)（朴素正确优先，全并行收口方案见 GATE_ASSETS.md）。
+    const int64_t numGroups = CeilDiv(batchN, CTC_NLL_GROUP);
+    const int64_t coresByGroups = CtcMax(static_cast<int64_t>(1), CtcMin(numGroups, coreNum));
+    const int64_t groupsPerCore = CeilDiv(numGroups, coresByGroups);
+    const int64_t usedCores = CeilDiv(numGroups, groupsPerCore);  // 保证每个被拉起的核至少分到 1 组
+    const int64_t blockFactor = groupsPerCore * CTC_NLL_GROUP;
+
+    tiling->ubFactor = chunkRows;
+    tiling->ubRowCap = up;
+    tiling->vecBlk = vecBlk;
+    tiling->rowCap = rowCap;
+    tiling->idxCap = idxCap;
+    tiling->blockFactor = blockFactor;
+
+    context->SetBlockDim(static_cast<uint32_t>(usedCores));
+    context->SetTilingKey(GET_TPL_TILING_KEY(CTCLOSSV2_TPL_SCH_MODE_1));
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForCtcLossV2([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct CtcLossV2CompileInfo {};
+
+IMPL_OP_OPTILING(CtcLossV2).Tiling(CtcLossV2TilingFunc).TilingParse<CtcLossV2CompileInfo>(TilingParseForCtcLossV2);
+
+} // namespace optiling

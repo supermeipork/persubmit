@@ -1,0 +1,270 @@
+/*!
+ * \file concat_d_tiling.cpp
+ * \brief ConcatD tiling
+ *
+ * Concat has zero arithmetic, so tiling is not about balancing compute — it is
+ * about three things only:
+ *
+ *   1. Collapsing the N-D problem into the canonical [outer][axis][inner] view,
+ *      which turns any number of dimensions and inputs into a flat list of
+ *      contiguous byte runs.
+ *
+ *   2. Choosing the burst size.  Because there is no compute to hide, a single
+ *      large buffer beats double buffering: it yields longer contiguous DRAM
+ *      bursts and fewer read/write turnarounds.  The tile is therefore as
+ *      close to the UB limit as the queue allows.
+ *
+ *   3. Choosing the core count.  This is deliberately NOT always the maximum.
+ *      Below roughly a quarter megabyte the whole transfer is a few
+ *      microseconds while the per-core launch and sync cost is not, so the
+ *      optimum core count rises with size and then plateaus.  Spreading 1 MB
+ *      across 40 cores is measurably slower than using a handful.
+ */
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "tiling/platform/platform_ascendc.h"
+#include "../op_kernel/concat_d_tiling_data.h"
+
+namespace optiling {
+
+using Ops::Base::CeilDiv;
+
+constexpr uint64_t WS_SYS_SIZE = 0U;
+constexpr size_t MAX_RANK = 8U;
+
+// Leave headroom below the raw UB size for the queue metadata and alignment.
+constexpr int64_t UB_RESERVE_BYTES = 8 * 1024;
+constexpr int64_t UB_TILE_MAX = 184 * 1024;
+
+// Below this many bytes per core, adding cores stops paying for itself.
+constexpr int64_t MIN_BYTES_PER_CORE = 64 * 1024;
+
+static int64_t ElementBytes(ge::DataType dtype)
+{
+    switch (dtype) {
+        case ge::DT_BOOL:
+        case ge::DT_INT8:
+        case ge::DT_UINT8:
+            return 1;
+        case ge::DT_BF16:
+        case ge::DT_FLOAT16:
+        case ge::DT_INT16:
+        case ge::DT_UINT16:
+            return 2;
+        case ge::DT_FLOAT:
+        case ge::DT_INT32:
+        case ge::DT_UINT32:
+            return 4;
+        case ge::DT_DOUBLE:
+        case ge::DT_INT64:
+        case ge::DT_UINT64:
+            return 8;
+        default:
+            return 0;
+    }
+}
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus ConcatDTilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize = 0;
+    int64_t coreNum = 0;
+    OP_CHECK_IF(GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+                OP_LOGE(context, "GetPlatformInfo error"), return ge::GRAPH_FAILED);
+
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    // Concat needs no intermediate GM buffer: input goes straight through UB
+    // to the output.  Any workspace here would be pure waste.
+    currentWorkspace[0] = WS_SYS_SIZE;
+
+    ConcatDTilingData* tiling = context->GetTilingData<ConcatDTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+    *tiling = ConcatDTilingData();
+
+    OP_CHECK_NULL_WITH_CONTEXT(context, context->GetAttrs());
+    const int64_t* axisPtr = context->GetAttrs()->GetAttrPointer<int64_t>(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, axisPtr);
+
+    const size_t inputNum = context->GetComputeNodeInputNum();
+    OP_CHECK_IF(inputNum == 0 || inputNum > static_cast<size_t>(CONCATD_MAX_INPUTS * 16),
+                OP_LOGE(context, "bad input count %zu", inputNum), return ge::GRAPH_FAILED);
+
+    const auto* firstShape = context->GetDynamicInputShape(0, 0);
+    const auto* firstDesc = context->GetDynamicInputDesc(0, 0);
+    const auto* outDesc = context->GetOutputDesc(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, firstShape);
+    OP_CHECK_NULL_WITH_CONTEXT(context, firstDesc);
+    OP_CHECK_NULL_WITH_CONTEXT(context, outDesc);
+    OP_CHECK_IF(outDesc->GetDataType() != firstDesc->GetDataType(),
+                OP_LOGE(context, "dtype mismatch between input and output"), return ge::GRAPH_FAILED);
+
+    const int64_t elemBytes = ElementBytes(firstDesc->GetDataType());
+    OP_CHECK_IF(elemBytes == 0, OP_LOGE(context, "unsupported dtype"), return ge::GRAPH_FAILED);
+
+    const size_t rank = firstShape->GetStorageShape().GetDimNum();
+    OP_CHECK_IF(rank == 0 || rank > MAX_RANK, OP_LOGE(context, "bad rank %zu", rank), return ge::GRAPH_FAILED);
+
+    int64_t axis = *axisPtr;
+    if (axis < 0) {
+        axis += static_cast<int64_t>(rank);
+    }
+    OP_CHECK_IF(axis < 0 || axis >= static_cast<int64_t>(rank), OP_LOGE(context, "bad axis %ld", axis),
+                return ge::GRAPH_FAILED);
+
+    // Canonical [outer][axis][inner] decomposition.
+    int64_t outer = 1;
+    int64_t inner = 1;
+    int64_t axisTotal = 0;
+    int64_t rowBytes[CONCATD_MAX_INPUTS] = {};
+    int64_t outputRowBytes = 0;
+
+    for (size_t dim = 0; dim < rank; ++dim) {
+        const int64_t extent = firstShape->GetStorageShape().GetDim(dim);
+        OP_CHECK_IF(extent < 0, OP_LOGE(context, "negative extent"), return ge::GRAPH_FAILED);
+        if (static_cast<int64_t>(dim) < axis) {
+            outer *= extent;
+        } else if (static_cast<int64_t>(dim) > axis) {
+            inner *= extent;
+        }
+    }
+
+    const int64_t innerBytes = inner * elemBytes;
+    for (size_t i = 0; i < inputNum; ++i) {
+        const auto* shape = context->GetDynamicInputShape(0, i);
+        const auto* desc = context->GetDynamicInputDesc(0, i);
+        OP_CHECK_NULL_WITH_CONTEXT(context, shape);
+        OP_CHECK_NULL_WITH_CONTEXT(context, desc);
+        OP_CHECK_IF(desc->GetDataType() != firstDesc->GetDataType(), OP_LOGE(context, "dtype mismatch"),
+                    return ge::GRAPH_FAILED);
+        OP_CHECK_IF(shape->GetStorageShape().GetDimNum() != rank, OP_LOGE(context, "rank mismatch"),
+                    return ge::GRAPH_FAILED);
+        // Non-axis dimensions must agree across inputs.
+        for (size_t dim = 0; dim < rank; ++dim) {
+            if (static_cast<int64_t>(dim) != axis &&
+                shape->GetStorageShape().GetDim(dim) != firstShape->GetStorageShape().GetDim(dim)) {
+                OP_LOGE(context, "shape mismatch on non-concat dim %zu", dim);
+                return ge::GRAPH_FAILED;
+            }
+        }
+        const int64_t along = shape->GetStorageShape().GetDim(static_cast<size_t>(axis));
+        axisTotal += along;
+        // Accumulate across *all* inputs; the table is only a fast path.
+        outputRowBytes += along * innerBytes;
+        if (i < static_cast<size_t>(CONCATD_MAX_INPUTS)) {
+            rowBytes[i] = along * innerBytes;
+        }
+    }
+
+    const int64_t totalBytes = outer * outputRowBytes;
+    OP_CHECK_IF(totalBytes <= 0, OP_LOGE(context, "empty concat"), return ge::GRAPH_FAILED);
+
+    // Burst size: one buffer, as large as UB comfortably allows.  There is no
+    // compute to overlap, so a longer burst simply means fewer DMAs.
+    int64_t usableUb = static_cast<int64_t>(ubSize) - UB_RESERVE_BYTES;
+    if (usableUb > UB_TILE_MAX) {
+        usableUb = UB_TILE_MAX;
+    }
+    OP_CHECK_IF(usableUb < 32, OP_LOGE(context, "UB too small"), return ge::GRAPH_FAILED);
+    // tileBytes is the capacity of ONE queue buffer; two are allocated for
+    // ping-pong.  Sizing it as the whole UB budget would over-allocate.
+    const int64_t tileBytes = ((usableUb / 2) / 32) * 32;
+
+    // A launch-bound concat should not fan out across every core: each core
+    // then pays its own setup and sync for a share too small to matter.
+    // Core count rises with size and then plateaus.
+    int64_t blocks = coreNum;
+    const int64_t wantedCores = totalBytes / MIN_BYTES_PER_CORE;
+    if (wantedCores < blocks) {
+        blocks = wantedCores;
+    }
+    if (blocks < 1) {
+        blocks = 1;
+    }
+
+    // Interleaved assembly pays off only when an input's run inside an output
+    // row is a few 32B granules, so that streaming straight to GM would
+    // alternate between a tiny burst and a gap.  It also needs 32B-aligned
+    // runs and rows, since the interleaving load moves whole 32B blocks.
+    int64_t assemblyBytes = 0;
+    if (outer > 1 && (outputRowBytes % 32) == 0) {
+        int64_t shortest = rowBytes[0];
+        bool aligned = true;
+        for (size_t i = 0; i < inputNum && i < static_cast<size_t>(CONCATD_MAX_INPUTS); ++i) {
+            const int64_t rb = rowBytes[i];
+            if (rb <= 0) {
+                continue;
+            }
+            if ((rb % 32) != 0) {
+                aligned = false;
+            }
+            if (rb < shortest || shortest <= 0) {
+                shortest = rb;
+            }
+        }
+        if (aligned && shortest > 0 && shortest <= 64 && outer >= 64) {
+            const int64_t want = ((usableUb / 2) / 32) * 32;
+            if (want >= outputRowBytes * 2) {
+                assemblyBytes = want;
+            }
+        }
+    }
+
+    // Division-free partition.  The kernel derives its own slice from these
+    // with a multiply and a compare, never a 64-bit division.
+    const int64_t perCore = totalBytes / blocks;
+    const int64_t rem = totalBytes - perCore * blocks;
+
+    // Write the contract the kernel consumes. Row lengths are int32: the
+    // largest supported single input is INT32_MAX bytes, enforced above.
+    tiling->total = totalBytes;
+    tiling->outRow = outputRowBytes;
+    tiling->tile = tileBytes;
+    tiling->num = static_cast<int32_t>(inputNum);
+    // R21: launch-bound fast flag in the pad slot (offset 28, contract locked).
+    // fast = small total (SIMT_PER_CORE threshold class) AND few inputs AND
+    // a single contiguous output run.  Measured on this board (report/r21_l1form.md):
+    // the TPipe-free raw-UB path wins 0.18-0.40us on small contiguous shapes,
+    // is neutral on row-strided, and loses catastrophically on many-input
+    // cases (serial single buffer vs depth-2 overlap), hence the num gate.
+    if (outer == 1 && inputNum <= 4 && totalBytes < coreNum * MIN_BYTES_PER_CORE) {
+        tiling->pad = 1;
+    }
+    for (int32_t i = 0; i < CONCATD_MAX_INPUTS; ++i) {
+        tiling->rows[i] = (i < static_cast<int32_t>(inputNum) &&
+                           i < static_cast<int32_t>(CONCATD_MAX_INPUTS))
+                              ? rowBytes[i]
+                              : 0;
+    }
+
+    context->SetBlockDim(static_cast<uint32_t>(blocks));
+    (void)axisTotal;
+    // Byte-transparent kernel: one tiling key for every dtype and every mode.
+    context->SetTilingKey(0U);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForConcatD([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct ConcatDCompileInfo {};
+
+IMPL_OP_OPTILING(ConcatD).Tiling(ConcatDTilingFunc).TilingParse<ConcatDCompileInfo>(TilingParseForConcatD);
+
+}  // namespace optiling

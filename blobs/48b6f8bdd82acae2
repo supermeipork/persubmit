@@ -1,0 +1,32 @@
+/*!
+ * \file concat_d_tiling_data.h
+ * \brief ConcatD tiling contract.
+ *
+ * Kept small on purpose: this block is copied into the kernel on every launch
+ * and that copy is scalar work, which at the sizes this operator is measured
+ * at is a large share of the whole task. Row lengths are int32 (256 B for 64
+ * inputs) rather than int64, halving the copy; the host rejects any single
+ * input larger than INT32_MAX bytes.
+ *
+ * Canonical view used by the kernel: an N-D concat is
+ *     [ outerCount ] x [ outputRowBytes ] x [ innerBytes ]
+ * where rows[i] is the contiguous run input i contributes in one output row.
+ * When outerCount == 1 the whole output is one contiguous run and the copy
+ * needs no row arithmetic at all.
+ */
+
+#ifndef _CONCATD_TILING_DATA_H_
+#define _CONCATD_TILING_DATA_H_
+
+constexpr int32_t CONCATD_MAX_INPUTS = 64;
+
+struct ConcatDTilingData {
+    int64_t total = 0;       // output bytes
+    int64_t outRow = 0;      // bytes per output row
+    int64_t tile = 0;        // UB buffer size
+    int32_t num = 0;         // number of inputs
+    int32_t pad = 0;
+    int32_t rows[CONCATD_MAX_INPUTS] = {};  // bytes contributed by each input
+};
+
+#endif  // _CONCATD_TILING_DATA_H_

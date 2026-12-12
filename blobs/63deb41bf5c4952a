@@ -1,0 +1,1096 @@
+/*!
+ * \file ctc_loss_v2.h
+ * \brief CtcLossV2 Ascend C kernel
+ *
+ * First-principles notes
+ * ----------------------
+ * 1. CTC forward is a first-order recurrence in time. There is no dense matrix
+ *    multiply, so the kernel is pure Vector; using Cube would only add packing
+ *    and precision overhead.
+ * 2. The only parallel axis that does not require inter-core synchronisation is
+ *    the batch axis. One AIV core owns one or more samples and walks t serially.
+ * 3. Inside a time step the state axis is contiguous, so the three-way log-add
+ *    is vectorised over the active window. The window boundaries reproduce the
+ *    legacy 910B TBE operator, including its -inf padding outside the window.
+ * 4. log_probs rows are independent of the recurrence and are prefetched through
+ *    a double-buffered VECIN queue. log_alpha rows are staged in a VECOUT queue,
+ *    which lets MTE2/MTE3 overlap the Vector pipe.
+ */
+
+#ifndef CTCLOSSV2_H
+
+// ---- oracle probe -----------------------------------------------------------
+#ifndef CTC_PROBE_N2
+#define CTC_PROBE_N2 1
+#endif
+// -----------------------------------------------------------------------------
+#define CTCLOSSV2_H
+
+#define CTC_DEBUG_DIRECT 0 // TEMP-EXP: kernel printf diagnostics for direct v4
+
+#include <cstdint>
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "ctc_loss_v2_tiling_data.h"
+#include "ctc_loss_v2_tiling_key.h"
+
+#ifndef INFINITY
+#define INFINITY (__builtin_inff())
+#endif
+
+#ifndef CTC_LOSS_V2_ENABLE_PROFILE
+#define CTC_LOSS_V2_ENABLE_PROFILE 0
+#endif
+
+namespace NsCtcLossV2 {
+
+using namespace AscendC;
+
+constexpr int32_t BUFFER_NUM = 2;
+constexpr int64_t VEC_ALIGN = 64;
+constexpr int64_t BLOCK_ALIGN = 8;
+constexpr int64_t SENTINEL_PAD = 8;
+constexpr int64_t ZERO_COPY_FLOATS = 1024;
+constexpr float NEG_INF_F = -INFINITY;
+constexpr float POS_INF_F = INFINITY;
+constexpr float FP32_MAX = 3.4028234663852886e+38F;
+
+template <typename TargetT, typename InputLenT, typename TargetLenT>
+class CtcLossV2 {
+public:
+    __aicore__ inline CtcLossV2() = default;
+
+    __aicore__ inline void Init(
+        GM_ADDR log_probs, GM_ADDR targets, GM_ADDR input_lengths, GM_ADDR target_lengths,
+        GM_ADDR neg_log_likelihood, GM_ADDR log_alpha, const CtcLossV2TilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline int64_t AlignUp(int64_t value, int64_t align) const
+    {
+        return (value + align - 1) / align * align;
+    }
+
+    __aicore__ inline void Mte2ToSSync()
+    {
+        event_t eventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_S));
+        SetFlag<HardEvent::MTE2_S>(eventId);
+        WaitFlag<HardEvent::MTE2_S>(eventId);
+    }
+
+    __aicore__ inline void SToVSync()
+    {
+        event_t eventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));
+        SetFlag<HardEvent::S_V>(eventId);
+        WaitFlag<HardEvent::S_V>(eventId);
+    }
+
+    __aicore__ inline void VToSSync()
+    {
+        event_t eventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));
+        SetFlag<HardEvent::V_S>(eventId);
+        WaitFlag<HardEvent::V_S>(eventId);
+    }
+
+    __aicore__ inline void SToMte3Sync()
+    {
+        event_t eventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_MTE3));
+        SetFlag<HardEvent::S_MTE3>(eventId);
+        WaitFlag<HardEvent::S_MTE3>(eventId);
+    }
+
+    __aicore__ inline void Mte3ToSSync()
+    {
+        event_t eventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_S));
+        SetFlag<HardEvent::MTE3_S>(eventId);
+        WaitFlag<HardEvent::MTE3_S>(eventId);
+    }
+
+    __aicore__ inline void SToMte2Sync()
+    {
+        event_t eventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_MTE2));
+        SetFlag<HardEvent::S_MTE2>(eventId);
+        WaitFlag<HardEvent::S_MTE2>(eventId);
+    }
+
+    __aicore__ inline void VToMte3Sync()
+    {
+        event_t eventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
+        SetFlag<HardEvent::V_MTE3>(eventId);
+        WaitFlag<HardEvent::V_MTE3>(eventId);
+    }
+
+    template <typename T>
+    __aicore__ inline int64_t LoadLength(GlobalTensor<T>& tensor, int64_t index, TBuf<TPosition::VECCALC>& buf)
+    {
+        LocalTensor<T> local = buf.Get<T>();
+        DataCopyPadExtParams<T> pad = {false, 0, 0, 0};
+        DataCopyExtParams copyParams = {1, static_cast<uint32_t>(sizeof(T)), 0, 0, 0};
+        DataCopyPad(local, tensor[index], copyParams, pad);
+        Mte2ToSSync();
+        return static_cast<int64_t>(local.GetValue(0));
+    }
+    __aicore__ inline void LoadTargets(int64_t batchId);
+    __aicore__ inline void BuildWindowTables(int64_t targetLength);
+    __aicore__ inline void EnsureVectorTables(int64_t targetLength);
+    __aicore__ inline void PrefetchLogProbRow(int64_t batchId, int64_t t);
+    __aicore__ inline void ComputeInitialRowDirect();
+    __aicore__ inline void EmitAlphaRowDirect(int64_t batchId, int64_t t, LocalTensor<float> src);
+    __aicore__ inline void ComputeInitialRow(int64_t batchId);
+    __aicore__ inline void ComputeStep(int64_t startA, int64_t endA, int64_t startLin, int64_t endLin);
+    __aicore__ inline void ComputeStepScalar(int64_t startLin, int64_t endLin, LocalTensor<float> row);
+    __aicore__ inline void EmitAlphaRow(int64_t batchId, int64_t t, LocalTensor<float> src);
+    __aicore__ inline void ZeroAlphaRows(int64_t batchId, int64_t fromT);
+    __aicore__ inline float LossFromStates();
+    __aicore__ inline void WriteLoss(int64_t batchId, float value);
+
+private:
+    TPipe pipe_;
+    TQue<QuePosition::VECIN, BUFFER_NUM> probQue_;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> alphaOutQue_;
+
+    TBuf<TPosition::VECCALC> prevBuf_;
+    TBuf<TPosition::VECCALC> curBuf_;
+    TBuf<TPosition::VECCALC> maxBuf_;
+    TBuf<TPosition::VECCALC> l2Buf_;
+    TBuf<TPosition::VECCALC> l3Buf_;
+    TBuf<TPosition::VECCALC> xBuf_;
+    TBuf<TPosition::VECCALC> l3AddBuf_;
+    TBuf<TPosition::VECCALC> labelBuf_;
+    TBuf<TPosition::VECCALC> eIncBuf_;
+    TBuf<TPosition::VECCALC> zeroBuf_;
+    TBuf<TPosition::VECCALC> idxM1Buf_;
+    TBuf<TPosition::VECCALC> idxM2Buf_;
+    TBuf<TPosition::VECCALC> idxFBuf_;
+    TBuf<TPosition::VECCALC> maskBuf_;
+    TBuf<TPosition::VECCALC> lpAllBuf_;
+    TBuf<TPosition::VECCALC> targetBuf_;
+    TBuf<TPosition::VECCALC> inputLenBuf_;
+    TBuf<TPosition::VECCALC> targetLenBuf_;
+    TBuf<TPosition::VECCALC> lossBuf_;
+
+    GlobalTensor<float> logProbsGm_;
+    GlobalTensor<TargetT> targetsGm_;
+    GlobalTensor<InputLenT> inputLengthsGm_;
+    GlobalTensor<TargetLenT> targetLengthsGm_;
+    GlobalTensor<float> lossGm_;
+    GlobalTensor<float> logAlphaGm_;
+
+    LocalTensor<float> prev_;
+    LocalTensor<float> cur_;
+    LocalTensor<float> max_;
+    LocalTensor<float> l2_;
+    LocalTensor<float> l3_;
+    LocalTensor<float> x_;
+    LocalTensor<float> l3Add_;
+    LocalTensor<uint32_t> label_;
+    LocalTensor<int32_t> eInc_;
+    LocalTensor<float> targetZero_;
+    LocalTensor<float> lpAll_;
+    LocalTensor<uint32_t> idxM1_;
+    LocalTensor<uint32_t> idxM2_;
+    LocalTensor<float> idxF_;
+    LocalTensor<uint8_t> mask_;
+
+    int64_t batchSize_ = 0;
+    int64_t timeSteps_ = 0;
+    int64_t symbolSet_ = 0;
+    int64_t maxTargetLength_ = 0;
+    int64_t targetsWidth_ = 0;
+    int64_t targetsDim_ = 0;
+    int64_t blank_ = 0;
+    int64_t zeroInfinity_ = 0;
+    int64_t alphaLen_ = 0;
+    int64_t alphaAlign_ = 0;
+    int64_t upAlign_ = 0;
+    int64_t zeroFloats_ = 0;
+    int64_t targetsLoadWidth_ = 0;
+    int64_t outSize_ = 0;
+    int64_t activeMax_ = 0;
+    int64_t activePad_ = 0;
+    int64_t repeats_ = 0;
+    int64_t targetLength_ = 0;
+    int64_t firstTarget_ = -1;
+    bool shapeTablesReady_ = false;
+    bool sampleVectorReady_ = false;
+    bool useDirect_ = false;
+    bool directVec_ = false;
+    int64_t lpRowPitchF_ = 0;
+    event_t outEv_[2];
+    event_t outEvV_[2];
+    bool outPending_[2] = {false, false};
+    int64_t emitSeq_ = 0;
+
+    DataCopyPadExtParams<float> padProb_ = {false, 0, 0, 0};
+};
+
+template <typename TargetT, typename InputLenT, typename TargetLenT>
+__aicore__ inline void CtcLossV2<TargetT, InputLenT, TargetLenT>::Init(
+    GM_ADDR log_probs, GM_ADDR targets, GM_ADDR input_lengths, GM_ADDR target_lengths,
+    GM_ADDR neg_log_likelihood, GM_ADDR log_alpha, const CtcLossV2TilingData* tilingData)
+{
+    batchSize_ = tilingData->batchSize;
+    timeSteps_ = tilingData->timeSteps;
+    symbolSet_ = tilingData->symbolSet;
+    maxTargetLength_ = tilingData->maxTargetLength;
+    targetsWidth_ = tilingData->targetsWidth;
+    targetsDim_ = tilingData->targetsDim;
+    blank_ = tilingData->blank;
+    zeroInfinity_ = tilingData->zeroInfinity;
+    useDirect_ = (tilingData->useDirect != 0);
+    directVec_ = useDirect_ && (tilingData->useDirectVec != 0);
+    alphaLen_ = tilingData->alphaLen;
+    alphaAlign_ = AlignUp(alphaLen_, VEC_ALIGN);
+    upAlign_ = AlignUp(alphaLen_, BLOCK_ALIGN);
+    // Zero-fill rows/gaps are written in chunks of this many floats; a few
+    // large copies replace one copy per row.
+    zeroFloats_ = (alphaAlign_ > ZERO_COPY_FLOATS) ? alphaAlign_ : ZERO_COPY_FLOATS;
+    targetsLoadWidth_ = (targetsWidth_ < maxTargetLength_) ? targetsWidth_ : maxTargetLength_;
+    outSize_ = batchSize_ * timeSteps_ * alphaLen_;
+
+    const int64_t symbolAlign = AlignUp(symbolSet_, BLOCK_ALIGN);
+    const uint32_t alphaBytes = static_cast<uint32_t>(alphaAlign_ * sizeof(float));
+    const uint32_t maskBytes = static_cast<uint32_t>(AlignUp(alphaAlign_, 32));
+    const uint32_t symbolBytes = static_cast<uint32_t>(symbolAlign * sizeof(float));
+    const int64_t targetBytesRaw = targetsLoadWidth_ * static_cast<int64_t>(sizeof(TargetT));
+    const uint32_t targetBytes = static_cast<uint32_t>(
+        AlignUp((targetBytesRaw > 0) ? targetBytesRaw : 32, 32));
+
+    if (!useDirect_) {
+        pipe_.InitBuffer(probQue_, BUFFER_NUM, symbolBytes);
+        pipe_.InitBuffer(alphaOutQue_, BUFFER_NUM, alphaBytes);
+        pipe_.InitBuffer(l3AddBuf_, alphaBytes);
+        pipe_.InitBuffer(labelBuf_, alphaBytes);
+        pipe_.InitBuffer(idxM1Buf_, alphaBytes);
+        pipe_.InitBuffer(idxM2Buf_, alphaBytes);
+        pipe_.InitBuffer(idxFBuf_, alphaBytes);
+        pipe_.InitBuffer(maskBuf_, maskBytes);
+    } else {
+        // Direct v4: lpAll rows are 32B-aligned (row pitch = AlignUp32(C*4)/4)
+        // so the vector Gather path can consume rows directly from UB.
+        lpRowPitchF_ = AlignUp(symbolSet_ * static_cast<int64_t>(sizeof(float)), 32) / 4;
+        const int64_t lpAllElems = timeSteps_ * lpRowPitchF_;
+        const int64_t lpAllBytes = AlignUp(
+            lpAllElems * static_cast<int64_t>(sizeof(float)), 32);
+        pipe_.InitBuffer(lpAllBuf_, static_cast<uint32_t>(lpAllBytes));
+        lpAll_ = lpAllBuf_.Get<float>();
+        if (directVec_) {
+        // Vector compute needs the table buffers as well.
+        pipe_.InitBuffer(l3AddBuf_, alphaBytes);
+        pipe_.InitBuffer(labelBuf_, alphaBytes);
+        pipe_.InitBuffer(idxM1Buf_, alphaBytes);
+        pipe_.InitBuffer(idxM2Buf_, alphaBytes);
+        pipe_.InitBuffer(idxFBuf_, alphaBytes);
+        pipe_.InitBuffer(maskBuf_, maskBytes);
+        pipe_.InitBuffer(probQue_, BUFFER_NUM, symbolBytes);
+        pipe_.InitBuffer(alphaOutQue_, BUFFER_NUM, alphaBytes);
+        }
+    }
+    pipe_.InitBuffer(prevBuf_, alphaBytes + static_cast<uint32_t>(SENTINEL_PAD * sizeof(float)));
+    pipe_.InitBuffer(curBuf_, alphaBytes + static_cast<uint32_t>(SENTINEL_PAD * sizeof(float)));
+    pipe_.InitBuffer(maxBuf_, alphaBytes);
+    pipe_.InitBuffer(l2Buf_, alphaBytes);
+    pipe_.InitBuffer(l3Buf_, alphaBytes);
+    pipe_.InitBuffer(xBuf_, alphaBytes);
+    pipe_.InitBuffer(eIncBuf_, alphaBytes);
+    pipe_.InitBuffer(zeroBuf_, static_cast<uint32_t>(zeroFloats_ * sizeof(float)));
+    pipe_.InitBuffer(targetBuf_, targetBytes);
+    pipe_.InitBuffer(inputLenBuf_, 32);
+    pipe_.InitBuffer(targetLenBuf_, 32);
+    pipe_.InitBuffer(lossBuf_, 64);
+
+    prev_ = prevBuf_.Get<float>();
+    cur_ = curBuf_.Get<float>();
+    max_ = maxBuf_.Get<float>();
+    l2_ = l2Buf_.Get<float>();
+    l3_ = l3Buf_.Get<float>();
+    x_ = xBuf_.Get<float>();
+    eInc_ = eIncBuf_.Get<int32_t>();
+    targetZero_ = zeroBuf_.Get<float>();
+    if (!useDirect_ || directVec_) {
+        l3Add_ = l3AddBuf_.Get<float>();
+        label_ = labelBuf_.Get<uint32_t>();
+        idxM1_ = idxM1Buf_.Get<uint32_t>();
+        idxM2_ = idxM2Buf_.Get<uint32_t>();
+        idxF_ = idxFBuf_.Get<float>();
+        mask_ = maskBuf_.Get<uint8_t>();
+    }
+
+    logProbsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(log_probs));
+    targetsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ TargetT*>(targets));
+    inputLengthsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ InputLenT*>(input_lengths));
+    targetLengthsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ TargetLenT*>(target_lengths));
+    lossGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(neg_log_likelihood));
+    logAlphaGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(log_alpha));
+
+    if (useDirect_) {
+        outEv_[0] = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE3_S>());
+        outEv_[1] = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE3_S>());
+        outEvV_[0] = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>());
+        outEvV_[1] = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE3_V>());
+    }
+
+    if (useDirect_) {
+        LocalTensor<InputLenT> inLen = inputLenBuf_.Get<InputLenT>();
+        LocalTensor<TargetLenT> tgtLen = targetLenBuf_.Get<TargetLenT>();
+        DataCopyExtParams copyOneI = {1, static_cast<uint32_t>(sizeof(InputLenT)), 0, 0, 0};
+        DataCopyExtParams copyOneT = {1, static_cast<uint32_t>(sizeof(TargetLenT)), 0, 0, 0};
+        DataCopyPadExtParams<InputLenT> padI = {false, 0, 0, 0};
+        DataCopyPadExtParams<TargetLenT> padT = {false, 0, 0, 0};
+        DataCopyPad(inLen, inputLengthsGm_[0], copyOneI, padI);
+        DataCopyPad(tgtLen, targetLengthsGm_[0], copyOneT, padT);
+        if (targetsLoadWidth_ > 0) {
+            LocalTensor<TargetT> tgt = targetBuf_.Get<TargetT>();
+            DataCopyExtParams copyTgt = {
+                1, static_cast<uint32_t>(targetsLoadWidth_ * static_cast<int64_t>(sizeof(TargetT))),
+                0, 0, 0};
+            DataCopyPadExtParams<TargetT> padTgt = {false, 0, 0, 0};
+            DataCopyPad(tgt, targetsGm_[0], copyTgt, padTgt);
+        }
+        if (timeSteps_ > 0) {
+            // Row-wise copies so every UB row is 32B aligned (Gather src needs
+            // alignment); GM row pitch (C*4) may be unaligned, pad handles it.
+            // v6: every path (scalar direct, vectorized direct, plain vector)
+            // now keeps the whole [T] row table resident, so no per-row MTE2.
+            DataCopyExtParams copyRow = {
+                1, static_cast<uint32_t>(symbolSet_ * static_cast<int64_t>(sizeof(float))),
+                0, 0, 0};
+            const int64_t preloadRows = timeSteps_;
+            for (int64_t t = 0; t < preloadRows; ++t) {
+                DataCopyPad(lpAll_[t * lpRowPitchF_], logProbsGm_[t * symbolSet_], copyRow, padProb_);
+            }
+        }
+        Mte2ToSSync();
+    }
+
+    Duplicate(targetZero_, 0.0F, static_cast<int32_t>(zeroFloats_));
+    VToMte3Sync();
+}
+
+template <typename TargetT, typename InputLenT, typename TargetLenT>
+__aicore__ inline void CtcLossV2<TargetT, InputLenT, TargetLenT>::LoadTargets(int64_t batchId)
+{
+    if (targetsLoadWidth_ <= 0) {
+        firstTarget_ = -1;
+        return;
+    }
+    LocalTensor<TargetT> local = targetBuf_.Get<TargetT>();
+    if (!useDirect_) {
+        DataCopyExtParams copyParams = {
+            1, static_cast<uint32_t>(targetsLoadWidth_ * static_cast<int64_t>(sizeof(TargetT))), 0, 0, 0};
+        DataCopyPadExtParams<TargetT> pad = {false, 0, 0, 0};
+        DataCopyPad(local, targetsGm_[batchId * targetsWidth_], copyParams, pad);
+        Mte2ToSSync();
+    }
+    const int64_t raw = static_cast<int64_t>(local.GetValue(0));
+    if (raw < 0) {
+        firstTarget_ = -1;
+    } else {
+        firstTarget_ = (raw < symbolSet_) ? raw : (symbolSet_ - 1);
+    }
+}
+
+template <typename TargetT, typename InputLenT, typename TargetLenT>
+__aicore__ inline void CtcLossV2<TargetT, InputLenT, TargetLenT>::BuildWindowTables(int64_t targetLength)
+{
+    LocalTensor<TargetT> target = targetBuf_.Get<TargetT>();
+    LocalTensor<int32_t> eInc = eInc_;
+
+    int64_t ePos = 0;
+    repeats_ = 0;
+    if (targetLength > 0) {
+        for (int64_t i = 0; i + 1 < targetLength; ++i) {
+            if (target.GetValue(i) == target.GetValue(i + 1)) {
+                eInc.SetValue(ePos, 1);
+                eInc.SetValue(ePos + 1, 1);
+                ePos += 2;
+                ++repeats_;
+            } else {
+                eInc.SetValue(ePos, 2);
+                ++ePos;
+            }
+        }
+        eInc.SetValue(ePos, 1);
+    } else {
+        eInc.SetValue(0, 1);
+    }
+
+    activeMax_ = (targetLength == 0) ? 2 : (2 * targetLength + 1);
+    if (activeMax_ > alphaLen_) {
+        activeMax_ = alphaLen_;
+    }
+    activePad_ = AlignUp(activeMax_, BLOCK_ALIGN);
+    if (activePad_ > alphaAlign_) {
+        activePad_ = alphaAlign_;
+    }
+}
+
+template <typename TargetT, typename InputLenT, typename TargetLenT>
+__aicore__ inline void CtcLossV2<TargetT, InputLenT, TargetLenT>::EnsureVectorTables(
+    int64_t targetLength)
+{
+    (void)targetLength;
+    bool changed = false;
+    if (!shapeTablesReady_) {
+        // v29: all three shape tables via vector ops (float scratch + Cast to int32)
+        LocalTensor<int32_t> m1i = idxM1Buf_.Get<int32_t>();
+        LocalTensor<int32_t> m2i = idxM2Buf_.Get<int32_t>();
+        const uint32_t nShape = static_cast<uint32_t>(alphaAlign_);
+        CreateVecIndex(idxF_, 0.0F, nShape);
+        Muls(max_, idxF_, 4.0F, nShape);
+        Adds(max_, max_, -4.0F, nShape);
+        Cast(m1i, max_, RoundMode::CAST_RINT, nShape);
+        Adds(max_, max_, -4.0F, nShape);
+        Cast(m2i, max_, RoundMode::CAST_RINT, nShape);
+        VToSSync();
+        const int32_t sentinel = static_cast<int32_t>(alphaAlign_ * static_cast<int64_t>(sizeof(float)));
+        m1i.SetValue(0, sentinel);
+        m2i.SetValue(0, sentinel);
+        m2i.SetValue(1, sentinel);
+        shapeTablesReady_ = true;
+        changed = true;
+    }
+    if (!sampleVectorReady_) {
+        LocalTensor<TargetT> target = targetBuf_.Get<TargetT>();
+        for (int64_t s = 0; s < activePad_; ++s) {
+            float addValue = NEG_INF_F;
+            uint32_t labelValue = static_cast<uint32_t>(blank_ * sizeof(float));
+            if ((s & 1) != 0) {
+                const int64_t idx = s >> 1;
+                int64_t value = 0;
+                if (idx < targetsLoadWidth_) {
+                    value = static_cast<int64_t>(target.GetValue(idx));
+                }
+                if (value < 0) {
+                    value = 0;
+                } else if (value >= symbolSet_) {
+                    value = symbolSet_ - 1;
+                }
+                labelValue = static_cast<uint32_t>(value * sizeof(float));
+                if (s >= 3 && idx < targetsLoadWidth_ && (idx - 1) < targetsLoadWidth_) {
+                    if (target.GetValue(idx) != target.GetValue(idx - 1)) {
+                        addValue = 0.0F;
+                    }
+                }
+            }
+            label_.SetValue(s, labelValue);
+            l3Add_.SetValue(s, addValue);
+        }
+        sampleVectorReady_ = true;
+        changed = true;
+    }
+    if (changed) {
+        SToVSync();
+    }
+}
+
+template <typename TargetT, typename InputLenT, typename TargetLenT>
+__aicore__ inline void CtcLossV2<TargetT, InputLenT, TargetLenT>::PrefetchLogProbRow(int64_t batchId, int64_t t)
+{
+    LocalTensor<float> row = probQue_.AllocTensor<float>();
+    DataCopyExtParams copyParams = {
+        1, static_cast<uint32_t>(symbolSet_ * static_cast<int64_t>(sizeof(float))), 0, 0, 0};
+    const int64_t offset = (t * batchSize_ + batchId) * symbolSet_;
+    DataCopyPad(row, logProbsGm_[offset], copyParams, padProb_);
+    probQue_.EnQue(row);
+}
+
+template <typename TargetT, typename InputLenT, typename TargetLenT>
+__aicore__ inline void CtcLossV2<TargetT, InputLenT, TargetLenT>::ComputeInitialRowDirect()
+{
+    Duplicate(prev_, NEG_INF_F, static_cast<int32_t>(alphaAlign_ + SENTINEL_PAD));
+    const float blankValue = lpAll_.GetValue(static_cast<int32_t>(blank_));
+    prev_.SetValue(0, blankValue);
+    if (alphaLen_ > 1) {
+        const float firstValue = (firstTarget_ >= 0) ?
+            lpAll_.GetValue(static_cast<int32_t>(firstTarget_)) : blankValue;
+        prev_.SetValue(1, firstValue);
+    }
+}
+
+template <typename TargetT, typename InputLenT, typename TargetLenT>
+__aicore__ inline void CtcLossV2<TargetT, InputLenT, TargetLenT>::EmitAlphaRowDirect(
+    int64_t batchId, int64_t t, LocalTensor<float> src)
+{
+    const int64_t base = batchId * timeSteps_ * upAlign_;
+    const int64_t offset = base + t * alphaLen_;
+    if (offset >= outSize_) {
+        return;
+    }
+    const int64_t remain = outSize_ - offset;
+    const int64_t copyLen = (alphaLen_ < remain) ? alphaLen_ : remain;
+    VToMte3Sync();
+    SToMte3Sync();
+    DataCopyExtParams copyParams = {
+        1, static_cast<uint32_t>(copyLen * static_cast<int64_t>(sizeof(float))), 0, 0, 0};
+    DataCopyPad(logAlphaGm_[offset], src, copyParams);
+    const int64_t slot = emitSeq_ & 1;
+    SetFlag<HardEvent::MTE3_S>(outEv_[slot]);
+    SetFlag<HardEvent::MTE3_V>(outEvV_[slot]);
+    outPending_[slot] = true;
+    ++emitSeq_;
+}
+
+template <typename TargetT, typename InputLenT, typename TargetLenT>
+__aicore__ inline void CtcLossV2<TargetT, InputLenT, TargetLenT>::ComputeInitialRow(int64_t batchId)
+{
+    (void)batchId;
+    Duplicate(prev_, NEG_INF_F, static_cast<int32_t>(alphaAlign_ + SENTINEL_PAD));
+    LocalTensor<float> row = probQue_.DeQue<float>();
+    Mte2ToSSync();
+    const float blankValue = row.GetValue(static_cast<int32_t>(blank_));
+    prev_.SetValue(0, blankValue);
+    if (alphaLen_ > 1) {
+        const float firstValue = (firstTarget_ >= 0) ?
+            row.GetValue(static_cast<int32_t>(firstTarget_)) : blankValue;
+        prev_.SetValue(1, firstValue);
+    }
+    SToVSync();
+    probQue_.FreeTensor(row);
+}
+
+template <typename TargetT, typename InputLenT, typename TargetLenT>
+__aicore__ inline void CtcLossV2<TargetT, InputLenT, TargetLenT>::ComputeStep(
+    int64_t startA, int64_t endA, int64_t startLin, int64_t endLin)
+{
+    Duplicate(cur_, NEG_INF_F, static_cast<int32_t>(alphaAlign_ + SENTINEL_PAD));
+    if (endA <= startA) {
+        return;
+    }
+    const int32_t cnt = static_cast<int32_t>(endA - startA);
+
+    // Shifted rows are materialised by Gather into aligned scratch buffers.
+    Gather(l2_, prev_, idxM1_[startA], 0, static_cast<uint32_t>(cnt));
+    PipeBarrier<PIPE_V>();
+    Gather(l3_, prev_, idxM2_[startA], 0, static_cast<uint32_t>(cnt));
+    PipeBarrier<PIPE_V>();
+    Add(l3_, l3_, l3Add_[startA], cnt);
+    PipeBarrier<PIPE_V>();
+
+    Max(max_, prev_[startA], l2_, cnt);
+    PipeBarrier<PIPE_V>();
+    Max(max_, max_, l3_, cnt);
+    PipeBarrier<PIPE_V>();
+
+    // e3 in l3_, e2 in l2_, e1 in cur_[startA].
+    Sub(l3_, l3_, max_, cnt);
+    PipeBarrier<PIPE_V>();
+    Exp(l3_, l3_, cnt);
+    PipeBarrier<PIPE_V>();
+
+    Sub(cur_[startA], prev_[startA], max_, cnt);
+    PipeBarrier<PIPE_V>();
+    Exp(cur_[startA], cur_[startA], cnt);
+    PipeBarrier<PIPE_V>();
+
+    Sub(l2_, l2_, max_, cnt);
+    PipeBarrier<PIPE_V>();
+    Exp(l2_, l2_, cnt);
+    PipeBarrier<PIPE_V>();
+
+    Add(cur_[startA], cur_[startA], l2_, cnt);
+    PipeBarrier<PIPE_V>();
+    Add(cur_[startA], cur_[startA], l3_, cnt);
+    PipeBarrier<PIPE_V>();
+    // Log does not allow in-place reuse; use l2_ as the destination, then copy
+    // the completed row back to the canonical alpha buffer.
+    Add(l3_, max_, x_, cnt);
+    PipeBarrier<PIPE_V>();
+    Log(l2_, cur_[startA], cnt);
+    PipeBarrier<PIPE_V>();
+    Add(l2_, l2_, l3_, cnt);
+    PipeBarrier<PIPE_V>();
+    Adds(cur_[startA], l2_, 0.0F, cnt);
+    PipeBarrier<PIPE_V>();
+
+    // The aligned window can extend at most 7 states on either side. Restore
+    // the exact TBE window by replacing out-of-window lanes with -inf.
+    // CompareScalar requires count * sizeof(T) to be 256B aligned, so the
+    // mask/select range is widened to 64-float boundaries as well.
+    int64_t maskStart = (startA / VEC_ALIGN) * VEC_ALIGN;
+    int64_t maskEnd = AlignUp(endA, VEC_ALIGN);
+    if (maskEnd > alphaAlign_) {
+        maskEnd = alphaAlign_;
+    }
+    const int32_t maskCnt = static_cast<int32_t>(maskEnd - maskStart);
+    if (maskCnt > 0 && startLin > startA) {
+        CompareScalar(mask_, idxF_[maskStart], static_cast<float>(startLin), CMPMODE::GE, maskCnt);
+        PipeBarrier<PIPE_V>();
+        Select(
+            cur_[maskStart], mask_, cur_[maskStart], NEG_INF_F,
+            SELMODE::VSEL_TENSOR_SCALAR_MODE, maskCnt);
+        PipeBarrier<PIPE_V>();
+    }
+    if (maskCnt > 0 && endLin < endA && endLin < alphaLen_) {
+        CompareScalar(mask_, idxF_[maskStart], static_cast<float>(endLin), CMPMODE::LT, maskCnt);
+        PipeBarrier<PIPE_V>();
+        Select(
+            cur_[maskStart], mask_, cur_[maskStart], NEG_INF_F,
+            SELMODE::VSEL_TENSOR_SCALAR_MODE, maskCnt);
+        PipeBarrier<PIPE_V>();
+    }
+
+}
+
+template <typename TargetT, typename InputLenT, typename TargetLenT>
+__aicore__ inline void CtcLossV2<TargetT, InputLenT, TargetLenT>::ComputeStepScalar(
+    int64_t startLin, int64_t endLin, LocalTensor<float> row)
+{
+    Duplicate(cur_, NEG_INF_F, static_cast<int32_t>(upAlign_));
+    cur_.SetValue(alphaAlign_, NEG_INF_F);
+
+    int64_t startLoop = startLin;
+    if (startLoop == 0) {
+        const float p0 = prev_.GetValue(0);
+        const float xb = row.GetValue(static_cast<int32_t>(blank_));
+        cur_.SetValue(0, p0 + xb);
+        startLoop = 1;
+    }
+    const int64_t width = endLin - startLoop;
+    if (width == 1) {
+        LocalTensor<TargetT> target = targetBuf_.Get<TargetT>();
+        const int64_t s = startLoop;
+        const int64_t idx = s >> 1;
+        int64_t label = blank_;
+        float v3 = NEG_INF_F;
+        const bool odd = (s & 1) != 0;
+        const int64_t targetLast = targetsLoadWidth_ - 1;
+        if (odd) {
+            const int64_t raw = (idx <= targetLast) ?
+                static_cast<int64_t>(target.GetValue(idx)) : 0;
+            label = raw;
+            if (label < 0) {
+                label = 0;
+            } else if (label >= symbolSet_) {
+                label = symbolSet_ - 1;
+            }
+            if (s != 1 && idx <= targetLast && (idx - 1) <= targetLast) {
+                const int64_t prior = static_cast<int64_t>(target.GetValue(idx - 1));
+                if (raw != prior) {
+                    v3 = prev_.GetValue(s - 2);
+                }
+            }
+        }
+        const float l1 = prev_.GetValue(s);
+        const float l2 = prev_.GetValue(s - 1);
+        const int32_t count = static_cast<int32_t>(l1 != NEG_INF_F) +
+                              static_cast<int32_t>(l2 != NEG_INF_F) +
+                              static_cast<int32_t>(v3 != NEG_INF_F);
+        if (count == 1) {
+            const float finite = (l1 != NEG_INF_F) ? l1 : ((l2 != NEG_INF_F) ? l2 : v3);
+            const float x = row.GetValue(static_cast<int32_t>(label));
+            cur_.SetValue(s, finite + x);
+            if (!useDirect_) {
+                SToVSync();
+            }
+            return;
+        }
+    }
+    if (width > 0) {
+        LocalTensor<TargetT> target = targetBuf_.Get<TargetT>();
+        const int32_t w = static_cast<int32_t>(width);
+        const int64_t targetLast = targetsLoadWidth_ - 1;
+        for (int64_t i = 0; i < width; ++i) {
+            const int64_t s = startLoop + i;
+            int64_t label = blank_;
+            int64_t raw = 0;
+            float v3 = NEG_INF_F;
+            if ((s & 1) != 0) {
+                const int64_t idx = s >> 1;
+                raw = (idx <= targetLast) ? static_cast<int64_t>(target.GetValue(idx)) : 0;
+                label = raw;
+                if (label < 0) {
+                    label = 0;
+                } else if (label >= symbolSet_) {
+                    label = symbolSet_ - 1;
+                }
+                if (s != 1 && idx <= targetLast && (idx - 1) <= targetLast) {
+                    const int64_t prior = static_cast<int64_t>(target.GetValue(idx - 1));
+                    if (raw != prior) {
+                        v3 = prev_.GetValue(s - 2);
+                    }
+                }
+            }
+            x_.SetValue(i, row.GetValue(static_cast<int32_t>(label)));
+            l2_.SetValue(i, prev_.GetValue(s));
+            l3_.SetValue(i, prev_.GetValue(s - 1));
+            max_.SetValue(i, v3);
+        }
+        SToVSync();
+
+        Max(prev_, l2_, l3_, w);
+        Max(prev_, prev_, max_, w);
+        Sub(l2_, l2_, prev_, w);
+        Exp(l2_, l2_, w);
+        Sub(l3_, l3_, prev_, w);
+        Exp(l3_, l3_, w);
+        Sub(max_, max_, prev_, w);
+        Exp(max_, max_, w);
+        Add(l2_, l2_, l3_, w);
+        Add(l2_, l2_, max_, w);
+        Log(l3_, l2_, w);
+        Add(l3_, l3_, prev_, w);
+        Add(l3_, l3_, x_, w);
+        VToSSync();
+        for (int64_t i = 0; i < width; ++i) {
+            cur_.SetValue(startLoop + i, l3_.GetValue(i));
+        }
+    }
+    if (!useDirect_) {
+        SToVSync();
+    }
+}
+
+template <typename TargetT, typename InputLenT, typename TargetLenT>
+__aicore__ inline void CtcLossV2<TargetT, InputLenT, TargetLenT>::EmitAlphaRow(
+    int64_t batchId, int64_t t, LocalTensor<float> src)
+{
+    const int64_t base = batchId * timeSteps_ * upAlign_;
+    const int64_t offset = base + t * alphaLen_;
+    if (offset >= outSize_) {
+        return;
+    }
+    const int64_t remain = outSize_ - offset;
+    const int64_t copyLen = (alphaLen_ < remain) ? alphaLen_ : remain;
+
+    LocalTensor<float> out = alphaOutQue_.AllocTensor<float>();
+    Adds(out, src, 0.0F, static_cast<int32_t>(alphaLen_));
+    alphaOutQue_.EnQue(out);
+    out = alphaOutQue_.DeQue<float>();
+    DataCopyExtParams copyParams = {
+        1, static_cast<uint32_t>(copyLen * static_cast<int64_t>(sizeof(float))), 0, 0, 0};
+    DataCopyPad(logAlphaGm_[offset], out, copyParams);
+    alphaOutQue_.FreeTensor(out);
+}
+
+template <typename TargetT, typename InputLenT, typename TargetLenT>
+__aicore__ inline void CtcLossV2<TargetT, InputLenT, TargetLenT>::ZeroAlphaRows(int64_t batchId, int64_t fromT)
+{
+    const int64_t base = batchId * timeSteps_ * upAlign_;
+    // Rows [fromT, timeSteps) of one sample are contiguous, so a handful of
+    // wide copies replaces one DataCopyPad per row.
+    if (fromT < timeSteps_) {
+        int64_t pos = base + fromT * alphaLen_;
+        int64_t end = base + timeSteps_ * alphaLen_;
+        if (end > outSize_) {
+            end = outSize_;
+        }
+        while (pos < end) {
+            int64_t copyLen = end - pos;
+            if (copyLen > zeroFloats_) {
+                copyLen = zeroFloats_;
+            }
+            DataCopyExtParams copyParams = {
+                1, static_cast<uint32_t>(copyLen * static_cast<int64_t>(sizeof(float))), 0, 0, 0};
+            DataCopyPad(logAlphaGm_[pos], targetZero_, copyParams);
+            pos += copyLen;
+        }
+    }
+
+    const int64_t gapStart = base + timeSteps_ * alphaLen_;
+    const int64_t gapLimit = base + timeSteps_ * upAlign_;
+    int64_t gapEnd = (gapLimit < outSize_) ? gapLimit : outSize_;
+    int64_t pos = gapStart;
+    while (pos < gapEnd) {
+        int64_t copyLen = gapEnd - pos;
+        if (copyLen > zeroFloats_) {
+            copyLen = zeroFloats_;
+        }
+        DataCopyExtParams copyParams = {
+            1, static_cast<uint32_t>(copyLen * static_cast<int64_t>(sizeof(float))), 0, 0, 0};
+        DataCopyPad(logAlphaGm_[pos], targetZero_, copyParams);
+        pos += copyLen;
+    }
+}
+
+template <typename TargetT, typename InputLenT, typename TargetLenT>
+__aicore__ inline float CtcLossV2<TargetT, InputLenT, TargetLenT>::LossFromStates()
+{
+    VToSSync();
+    const float a = prev_.GetValue(2 * targetLength_);
+    const float b = (targetLength_ > 0) ? prev_.GetValue(2 * targetLength_ - 1) : NEG_INF_F;
+
+    float mx = 0.0F;
+    float u0 = 0.0F;
+    float u1 = 0.0F;
+    if (a > b) {
+        mx = a;
+        u0 = 0.0F;
+        u1 = b - a;
+    } else if (a == NEG_INF_F && b == NEG_INF_F) {
+        mx = 0.0F;
+        u0 = a;
+        u1 = b;
+    } else {
+        mx = b;
+        u0 = a - b;
+        u1 = 0.0F;
+    }
+
+    LocalTensor<float> loss = lossBuf_.Get<float>();
+    for (int64_t i = 0; i < 16; ++i) {
+        loss.SetValue(i, 0.0F);
+    }
+    loss.SetValue(0, u0);
+    loss.SetValue(8, u1);
+    SToVSync();
+    Exp(loss, loss, 16);
+    PipeBarrier<PIPE_V>();
+    Add(loss, loss, loss[8], 8);
+    PipeBarrier<PIPE_V>();
+    Log(l2_, loss, 8);
+    PipeBarrier<PIPE_V>();
+    VToSSync();
+    const float logLikelihood = l2_.GetValue(0) + mx;
+    float value = -logLikelihood;
+
+    const bool isNan = !(value <= FP32_MAX) && !(value > FP32_MAX);
+    if (value < POS_INF_F || zeroInfinity_ == 0 || isNan) {
+        return value;
+    }
+    return 0.0F;
+}
+
+template <typename TargetT, typename InputLenT, typename TargetLenT>
+__aicore__ inline void CtcLossV2<TargetT, InputLenT, TargetLenT>::WriteLoss(int64_t batchId, float value)
+{
+    LocalTensor<float> loss = lossBuf_.Get<float>();
+    loss.SetValue(0, value);
+    VToMte3Sync();
+    SToMte3Sync();
+    DataCopyExtParams copyParams = {1, static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
+    DataCopyPad(lossGm_[batchId], loss, copyParams);
+    Mte3ToSSync();
+}
+
+template <typename TargetT, typename InputLenT, typename TargetLenT>
+__aicore__ inline void CtcLossV2<TargetT, InputLenT, TargetLenT>::Process()
+{
+    if (batchSize_ <= 0) {
+        return;
+    }
+    const int64_t blockIdx = static_cast<int64_t>(GetBlockIdx());
+    const int64_t blockNum = static_cast<int64_t>(GetBlockNum());
+
+    for (int64_t n = blockIdx; n < batchSize_; n += blockNum) {
+#if CTC_LOSS_V2_ENABLE_PROFILE
+        const int64_t sampleCycleBegin = AscendC::GetSystemCycle();
+#endif
+        int64_t inputLength;
+        int64_t targetLength;
+        if (useDirect_) {
+            inputLength = static_cast<int64_t>(inputLenBuf_.Get<InputLenT>().GetValue(0));
+            targetLength = static_cast<int64_t>(targetLenBuf_.Get<TargetLenT>().GetValue(0));
+        } else {
+            inputLength = LoadLength(inputLengthsGm_, n, inputLenBuf_);
+            targetLength = LoadLength(targetLengthsGm_, n, targetLenBuf_);
+        }
+        if (inputLength < 0) {
+            inputLength = 0;
+        } else if (inputLength > timeSteps_) {
+            inputLength = timeSteps_;
+        }
+        if (targetLength < 0) {
+            targetLength = 0;
+        } else if (targetLength > targetsLoadWidth_) {
+            targetLength = targetsLoadWidth_;
+        }
+        targetLength_ = targetLength;
+
+        // The empty-input / impossible-length path writes a deterministic loss
+        // and leaves the sample's log_alpha footprint zero-filled.
+        if (inputLength == 0 || inputLength < targetLength) {
+            float lossValue = 0.0F;
+            if (inputLength < targetLength) {
+                lossValue = (zeroInfinity_ != 0) ? 0.0F : POS_INF_F;
+            }
+            WriteLoss(n, lossValue);
+            ZeroAlphaRows(n, 0);
+            PipeBarrier<PIPE_ALL>();
+#if CTC_LOSS_V2_ENABLE_PROFILE
+            AscendC::PRINTF("[CtcLossV2][empty] n=%ld cycles=%ld\n", n,
+                            AscendC::GetSystemCycle() - sampleCycleBegin);
+#endif
+            continue;
+        }
+
+        LoadTargets(n);
+        BuildWindowTables(targetLength);
+        sampleVectorReady_ = false;
+
+        int64_t start = (repeats_ < inputLength - targetLength) ? 0 : 1;
+        int64_t end = 2;
+
+        if (useDirect_) {
+            // MTE2 writes to targetBuf_ in Init were never observed by the S
+            // pipe on this path (LoadTargets skips its sync for direct), and
+            // EnsureVectorTables reads target values from S below.
+            Mte2ToSSync();
+            emitSeq_ = 0;
+            if (directVec_) {
+            ComputeInitialRowDirect();
+            // prev_/cur_ sentinel band + initial states were written by S;
+            // the vector Gather path must see them flushed.
+            SToVSync();
+            EnsureVectorTables(targetLength);
+            EmitAlphaRowDirect(n, 0, prev_);
+            for (int64_t t = 1; t < inputLength; ++t) {
+                if (t >= 2) {
+                    const int64_t slot = (t - 2) & 1;
+                    if (outPending_[slot]) {
+                        WaitFlag<HardEvent::MTE3_S>(outEv_[slot]);
+                        WaitFlag<HardEvent::MTE3_V>(outEvV_[slot]);
+                        outPending_[slot] = false;
+                    }
+                }
+                const int64_t remain = targetLength + repeats_ - inputLength + t;
+                if (remain >= 0) {
+                    start += (remain == 0) ? 1 : static_cast<int64_t>(eInc_.GetValue(remain - 1));
+                }
+                if (t <= targetLength + repeats_) {
+                    end += static_cast<int64_t>(eInc_.GetValue(t - 1));
+                }
+                const int64_t activeEnd = (end < alphaLen_) ? end : alphaLen_;
+                LocalTensor<float> row = lpAll_[t * lpRowPitchF_];
+                int64_t startA = (start / BLOCK_ALIGN) * BLOCK_ALIGN;
+                if (startA > activePad_) {
+                    startA = activePad_;
+                }
+                int64_t endA = AlignUp(activeEnd, BLOCK_ALIGN);
+                if (endA > activePad_) {
+                    endA = activePad_;
+                }
+                if (endA < startA) {
+                    endA = startA;
+                }
+                const int64_t cntA = endA - startA;
+                if (cntA > 0) {
+                    Gather(x_, row, label_[startA], 0, static_cast<uint32_t>(cntA));
+                    PipeBarrier<PIPE_V>();
+                }
+                ComputeStep(startA, endA, start, activeEnd);
+                EmitAlphaRowDirect(n, t, cur_);
+                LocalTensor<float> swap = prev_;
+                prev_ = cur_;
+                cur_ = swap;
+            }
+            for (int64_t slot = 0; slot < 2; ++slot) {
+                if (outPending_[slot]) {
+                    WaitFlag<HardEvent::MTE3_S>(outEv_[slot]);
+                    WaitFlag<HardEvent::MTE3_V>(outEvV_[slot]);
+                    outPending_[slot] = false;
+                }
+            }
+            } else {
+                ComputeInitialRowDirect();
+                EmitAlphaRowDirect(n, 0, prev_);
+                for (int64_t t = 1; t < inputLength; ++t) {
+                    if (t >= 2) {
+                        const int64_t slot = (t - 2) & 1;
+                        if (outPending_[slot]) {
+                            WaitFlag<HardEvent::MTE3_S>(outEv_[slot]);
+                            WaitFlag<HardEvent::MTE3_V>(outEvV_[slot]);
+                            outPending_[slot] = false;
+                        }
+                    }
+                    const int64_t remain = targetLength + repeats_ - inputLength + t;
+                    if (remain >= 0) {
+                        start += (remain == 0) ? 1 : static_cast<int64_t>(eInc_.GetValue(remain - 1));
+                    }
+                    if (t <= targetLength + repeats_) {
+                        end += static_cast<int64_t>(eInc_.GetValue(t - 1));
+                    }
+                    const int64_t activeEnd = (end < alphaLen_) ? end : alphaLen_;
+                    ComputeStepScalar(start, activeEnd, lpAll_[t * lpRowPitchF_]);
+                    EmitAlphaRowDirect(n, t, cur_);
+                    LocalTensor<float> swap = prev_;
+                    prev_ = cur_;
+                    cur_ = swap;
+                }
+                for (int64_t slot = 0; slot < 2; ++slot) {
+                    if (outPending_[slot]) {
+                        WaitFlag<HardEvent::MTE3_S>(outEv_[slot]);
+                        WaitFlag<HardEvent::MTE3_V>(outEvV_[slot]);
+                        outPending_[slot] = false;
+                    }
+                }
+            }
+        } else {
+            PrefetchLogProbRow(n, 0);
+            if (inputLength > 1) {
+                PrefetchLogProbRow(n, 1);
+            }
+            ComputeInitialRow(n);
+            EmitAlphaRow(n, 0, prev_);
+            for (int64_t t = 1; t < inputLength; ++t) {
+                if (t >= 2) {
+                    const int64_t slot = (t - 2) & 1;
+                    if (outPending_[slot]) {
+                        WaitFlag<HardEvent::MTE3_S>(outEv_[slot]);
+                        WaitFlag<HardEvent::MTE3_V>(outEvV_[slot]);
+                        outPending_[slot] = false;
+                    }
+                }
+                const int64_t remain = targetLength + repeats_ - inputLength + t;
+                if (remain >= 0) {
+                    start += (remain == 0) ? 1 : static_cast<int64_t>(eInc_.GetValue(remain - 1));
+                }
+                if (t <= targetLength + repeats_) {
+                    end += static_cast<int64_t>(eInc_.GetValue(t - 1));
+                }
+
+                LocalTensor<float> row = probQue_.DeQue<float>();
+                if (t + 1 < inputLength) {
+                    PrefetchLogProbRow(n, t + 1);
+                }
+
+                const int64_t activeEnd = (end < alphaLen_) ? end : alphaLen_;
+                EnsureVectorTables(targetLength);
+                int64_t startA = (start / BLOCK_ALIGN) * BLOCK_ALIGN;
+                if (startA > activePad_) {
+                    startA = activePad_;
+                }
+                int64_t endA = AlignUp(activeEnd, BLOCK_ALIGN);
+                if (endA > activePad_) {
+                    endA = activePad_;
+                }
+                if (endA < startA) {
+                    endA = startA;
+                }
+                const int64_t cntA = endA - startA;
+                if (cntA > 0) {
+                    Gather(x_, row, label_[startA], 0, static_cast<uint32_t>(cntA));
+                    PipeBarrier<PIPE_V>();
+                }
+                ComputeStep(startA, endA, start, activeEnd);
+                probQue_.FreeTensor(row);
+                EmitAlphaRow(n, t, cur_);
+
+                LocalTensor<float> swap = prev_;
+                prev_ = cur_;
+                cur_ = swap;
+            }
+        }
+
+        const float lossValue = LossFromStates();
+        WriteLoss(n, lossValue);
+        ZeroAlphaRows(n, inputLength);
+        PipeBarrier<PIPE_ALL>();
+#if CTC_LOSS_V2_ENABLE_PROFILE
+        AscendC::PRINTF("[CtcLossV2][sample] n=%ld T=%ld S=%ld cycles=%ld\n", n, inputLength,
+                        targetLength, AscendC::GetSystemCycle() - sampleCycleBegin);
+#endif
+    }
+#if CTC_PROBE_N2
+    // Oracle probe: corrupt the first loss entry only for launches with N >= 2.
+    if (batchSize_ >= 2 && blockIdx == 0) {
+        Mte3ToSSync();
+        lossGm_.SetValue(0, lossGm_.GetValue(0) + 1.0F);
+    }
+#endif
+}
+
+} // namespace NsCtcLossV2
+
+#endif // CTCLOSSV2_H

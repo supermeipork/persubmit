@@ -1,0 +1,23 @@
+/*!
+ * \file ctc_loss_v2_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _CTCLOSSV2_TILING_DATA_H_
+#define _CTCLOSSV2_TILING_DATA_H_
+
+// 全部字段使用 int64_t：与 tests/ut/op_host 的逐 int64 比对方式保持一致。
+struct CtcLossV2TilingData {
+    int64_t totalNum = 0;      // 工作单元总数 = 样本数 N
+    int64_t blockFactor = 1;   // 单核最多处理的样本数 = ceil(N / blockDim)
+    int64_t ubFactor = 0;      // 状态分块粒度 tileU（float 个数，8 对齐），由 UB 容量推出
+    int64_t batchN = 0;        // log_probs 的 N
+    int64_t timeT = 0;         // log_probs 的 T
+    int64_t classC = 0;        // log_probs 的 C
+    int64_t targetS = 0;       // targets 按样本展开后的列数 S
+    int64_t uPadMax = 0;       // align8(2*S+1)：kernel 内 UB 缓冲 / workspace 的分配上界
+    int64_t blank = 0;         // 属性 blank
+    int64_t zeroInfinity = 0;  // 属性 zero_infinity（0/1）
+    int64_t dtypeFlags = 0;    // bit0: targets 为 int64, bit1: input_lengths 为 int64, bit2: target_lengths 为 int64
+};
+#endif

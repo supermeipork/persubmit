@@ -1,0 +1,67 @@
+/*!
+ * \file confusion_transpose_d.cpp
+ * \brief ConfusionTransposeD 算子 kernel 入口
+ *
+ * schMode = dtype 宽度类别: 0=1B, 1=2B, 2=4B, 3=8B
+ * schStrat = 策略: 0=COPY, 1=NLAST, 2=ROT (H45/R13: 每策略独立二进制)
+ */
+
+#include "confusion_transpose_d.h"
+
+using namespace AscendC;
+
+template <uint32_t schMode, uint32_t schStrat>
+__global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+{
+    REGISTER_TILING_DEFAULT(ConfusionTransposeDTilingData);
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    // H55(R15): 裸 GM 标量读替代 GET_TILING_DATA_WITH_STRUCT — 每策略只读本策略所需字段
+    //   (offset 常数 = host 布局权威, 由 tiling_data.h 的 host static_assert 锁定)
+    //   实测: 宏的 276B 结构拷贝是空核地板主体(35+ 字段标量读, 3.75µs)
+    __gm__ uint8_t* tp = (__gm__ uint8_t*)tiling;
+    ConfusionTransposeDTilingData tilingData;  // 本地视图: 仅填本策略所需字段, 其余保持默认值(类不读取)
+    if constexpr (schStrat == 2) {  // ROT: 10 读
+        tilingData.blkFactor = *(__gm__ uint32_t*)(tp + 28);
+        tilingData.blkTailFactor = *(__gm__ uint32_t*)(tp + 32);
+        tilingData.ubSize = *(__gm__ uint64_t*)(tp + 16);
+        tilingData.elSize = *(__gm__ uint32_t*)(tp + 36);
+        tilingData.rotRows = *(__gm__ uint32_t*)(tp + 40);
+        tilingData.rotCols = *(__gm__ uint32_t*)(tp + 44);
+        tilingData.rotTileR = *(__gm__ uint32_t*)(tp + 52);
+        tilingData.rotTileC = *(__gm__ uint32_t*)(tp + 56);
+        tilingData.rotBatch = *(__gm__ uint32_t*)(tp + 60);
+        tilingData.probeUnits = *(__gm__ uint64_t*)(tp + 256);
+    } else if constexpr (schStrat == 0) {  // COPY: 6 读
+        tilingData.totalNum = *(__gm__ uint64_t*)(tp + 8);
+        tilingData.blkFactor = *(__gm__ uint32_t*)(tp + 28);
+        tilingData.blkTailFactor = *(__gm__ uint32_t*)(tp + 32);
+        tilingData.ubSize = *(__gm__ uint64_t*)(tp + 16);
+        tilingData.elSize = *(__gm__ uint32_t*)(tp + 36);
+        tilingData.probeUnits = *(__gm__ uint64_t*)(tp + 256);
+    } else {  // NLAST: 33 读
+        tilingData.blkFactor = *(__gm__ uint32_t*)(tp + 28);
+        tilingData.blkTailFactor = *(__gm__ uint32_t*)(tp + 32);
+        tilingData.ubSize = *(__gm__ uint64_t*)(tp + 16);
+        tilingData.elSize = *(__gm__ uint32_t*)(tp + 36);
+        tilingData.probeUnits = *(__gm__ uint64_t*)(tp + 256);
+        tilingData.nlRunLen = *(__gm__ uint32_t*)(tp + 132);
+        tilingData.nlGridDims = *(__gm__ uint32_t*)(tp + 136);
+        tilingData.nlTiny = *(__gm__ uint32_t*)(tp + 140);
+        tilingData.nlElemStride = *(__gm__ uint32_t*)(tp + 144);
+        for (uint32_t i = 0; i < 8; i++) {
+            tilingData.nlGridExtent[i] = *(__gm__ uint32_t*)(tp + 148 + i * 4);
+            tilingData.nlGridSrcStride[i] = *(__gm__ uint32_t*)(tp + 180 + i * 4);
+            tilingData.nlGridDstStride[i] = *(__gm__ uint32_t*)(tp + 212 + i * 4);
+        }
+    }
+    TPipe pipe;
+    if constexpr (schMode == 0) {
+        NsConfusionTransposeD::CtdDispatch<int8_t, 0, schStrat>(x, y, &tilingData, &pipe);
+    } else if constexpr (schMode == 1) {
+        NsConfusionTransposeD::CtdDispatch<int16_t, 1, schStrat>(x, y, &tilingData, &pipe);
+    } else if constexpr (schMode == 2) {
+        NsConfusionTransposeD::CtdDispatch<int32_t, 2, schStrat>(x, y, &tilingData, &pipe);
+    } else if constexpr (schMode == 3) {
+        NsConfusionTransposeD::CtdDispatch<int64_t, 3, schStrat>(x, y, &tilingData, &pipe);
+    }
+}

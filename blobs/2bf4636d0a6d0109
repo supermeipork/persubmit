@@ -1,0 +1,35 @@
+/*!
+ * \file pad_v3_grad.cpp
+ * \brief PadV3Grad kernel entry (compile-time dispatch on the tiling key)
+ *
+ * schMode 0 = general path, schMode 1 = single-shot tiny path.  The host
+ * tiling function evaluates the eligibility predicate and sets the key, so
+ * each kernel ENTRY contains exactly one of the two bodies: the general entry
+ * (key 0) has no single-shot code and no flag read, the single-shot entry
+ * (key 1) has no general-path code.  Same shape as the reference
+ * batch_to_space IS_POINT1_FIXED dispatch.
+ */
+
+#include "pad_v3_grad.h"
+#include "pad_v3_grad_tiling_key.h"
+
+#ifndef DTYPE_X
+#define DTYPE_X float
+#endif
+
+template <uint64_t SCH_MODE>
+__global__ __aicore__ void pad_v3_grad(GM_ADDR x, GM_ADDR paddings, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    REGISTER_TILING_DEFAULT(PadV3GradTilingData);
+    (void)workspace;
+    if constexpr (SCH_MODE == PADV3GRAD_TPL_SCH_MODE_1) {
+        // key 1: the host already decided; no flag word, no tiling struct
+        NsPadV3Grad::RunSingleShot<DTYPE_X>(x, paddings, y, tiling);
+    } else {
+        GET_TILING_DATA_WITH_STRUCT(PadV3GradTilingData, tilingData, tiling);
+        NsPadV3Grad::PadV3Grad<DTYPE_X> op;
+        op.Init(x, paddings, y, &tilingData);
+        op.Process();
+    }
+}

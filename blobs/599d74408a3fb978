@@ -1,0 +1,319 @@
+/*!
+ * \file concat_d.h
+ * \brief ConcatD kernel — pure data movement, byte-granular, dtype agnostic.
+ *
+ * Design
+ * ------
+ * Concat performs no arithmetic.  The kernel is therefore a memory-movement
+ * engine and nothing else: no vector ALU work, no type interpretation, no
+ * computation of any kind.  Everything below follows from that.
+ *
+ * 1. Byte transparency.
+ *    Data is moved as raw bytes (uint8_t).  Concat is bit-identical under
+ *    reinterpretation, so one compiled kernel serves every supported dtype.
+ *    This is not a mere code-size trick: fp16/bf16/fp32/int8/int16/int32/
+ *    int64/uint* all take the same path, so the dispatch path and the
+ *    instruction cache footprint stay minimal.
+ *
+ * 2. Output-centric partitioning.
+ *    The output is a single dense contiguous buffer.  Work is split over
+ *    *output byte ranges*, not over input tensors.  Splitting by tensor (the
+ *    obvious mapping) leaves cores idle whenever the input count does not
+ *    divide the core count, and collapses badly at ~32 inputs.  Splitting
+ *    the output keeps every core busy independent of input count and of how
+ *    lopsided the inputs are.
+ *
+ * 3. One DMA per (core, input), not per row.
+ *    For a fixed input, its rows in the source are fully contiguous, while
+ *    in the destination they are separated by the other inputs' rows.  So a
+ *    whole batch of rows is one contiguous load followed by one strided
+ *    store, expressed as a single DataCopyPad with blockCount/stride.  Per
+ *    row DMA is the classic 5-10x loss on this operator.
+ *
+ * 4. Single buffer, long bursts.
+ *    Ping-pong double buffering exists to overlap compute with memory.  Here
+ *    there is no compute, so double buffering only halves the maximum burst
+ *    and adds a synchronisation per stage.  A single large buffer produces
+ *    longer contiguous bursts and fewer DRAM read/write turnarounds.
+ */
+
+#ifndef CONCATD_H
+#define CONCATD_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "interface/kernel_operator_list_tensor_intf.h"
+#include "concat_d_tiling_data.h"
+
+namespace NsConcatD {
+
+using namespace AscendC;
+
+constexpr int64_t CONCATD_UB_ALIGN = 32;
+
+__aicore__ inline int64_t MinI64(int64_t a, int64_t b) { return a < b ? a : b; }
+__aicore__ inline int64_t MaxI64(int64_t a, int64_t b) { return a > b ? a : b; }
+__aicore__ inline int64_t AlignDown32(int64_t v) { return v & ~(CONCATD_UB_ALIGN - 1); }
+__aicore__ inline int64_t AlignUp32(int64_t v) { return AlignDown32(v + CONCATD_UB_ALIGN - 1); }
+
+class ConcatD {
+public:
+    __aicore__ inline ConcatD() {}
+
+    __aicore__ inline void Init(GM_ADDR inputValues, GM_ADDR outputData, const ConcatDTilingData* tiling)
+    {
+        out_ = outputData;
+        t_ = tiling;
+        blockIdx_ = static_cast<int64_t>(GetBlockIdx());
+        blockNum_ = static_cast<int64_t>(GetBlockNum());
+        inputList_.Init(reinterpret_cast<__gm__ void*>(inputValues));
+        // The two transfer strategies are mutually exclusive, so only the
+        // selected one gets UB.  Allocating both would blow the UB budget.
+        if (t_->assemblyBytes > 0) {
+            // The assembly buffer is written by MTE2 (the interleaving load)
+            // and read by MTE3 (the contiguous store), so it must be a bound
+            // VECIN/VECOUT queue, not a plain VECOUT one.
+            pipe_.InitBuffer(queue_, 2, static_cast<uint32_t>(t_->assemblyBytes));
+        } else if (t_->tileBytes > 0) {
+            pipe_.InitBuffer(queue_, 2, static_cast<uint32_t>(t_->tileBytes / 2));
+        }
+    }
+
+    __aicore__ inline void Process()
+    {
+        if (t_ == nullptr || t_->tileBytes <= 0 || t_->tensorNum <= 0 || t_->totalBytes <= 0 ||
+            t_->outputRowBytes <= 0 || blockNum_ <= 0) {
+            return;
+        }
+        // Flat output-byte partition: every core gets an equal share of the
+        // output, independent of how the inputs are sized.
+        const int64_t s = t_->totalBytes * blockIdx_ / blockNum_;
+        const int64_t e = t_->totalBytes * (blockIdx_ + 1) / blockNum_;
+        if (s >= e) {
+            return;
+        }
+        CopyRange(s, e);
+    }
+
+private:
+    // ------------------------------------------------------------------
+    // Partition of one core's flat output byte range [s, e)
+    // ------------------------------------------------------------------
+    __aicore__ inline void CopyRange(int64_t s, int64_t e)
+    {
+        const int64_t outRow = t_->outputRowBytes;
+        const int64_t r0 = s / outRow;
+        const int64_t c0 = s - r0 * outRow;
+        const int64_t rLast = (e - 1) / outRow;
+        const int64_t cLast = (e - 1) - rLast * outRow + 1;  // exclusive column in last row
+
+        if (r0 == rLast) {
+            CopyRowPart(r0, c0, cLast);
+            return;
+        }
+        // Head partial row, complete tail partial row, and the full rows between.
+        CopyRowPart(r0, c0, outRow);
+        if (rLast - 1 >= r0 + 1) {
+            if (t_->assemblyBytes > 0) {
+                CopyRowsInterleaved(r0 + 1, rLast);
+            } else {
+                CopyFullRows(r0 + 1, rLast);
+            }
+        }
+        CopyRowPart(rLast, 0, cLast);
+    }
+
+    // Rows [r0, r1) entirely owned by this core: one batched DMA per input.
+    __aicore__ inline void CopyFullRows(int64_t r0, int64_t r1)
+    {
+        const int64_t rows = r1 - r0;
+        if (rows <= 0) {
+            return;
+        }
+        const int64_t outRow = t_->outputRowBytes;
+        int64_t prefix = 0;
+        for (int64_t i = 0; i < t_->tensorNum; ++i) {
+            const int64_t len = RowBytes(i);
+            if (len > 0) {
+                __gm__ uint8_t* src = InputPtr(i) + r0 * len;
+                __gm__ uint8_t* dst = out_ + r0 * outRow + prefix;
+                Copy2D(src, len, dst, outRow, rows, len);
+            }
+            prefix += len;
+        }
+    }
+
+    // Output columns [lo, hi) of a single row, possibly straddling inputs.
+    __aicore__ inline void CopyRowPart(int64_t row, int64_t lo, int64_t hi)
+    {
+        if (lo >= hi) {
+            return;
+        }
+        const int64_t outRow = t_->outputRowBytes;
+        __gm__ uint8_t* dstRow = out_ + row * outRow;
+        int64_t prefix = 0;
+        for (int64_t i = 0; i < t_->tensorNum && prefix < hi; ++i) {
+            const int64_t len = RowBytes(i);
+            const int64_t a = MaxI64(lo, prefix);
+            const int64_t b = MinI64(hi, prefix + len);
+            if (a < b) {
+                Copy2D(InputPtr(i) + row * len + (a - prefix), len, dstRow + a, outRow, 1, b - a);
+            }
+            prefix += len;
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Interleaved assembly.
+    //
+    // Problem: when one input's run within an output row is short (a few 32B
+    // granules), streaming each input straight to GM makes the store side
+    // alternate between a short burst and a gap covering the other inputs.
+    // Both DMA passes then touch every cache line while only partly filling
+    // it, so the effective cost is far worse than the naive 2x - measured
+    // over 4x slower than a plain memcpy of the same volume.
+    //
+    // Fix: do the interleaving on the *load* side instead.  Each input's rows
+    // are contiguous in GM, and the GM->UB transfer accepts a destination gap,
+    // so the rows are dropped straight into their final interleaved position
+    // in UB.  The output is then one long contiguous store.  Both GM
+    // directions become fully sequential.
+    //
+    // Requires 32B-aligned runs and output rows, because the non-pad DMA
+    // counts whole 32B blocks; tiling only enables this path when that holds.
+    // ------------------------------------------------------------------
+    __aicore__ inline void CopyRowsInterleaved(int64_t r0, int64_t r1)
+    {
+        const int64_t outRow = t_->outputRowBytes;
+        const int64_t ubRows = MaxI64(1, t_->assemblyBytes / outRow);
+        for (int64_t base = r0; base < r1; base += ubRows) {
+            const int64_t nr = MinI64(ubRows, r1 - base);
+            LocalTensor<uint8_t> ub = queue_.AllocTensor<uint8_t>();
+            int64_t prefix = 0;
+            for (int64_t i = 0; i < t_->tensorNum; ++i) {
+                const int64_t len = RowBytes(i);
+                if (len > 0) {
+                    GlobalTensor<uint8_t> srcGm;
+                    srcGm.SetGlobalBuffer(InputPtr(i) + base * len, nr * len + 1);
+                    // Source rows are contiguous; place them at output stride.
+                    const DataCopyParams p(static_cast<uint16_t>(nr),
+                                           static_cast<uint16_t>(len / CONCATD_UB_ALIGN), 0U,
+                                           static_cast<uint16_t>((outRow - len) / CONCATD_UB_ALIGN));
+                    DataCopy(ub[static_cast<uint32_t>(prefix)], srcGm, p);
+                }
+                prefix += len;
+            }
+            queue_.EnQue(ub);
+            ub = queue_.DeQue<uint8_t>();
+
+            GlobalTensor<uint8_t> dstGm;
+            dstGm.SetGlobalBuffer(out_ + base * outRow, nr * outRow + 1);
+            const DataCopyExtParams store{1U, static_cast<uint32_t>(nr * outRow), 0U, 0U, 0U};
+            DataCopyPad(dstGm, ub, store);
+            queue_.FreeTensor(ub);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Generic 2D byte copy: rows x cols, with independent GM row strides.
+    // Tiled to the UB burst size. DataCopyPad handles arbitrary alignment,
+    // and lays out UB rows at alignUp32(cols) stride, which also bounds the
+    // number of rows we can batch.
+    // ------------------------------------------------------------------
+    __aicore__ inline void Copy2D(__gm__ uint8_t* src, int64_t srcStride, __gm__ uint8_t* dst, int64_t dstStride,
+                                  int64_t rows, int64_t cols)
+    {
+        if (rows <= 0 || cols <= 0) {
+            return;
+        }
+        const int64_t ubRow = AlignUp32(cols);
+        const int64_t tileCap = t_->tileBytes / 2;
+        int64_t rowChunk = 1;
+        int64_t colChunk = cols;
+        if (ubRow <= tileCap) {
+            rowChunk = tileCap / ubRow;
+            if (rowChunk > 65535) {
+                rowChunk = 65535;
+            }
+        } else {
+            // A single row does not fit: walk it in column chunks.
+            colChunk = AlignDown32(tileCap);
+            if (colChunk < CONCATD_UB_ALIGN) {
+                colChunk = t_->tileBytes;
+            }
+            rowChunk = 1;
+        }
+
+        for (int64_t r = 0; r < rows; r += rowChunk) {
+            const int64_t nr = MinI64(rowChunk, rows - r);
+            for (int64_t c = 0; c < cols; c += colChunk) {
+                const int64_t nc = MinI64(colChunk, cols - c);
+                const int64_t sGap = srcStride - nc;
+                const int64_t dGap = dstStride - nc;
+                __gm__ uint8_t* s = src + r * srcStride + c;
+                __gm__ uint8_t* d = dst + r * dstStride + c;
+                if (sGap > 0x7fffffffLL || dGap > 0x7fffffffLL) {
+                    // Strides too large for the 32-bit gap field: one block
+                    // per DMA so the gaps are unused.
+                    for (int64_t k = 0; k < nr; ++k) {
+                        DoDma(s + k * srcStride, 0U, d + k * dstStride, 0U, 1U, static_cast<uint32_t>(nc));
+                    }
+                } else {
+                    DoDma(s, static_cast<uint32_t>(sGap), d, static_cast<uint32_t>(dGap),
+                          static_cast<uint32_t>(nr), static_cast<uint32_t>(nc));
+                }
+            }
+        }
+    }
+
+    __aicore__ inline void DoDma(__gm__ uint8_t* src, uint32_t srcGap, __gm__ uint8_t* dst, uint32_t dstGap,
+                                 uint32_t rows, uint32_t cols)
+    {
+        GlobalTensor<uint8_t> srcGm;
+        GlobalTensor<uint8_t> dstGm;
+        const int64_t span = static_cast<int64_t>(rows) * (static_cast<int64_t>(cols) + srcGap);
+        srcGm.SetGlobalBuffer(src, span + 1);
+        dstGm.SetGlobalBuffer(dst, span + 1);
+
+        LocalTensor<uint8_t> local = queue_.AllocTensor<uint8_t>();
+        const DataCopyExtParams load{static_cast<uint16_t>(rows), cols, srcGap, 0U, 0U};
+        const DataCopyPadExtParams<uint8_t> noPad{false, 0U, 0U, 0U};
+        DataCopyPad(local, srcGm, load, noPad);
+        queue_.EnQue(local);
+        local = queue_.DeQue<uint8_t>();
+        const DataCopyExtParams store{static_cast<uint16_t>(rows), cols, 0U, dstGap, 0U};
+        DataCopyPad(dstGm, local, store);
+        queue_.FreeTensor(local);
+    }
+
+    // ------------------------------------------------------------------
+    // Input access
+    // ------------------------------------------------------------------
+    __aicore__ inline __gm__ uint8_t* InputPtr(int64_t i) { return inputList_.GetDataPtr<uint8_t>(i); }
+
+    // Contiguous run length contributed by input i along the output row.
+    // Fast path reads the tiling table; beyond it the runtime descriptor is
+    // consulted, so arbitrarily many inputs are supported.
+    __aicore__ inline int64_t RowBytes(int64_t i)
+    {
+        if (i < CONCATD_MAX_INPUTS) {
+            return t_->inputRowBytes[i];
+        }
+        uint64_t shapeBuf[8] = {};
+        TensorDesc<uint8_t> desc;
+        desc.SetShapeAddr(shapeBuf);
+        inputList_.GetDesc(desc, static_cast<uint32_t>(i));
+        return static_cast<int64_t>(desc.GetShape(static_cast<uint32_t>(t_->axis))) * t_->innerBytes;
+    }
+
+    TPipe pipe_;
+    TQueBind<TPosition::VECIN, TPosition::VECOUT, 2> queue_;
+    ListTensorDesc inputList_;
+    GM_ADDR out_ = nullptr;
+    const ConcatDTilingData* t_ = nullptr;
+    int64_t blockIdx_ = 0;
+    int64_t blockNum_ = 1;
+};
+
+}  // namespace NsConcatD
+#endif  // CONCATD_H

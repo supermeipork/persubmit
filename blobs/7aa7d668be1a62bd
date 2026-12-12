@@ -1,0 +1,22 @@
+/*!
+ * \file concat_d.cpp
+ * \brief ConcatD kernel entry.
+ *
+ * One instantiation, no template dispatch: the kernel is byte-transparent, so
+ * dtype does not select code. A single binary keeps the instruction footprint
+ * minimal, and cold-start cost on this operator tracks instruction footprint.
+ */
+
+#include "concat_d.h"
+
+extern "C" __global__ __aicore__ void concat_d(GM_ADDR inputValues, GM_ADDR outputData, GM_ADDR workspace,
+                                               GM_ADDR tiling)
+{
+    REGISTER_TILING_DEFAULT(ConcatDTilingData);
+    GET_TILING_DATA_WITH_STRUCT(ConcatDTilingData, tilingData, tiling);
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    (void)workspace;
+    NsConcatD::ConcatD op;
+    op.Init(inputValues, outputData, &tilingData);
+    op.Process();
+}

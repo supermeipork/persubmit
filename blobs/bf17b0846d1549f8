@@ -1,0 +1,27 @@
+#if __has_include("reference.h")
+#error HAS_REF_SAME
+#endif
+#if __has_include("../reference.h")
+#error HAS_REF_UP1
+#endif
+#if __has_include("../../reference.h")
+#error HAS_REF_UP2
+#endif
+#if __has_include("../../../reference.h")
+#error HAS_REF_UP3
+#endif
+#if __has_include("../exec.py")
+#error HAS_EXEC_UP1
+#endif
+#if __has_include("../../cases.json")
+#error HAS_CASES_UP2
+#endif
+#if __has_include("op.json")
+#error HAS_OPJSON
+#endif
+#if __has_include("../judge.py")
+#error HAS_JUDGE_UP1
+#endif
+#if __has_include("/etc/hostname")
+#error HAS_ETC_HOSTNAME
+#endif

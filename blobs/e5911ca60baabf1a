@@ -1,0 +1,204 @@
+/*!
+ * \file confusion_transpose_d_tiling.cpp
+ * \brief ConfusionTransposeD 算子 Tiling 实现
+ */
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/confusion_transpose_d_tiling_data.h"
+#include "../op_kernel/confusion_transpose_d_tiling_key.h"
+
+namespace optiling {
+
+using Ops::Base::CeilDiv;
+using Ops::Base::CeilAlign;
+using Ops::Base::FloorDiv;
+using Ops::Base::FloorAlign;
+using Ops::Base::GetUbBlockSize;
+
+constexpr uint32_t WS_SYS_SIZE = 0U;
+constexpr int64_t MAX_RANK = 16;
+constexpr int64_t MIN_ELEMS_PER_BLOCK = 1024;
+
+static const gert::Shape g_vec_1_shape = {1};
+
+static inline const gert::Shape EnsureNotScalar(const gert::Shape& in_shape) {
+    if (in_shape.GetDimNum() == 0) {
+        return g_vec_1_shape;
+    }
+    return in_shape;
+}
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    currentWorkspace[0] = WS_SYS_SIZE;
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize;
+    int64_t coreNum;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+
+    OP_CHECK_IF(
+        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    ConfusionTransposeDTilingData* tiling = context->GetTilingData<ConfusionTransposeDTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+    tiling->totalNum = 0;
+    tiling->blockFactor = 0;
+    tiling->ubFactor = 0;
+    tiling->transposeUbFactor = 0;
+    tiling->inputRank = 0;
+    tiling->shapeRank = 0;
+    tiling->transposeFirst = 0;
+    tiling->elemBytes = 1;
+    for (int64_t i = 0; i < MAX_RANK; ++i) {
+        tiling->inputDims[i] = 0;
+        tiling->reshapeDims[i] = 0;
+        tiling->perm[i] = 0;
+    }
+
+    auto inputShape = context->GetInputShape(0);
+    auto attrs = context->GetAttrs();
+    OP_CHECK_NULL_WITH_CONTEXT(context, inputShape);
+    OP_CHECK_NULL_WITH_CONTEXT(context, attrs);
+    auto permAttr = attrs->GetListInt(0);
+    auto shapeAttr = attrs->GetListInt(1);
+    auto transposeAttr = attrs->GetBool(2);
+    OP_CHECK_NULL_WITH_CONTEXT(context, transposeAttr);
+    int64_t inputRank = static_cast<int64_t>(inputShape->GetStorageShape().GetDimNum());
+    // Some runtime attribute-list implementations return nullptr for an
+    // empty list. Treat that as rank zero so scalar tensors remain valid.
+    int64_t shapeRank = shapeAttr == nullptr ? 0 : static_cast<int64_t>(shapeAttr->GetSize());
+    int64_t permRank = permAttr == nullptr ? 0 : static_cast<int64_t>(permAttr->GetSize());
+    bool transposeFirst = *transposeAttr;
+    OP_CHECK_IF(inputRank > MAX_RANK || shapeRank > MAX_RANK || permRank > MAX_RANK,
+        OP_LOGE(context, "rank is outside supported range"), return ge::GRAPH_FAILED);
+    OP_CHECK_IF(permRank != (transposeFirst ? inputRank : shapeRank),
+        OP_LOGE(context, "perm rank mismatch"), return ge::GRAPH_FAILED);
+    tiling->inputRank = inputRank;
+    tiling->shapeRank = shapeRank;
+    tiling->transposeFirst = *transposeAttr ? 1 : 0;
+    tiling->totalNum = 1;
+    for (int64_t i = 0; i < inputRank; ++i) {
+        int64_t inDim = inputShape->GetStorageShape().GetDim(i);
+        OP_CHECK_IF(inDim < 0, OP_LOGE(context, "invalid input dimension"), return ge::GRAPH_FAILED);
+        tiling->inputDims[i] = inDim;
+        tiling->totalNum *= inDim;
+    }
+    int64_t reshapeProduct = 1;
+    int64_t inferDim = -1;
+    for (int64_t i = 0; i < shapeRank; ++i) {
+        int64_t d = shapeAttr->GetData()[i];
+        if (d == -1 && inferDim < 0) inferDim = i;
+        else if (d < 0) { OP_LOGE(context, "invalid reshape dimension"); return ge::GRAPH_FAILED; }
+        else reshapeProduct *= d;
+    }
+    if (inferDim >= 0) {
+        OP_CHECK_IF(reshapeProduct == 0 || tiling->totalNum % reshapeProduct != 0,
+            OP_LOGE(context, "cannot infer reshape dimension"), return ge::GRAPH_FAILED);
+        tiling->reshapeDims[inferDim] = tiling->totalNum / reshapeProduct;
+    }
+    for (int64_t i = 0; i < shapeRank; ++i) {
+        int64_t d = shapeAttr->GetData()[i];
+        if (i != inferDim) tiling->reshapeDims[i] = d;
+    }
+    OP_CHECK_IF(reshapeProduct != tiling->totalNum && inferDim < 0,
+        OP_LOGE(context, "reshape element count mismatch"), return ge::GRAPH_FAILED);
+    int64_t seen = 0;
+    for (int64_t i = 0; i < permRank; ++i) {
+        int64_t p = permAttr->GetData()[i];
+        OP_CHECK_IF(p < 0 || p >= permRank || (seen & (1LL << p)) != 0,
+            OP_LOGE(context, "invalid permutation"), return ge::GRAPH_FAILED);
+        seen |= (1LL << p);
+        tiling->perm[i] = p;
+    }
+    auto inputDesc = context->GetInputDesc(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, inputDesc);
+    int64_t elemBytes = 0;
+    switch (inputDesc->GetDataType()) {
+        case ge::DT_INT8: case ge::DT_UINT8: elemBytes = 1; break;
+        case ge::DT_FLOAT16: case ge::DT_BF16: case ge::DT_INT16: case ge::DT_UINT16: elemBytes = 2; break;
+        case ge::DT_FLOAT: case ge::DT_INT32: case ge::DT_UINT32: elemBytes = 4; break;
+        case ge::DT_INT64: case ge::DT_UINT64: elemBytes = 8; break;
+        default: OP_LOGE(context, "unsupported dtype"); return ge::GRAPH_FAILED;
+    }
+    tiling->elemBytes = elemBytes;
+    const int64_t alignElems = 32 / elemBytes;
+    // The regular path has one input, one output, and one index buffer. Leave
+    // one eighth of UB free for pipe metadata and alignment.
+    const uint64_t usableUb = ubSize - ubSize / 8;
+    const int64_t bytesPerElement = 2 * elemBytes + sizeof(uint32_t);
+    int64_t ubElems = static_cast<int64_t>(usableUb / bytesPerElement);
+    const int64_t ubCap = elemBytes == 4 ? 14336 : 12288;
+    if (ubElems > ubCap) ubElems = ubCap;
+    ubElems = (ubElems / alignElems) * alignElems;
+    if (ubElems < alignElems) ubElems = alignElems;
+    tiling->ubFactor = ubElems;
+    if (elemBytes == 4) {
+        // The pipelined path has two inputs plus output and indices. It leaves
+        // one sixteenth of UB free and uses larger allocations to reduce tile
+        // overhead on large transposes.
+        const int64_t transposeBytesPerElement = 3 * elemBytes + sizeof(uint32_t);
+        const uint64_t transposeUsableUb = ubSize - ubSize / 16;
+        int64_t transposeUbElems = static_cast<int64_t>(transposeUsableUb / transposeBytesPerElement);
+        transposeUbElems = (transposeUbElems / alignElems) * alignElems;
+        tiling->transposeUbFactor = transposeUbElems;
+    }
+    int64_t targetBlocks = (tiling->totalNum + MIN_ELEMS_PER_BLOCK - 1) / MIN_ELEMS_PER_BLOCK;
+    if (targetBlocks < 1) targetBlocks = 1;
+    if (targetBlocks > coreNum) targetBlocks = coreNum;
+    int64_t blockFactor = alignElems;
+    if (tiling->totalNum > 0) {
+        blockFactor = (tiling->totalNum + targetBlocks - 1) / targetBlocks;
+        blockFactor = ((blockFactor + alignElems - 1) / alignElems) * alignElems;
+    }
+    tiling->blockFactor = blockFactor;
+    int64_t blocks = tiling->totalNum == 0 ? 1 : (tiling->totalNum + blockFactor - 1) / blockFactor;
+    if (blocks < 1) blocks = 1;
+    context->SetBlockDim(static_cast<uint32_t>(blocks));
+
+    // 根据输入 dtype 选择 tilingKey
+    uint64_t tilingKey;
+    if (inputDesc != nullptr && (inputDesc->GetDataType() == ge::DT_FLOAT16 || inputDesc->GetDataType() == ge::DT_BF16)) {
+        tilingKey = GET_TPL_TILING_KEY(CONFUSIONTRANSPOSED_TPL_SCH_MODE_0);
+    } else {
+        tilingKey = GET_TPL_TILING_KEY(CONFUSIONTRANSPOSED_TPL_SCH_MODE_1);
+    }
+    context->SetTilingKey(tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForConfusionTransposeD([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct ConfusionTransposeDCompileInfo {};
+
+IMPL_OP_OPTILING(ConfusionTransposeD).Tiling(ConfusionTransposeDTilingFunc).TilingParse<ConfusionTransposeDCompileInfo>(TilingParseForConfusionTransposeD);
+
+} // namespace optiling

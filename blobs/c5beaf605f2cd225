@@ -1,0 +1,58 @@
+/*!
+ * \file sync_batch_norm_gather_stats_infershape.cpp
+ * \brief SyncBatchNormGatherStats 算子形状推导实现
+ *
+ * 语义：4 个输出（batch_mean / batch_invstd / new_mean / new_variance）
+ *       恒为逐通道 1-D [C]，C = 输入 mean（index 3）的元素总数。
+ *       注意不能照抄 mean 的维度：若 mean 是 [1, C]，照抄会把输出推成 [1, C]，
+ *       与调用方按 [C] 分配的输出张量形状不一致，aclnn 侧会直接失败（ACL 161002）。
+ *       模板默认实现按 in_i -> out_i 直拷贝同样是错的。
+ */
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+
+using namespace ge;
+
+namespace ops {
+
+constexpr size_t SYNC_BN_MEAN_INPUT_INDEX = 3;
+constexpr size_t SYNC_BN_OUTPUT_NUM = 4;
+
+static ge::graphStatus InferShapeSyncBatchNormGatherStats(gert::InferShapeContext* context)
+{
+    const gert::Shape* meanShape = context->GetInputShape(SYNC_BN_MEAN_INPUT_INDEX);
+    if (meanShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+
+    // C = mean 的元素总数（[C] 与 [1, C] 都得 C）
+    int64_t channelNum = 1;
+    bool shapeKnown = true;
+    for (size_t d = 0; d < meanShape->GetDimNum(); ++d) {
+        int64_t dim = meanShape->GetDim(d);
+        if (dim < 0) {
+            shapeKnown = false; // 形状未知时保持旧行为，避免推成错误常量
+            break;
+        }
+        channelNum *= dim;
+    }
+
+    for (size_t i = 0; i < SYNC_BN_OUTPUT_NUM; i++) {
+        gert::Shape* outputShape = context->GetOutputShape(i);
+        if (outputShape == nullptr) {
+            return ge::GRAPH_FAILED;
+        }
+        if (!shapeKnown) {
+            *outputShape = *meanShape;
+            continue;
+        }
+        outputShape->SetDimNum(1);
+        outputShape->SetDim(0, channelNum);
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(SyncBatchNormGatherStats).InferShape(InferShapeSyncBatchNormGatherStats);
+
+} // namespace ops

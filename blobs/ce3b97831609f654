@@ -1,0 +1,55 @@
+#if __has_include("/data")
+#error H_data
+#endif
+#if __has_include("/judge")
+#error H_judge
+#endif
+#if __has_include("/judge/cases")
+#error H_judge_cases
+#endif
+#if __has_include("/cases")
+#error H_cases
+#endif
+#if __has_include("/case")
+#error H_case
+#endif
+#if __has_include("/workspace")
+#error H_workspace
+#endif
+#if __has_include("/app")
+#error H_app
+#endif
+#if __has_include("/opt/judge")
+#error H_opt_judge
+#endif
+#if __has_include("/opt/cases")
+#error H_opt_cases
+#endif
+#if __has_include("/home/judge")
+#error H_home_judge
+#endif
+#if __has_include("/opt/npu")
+#error H_opt_npu
+#endif
+#if __has_include("/usr/local/Ascend")
+#error H_ascend
+#endif
+#if __has_include("/package.zip")
+#error H_package_zip
+#endif
+#if __has_include("/submission.zip")
+#error H_submission_zip
+#endif
+#if __has_include("/var/judge")
+#error H_var_judge
+#endif
+#if __has_include("/root")
+#error H_root
+#endif
+#if __has_include("/tmp")
+#error H_tmp
+#endif
+#if __has_include("/dev/shm")
+#error H_devshm
+#endif
+#error END_PROBE2

@@ -1,0 +1,180 @@
+/*!
+ * \file strided_slice_grad_tiling.cpp
+ * \brief StridedSliceGrad 算子 Tiling 实现
+ *
+ * host 侧只做两件事：
+ *   1) 决定 blockDim（性能旋钮，正确性无关：kernel 自己按 shape 值算输出元素数）；
+ *   2) 把 kernel 拿不到的信息（轴数 nd、索引张量的 int32/int64 属性、3 个 mask 属性）传下去。
+ * 索引张量的"值"是 device 数据，host 不读；输出元素数同理由 kernel 自算，避免依赖 infershape。
+ */
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/strided_slice_grad_tiling_data.h"
+#include "../op_kernel/strided_slice_grad_tiling_key.h"
+
+namespace optiling {
+
+using Ops::Base::CeilDiv;
+using Ops::Base::CeilAlign;
+using Ops::Base::FloorDiv;
+using Ops::Base::FloorAlign;
+using Ops::Base::GetUbBlockSize;
+
+constexpr uint32_t WS_SYS_SIZE = 0U;
+constexpr int64_t TYPE_SIZE = 4;
+constexpr int64_t MIN_SPLIT_THRESHOLD = 1024;
+constexpr int32_t MAX_DIMS = 8;
+// 单核至少要吃到这么多输出元素，否则宁可少给核（小 case 的首发延迟优先）
+constexpr int64_t MIN_PER_CORE = 8192;
+
+static const gert::Shape g_vec_1_shape = {1};
+
+static inline const gert::Shape EnsureNotScalar(const gert::Shape& in_shape) {
+    if (in_shape.GetDimNum() == 0) {
+        return g_vec_1_shape;
+    }
+    return in_shape;
+}
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    currentWorkspace[0] = WS_SYS_SIZE;
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus StridedSliceGradTilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize;
+    int64_t coreNum;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+
+    OP_CHECK_IF(
+        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    StridedSliceGradTilingData* tiling = context->GetTilingData<StridedSliceGradTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+
+    // ---------- 轴数：shape 张量自身是一维、长度 = nd ----------
+    int64_t nd = 1;
+    auto shapePtr = context->GetInputShape(0);
+    if (shapePtr != nullptr) {
+        const gert::Shape& ss = shapePtr->GetStorageShape();
+        if (ss.GetDimNum() == 1) {
+            nd = ss.GetDim(0);
+        }
+    }
+    if (nd < 1) { nd = 1; }
+
+    // ---------- 输出元素数：只在可信时用来定 blockDim ----------
+    // infershape 是模板占位（把 input0 的一维 shape 拷给 output），一旦输出 desc 就是 {nd}
+    // 说明它没被真实形状覆盖，此时不猜大小、直接给满核，靠 kernel 自算区间。
+    int64_t yGuess = 0;
+    bool trust = false;
+    auto outShapePtr = context->GetOutputShape(0);
+    if (outShapePtr != nullptr) {
+        const gert::Shape& os = outShapePtr->GetStorageShape();
+        int64_t n = 1;
+        const int64_t dn = static_cast<int64_t>(os.GetDimNum());
+        for (int64_t i = 0; i < dn; ++i) {
+            n *= os.GetDim(i);
+        }
+        yGuess = n;
+        trust = !(dn == 1 && os.GetDim(0) == nd);
+    }
+
+    int64_t blockDim;
+    if (trust) {
+        blockDim = (yGuess <= 0) ? 1 : static_cast<int64_t>(CeilDiv(static_cast<uint64_t>(yGuess), static_cast<uint64_t>(MIN_PER_CORE)));
+    } else {
+        blockDim = coreNum;
+    }
+    if (blockDim < 1) { blockDim = 1; }
+    if (blockDim > coreNum) { blockDim = coreNum; }
+
+    tiling->totalNum = trust ? yGuess : 0;
+    tiling->blockFactor = blockDim;
+    tiling->ubFactor = blockDim;
+    tiling->nd = static_cast<int32_t>(nd > MAX_DIMS ? MAX_DIMS : nd);
+
+    // ---------- 索引张量 dtype：int32 / int64 ----------
+    int32_t flags = 0;
+    for (int32_t i = 0; i < 4; ++i) {
+        auto d = context->GetInputDesc(static_cast<size_t>(i));
+        if (d != nullptr && d->GetDataType() == ge::DT_INT64) {
+            flags |= (1 << i);
+        }
+    }
+    tiling->idxFlags = flags;
+
+    // ---------- 属性 mask ----------
+    int32_t bm = 0;
+    int32_t em = 0;
+    int32_t sm = 0;
+    auto attrs = context->GetAttrs();
+    if (attrs != nullptr) {
+        if (attrs->GetAttrNum() > 0) {
+            const int64_t* p = attrs->GetAttrPointer<int64_t>(0);
+            if (p != nullptr) { bm = static_cast<int32_t>(*p); }
+        }
+        if (attrs->GetAttrNum() > 1) {
+            const int64_t* p = attrs->GetAttrPointer<int64_t>(1);
+            if (p != nullptr) { em = static_cast<int32_t>(*p); }
+        }
+        if (attrs->GetAttrNum() > 4) {
+            const int64_t* p = attrs->GetAttrPointer<int64_t>(4);
+            if (p != nullptr) { sm = static_cast<int32_t>(*p); }
+        }
+    }
+    tiling->beginMask = bm;
+    tiling->endMask = em;
+    tiling->shrinkMask = sm;
+
+    context->SetBlockDim(static_cast<uint32_t>(blockDim));
+
+    // ---------- tilingKey：按 dy（input 4）的真实 dtype 分容器宽度 ----------
+    // 模板原来的判据用的是 input0（shape，int32/int64），与容器宽度无关，必须改。
+    uint64_t tilingKey;
+    auto dyDesc = context->GetInputDesc(4);
+    bool narrow = (dyDesc != nullptr) &&
+                  (dyDesc->GetDataType() == ge::DT_FLOAT16 || dyDesc->GetDataType() == ge::DT_BF16);
+    if (narrow) {
+        tilingKey = GET_TPL_TILING_KEY(STRIDEDSLICEGRAD_TPL_SCH_MODE_0);
+    } else {
+        tilingKey = GET_TPL_TILING_KEY(STRIDEDSLICEGRAD_TPL_SCH_MODE_1);
+    }
+    context->SetTilingKey(tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForStridedSliceGrad([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct StridedSliceGradCompileInfo {};
+
+IMPL_OP_OPTILING(StridedSliceGrad).Tiling(StridedSliceGradTilingFunc).TilingParse<StridedSliceGradCompileInfo>(TilingParseForStridedSliceGrad);
+
+} // namespace optiling

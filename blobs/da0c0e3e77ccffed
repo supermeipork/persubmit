@@ -1,0 +1,856 @@
+/*!
+ * \file pad_v3_grad.h
+ * \brief PadV3Grad Ascend C kernel
+ *
+ * 语义：x 是 PadV3 前向的输出梯度（形状为 pad 之后的形状），y 是原始输入的梯度。
+ *       对每个输出位置 i，y[i] = sum_{j : map(j)=i} x[j]。
+ *       该关系对每个维度可分离，因此可以按行（最后一维）做 gather 累加。
+ *
+ * 两条路径：
+ *   - fast   : 标准 pad（reflect 的 pad < n，symmetric/circular 的 pad <= n），
+ *              按输出行向量化，读一遍输入、写一遍输出。
+ *   - generic: 任意 pad（支持 pad >= n 的周期折叠），逐元素标量 gather，保证正确性。
+ *
+ * 注意：Ascend C 不允许 aicore 函数递归，所有候选枚举都使用迭代“里程表”。
+ */
+
+#ifndef PADV3GRAD_H
+#define PADV3GRAD_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "pad_v3_grad_tiling_data.h"
+
+namespace NsPadV3Grad {
+
+using namespace AscendC;
+
+constexpr uint32_t BUFFER_NUM = 2;
+constexpr uint32_t MAX_DIMS = PAD_V3_GRAD_MAX_DIMS;
+constexpr uint32_t MAX_CAND = 3;
+
+template <typename T>
+class PadV3Grad {
+public:
+    __aicore__ inline PadV3Grad(){};
+
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR paddings, GM_ADDR y, const PadV3GradTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    template <uint32_t MODE>
+    __aicore__ inline void ProcessMode();
+    template <uint32_t MODE>
+    __aicore__ inline void ProcessFast();
+    template <uint32_t MODE>
+    __aicore__ inline void ProcessGeneric();
+
+    __aicore__ inline void DecodeOutRow(uint64_t row);
+    __aicore__ inline void DecodeOutElement(uint64_t idx);
+
+    // fast path
+    __aicore__ inline void PrepareOuterCandidates();
+    __aicore__ inline int64_t GetCandidate(uint32_t d, int64_t i) const;
+    __aicore__ inline void EnumerateOuter();
+    __aicore__ inline void AccumulateRow(uint64_t base);
+    __aicore__ inline void AccumulateFromFloat(const LocalTensor<float>& src);
+    __aicore__ inline void GenerateIndices();
+    __aicore__ inline void ProcessTile(uint64_t row, uint64_t nRows, uint64_t nc, uint64_t h);
+
+    // generic path
+    __aicore__ inline void PreparePreimages(uint32_t d);
+    __aicore__ inline bool AdvancePreimage(uint32_t d);
+    __aicore__ inline float SumPreimages();
+
+    __aicore__ inline int64_t MinI64(int64_t a, int64_t b) const { return a < b ? a : b; }
+    __aicore__ inline int64_t MaxI64(int64_t a, int64_t b) const { return a > b ? a : b; }
+    __aicore__ inline uint64_t MinU64(uint64_t a, uint64_t b) const { return a < b ? a : b; }
+
+private:
+    TPipe pipe_;
+    TQue<QuePosition::VECIN, BUFFER_NUM> inputQue_;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outputQue_;
+    TQue<QuePosition::VECIN, BUFFER_NUM> tileInQue_;
+    TQue<QuePosition::VECIN, BUFFER_NUM> tileFullQue_;
+    TQue<QuePosition::VECOUT, 1> tileOutQue_;
+    TBuf<TPosition::VECCALC> inputFloatBuf_;
+    TBuf<TPosition::VECCALC> accBuf_;
+    TBuf<TPosition::VECCALC> midBuf_;
+    TBuf<TPosition::VECCALC> segBuf_;
+    TBuf<TPosition::VECCALC> idxBuf_;
+    TBuf<TPosition::VECCALC> midIdxBuf_;
+    TBuf<TPosition::VECCALC> idxLBuf_;
+    TBuf<TPosition::VECCALC> idxRBuf_;
+    TBuf<TPosition::VECCALC> tapLBuf_;
+    TBuf<TPosition::VECCALC> tapRBuf_;
+    TBuf<TPosition::VECCALC> tileFloatBuf_;
+    TBuf<TPosition::VECCALC> tileFullFloatBuf_;
+
+    GlobalTensor<T> inputGM_;
+    GlobalTensor<T> outputGM_;
+
+    // tiling
+    uint32_t dimNum_ = 0;
+    uint32_t mode_ = PAD_V3_GRAD_MODE_REFLECT;
+    uint32_t useGeneric_ = 0;
+    uint64_t outRowNum_ = 0;
+    uint64_t rowsPerCore_ = 0;
+    uint64_t outW_ = 0;
+    uint64_t inW_ = 0;
+    uint64_t outTotal_ = 0;
+    uint64_t maxSeg_ = 0;
+    uint64_t tileH_ = 0;
+    uint64_t planeOut_ = 0;
+    uint64_t planeIn_ = 0;
+    uint64_t interiorStart_ = 0;
+    uint64_t interiorEnd_ = 0;
+    uint64_t vecTaps_ = 0;
+    uint64_t zeroSlot_ = 0;
+    uint64_t rJalign_ = 0;
+    uint64_t inShape_[MAX_DIMS] = {0};
+    uint64_t outShape_[MAX_DIMS] = {0};
+    uint64_t inStride_[MAX_DIMS] = {0};
+    uint64_t outStride_[MAX_DIMS] = {0};
+    int64_t leftPad_[MAX_DIMS] = {0};
+    int64_t rightPad_[MAX_DIMS] = {0};
+
+    // runtime
+    uint64_t rowStart_ = 0;
+    uint64_t rowEnd_ = 0;
+    int64_t outIdx_[MAX_DIMS] = {0};
+
+    // last-dim segments
+    bool hasLeft_ = false;
+    bool hasRight_ = false;
+    uint64_t idxStride_ = 0;
+
+    // fast path odometer
+    int64_t candCnt_[MAX_DIMS] = {0};
+    int64_t candVal_[MAX_DIMS][MAX_CAND] = {{0}};
+    int64_t candStart_[MAX_DIMS] = {0};
+    int64_t candEnd_[MAX_DIMS] = {0};
+    uint8_t candIsRange_[MAX_DIMS] = {0};
+    int64_t odom_[MAX_DIMS] = {0};
+
+    // generic path preimage sequences (per dim, at most 2 arithmetic sequences)
+    int64_t seqCnt_[MAX_DIMS] = {0};
+    int64_t seqStart_[MAX_DIMS][2] = {{0}};
+    int64_t seqStep_[MAX_DIMS][2] = {{0}};
+    int64_t seqEnd_[MAX_DIMS][2] = {{0}};
+    int64_t seqIdx_[MAX_DIMS] = {0};
+    int64_t seqCur_[MAX_DIMS] = {0};
+};
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::Init(GM_ADDR x, GM_ADDR paddings, GM_ADDR y,
+                                          const PadV3GradTilingData* tilingData)
+{
+    dimNum_ = tilingData->dimNum;
+    mode_ = tilingData->mode;
+    useGeneric_ = tilingData->useGeneric;
+    outRowNum_ = tilingData->outRowNum;
+    rowsPerCore_ = tilingData->rowsPerCore;
+    outW_ = tilingData->outW;
+    inW_ = tilingData->inW;
+    outTotal_ = tilingData->outTotal;
+    maxSeg_ = tilingData->maxSeg;
+    tileH_ = tilingData->tileH;
+    planeOut_ = tilingData->planeOut;
+    planeIn_ = tilingData->planeIn;
+    interiorStart_ = tilingData->interiorStart;
+    interiorEnd_ = tilingData->interiorEnd;
+    vecTaps_ = tilingData->vecTaps;
+    for (uint32_t i = 0; i < MAX_DIMS; ++i) {
+        inShape_[i] = tilingData->inShape[i];
+        outShape_[i] = tilingData->outShape[i];
+        inStride_[i] = tilingData->inStride[i];
+        outStride_[i] = tilingData->outStride[i];
+        leftPad_[i] = tilingData->leftPad[i];
+        rightPad_[i] = tilingData->rightPad[i];
+    }
+
+    inputGM_.SetGlobalBuffer((__gm__ T*)x);
+    outputGM_.SetGlobalBuffer((__gm__ T*)y);
+
+    uint64_t blockIdx = GetBlockIdx();
+    rowStart_ = blockIdx * rowsPerCore_;
+    if (rowStart_ > outRowNum_) {
+        rowStart_ = outRowNum_;
+    }
+    rowEnd_ = MinU64(rowStart_ + rowsPerCore_, outRowNum_);
+
+    if (useGeneric_ == 0) {
+        pipe_.InitBuffer(inputQue_, BUFFER_NUM, (inW_ + 1) * sizeof(T));
+        pipe_.InitBuffer(outputQue_, BUFFER_NUM, outW_ * sizeof(T));
+        pipe_.InitBuffer(inputFloatBuf_, (inW_ + 1) * sizeof(float));
+        pipe_.InitBuffer(accBuf_, outW_ * sizeof(float));
+        pipe_.InitBuffer(midBuf_, outW_ * sizeof(float));
+        pipe_.InitBuffer(segBuf_, outW_ * sizeof(float));
+        idxStride_ = (outW_ + 7) / 8 * 8;
+        pipe_.InitBuffer(idxBuf_, 3 * idxStride_ * sizeof(uint32_t));
+        LocalTensor<float> inF = inputFloatBuf_.Get<float>();
+        Duplicate(inF, 0.0f, static_cast<uint32_t>(inW_ + 1));
+        GenerateIndices();
+        if (tileH_ > 0) {
+            const uint64_t st = (outW_ + 7) / 8 * 8;
+            pipe_.InitBuffer(tileFullQue_, 1, tileH_ * inW_ * sizeof(T));
+            pipe_.InitBuffer(tileOutQue_, 1, tileH_ * st * sizeof(T));
+            pipe_.InitBuffer(tileFullFloatBuf_, (tileH_ * inW_ + 8) * sizeof(float));
+            pipe_.InitBuffer(tileFloatBuf_, tileH_ * st * sizeof(float));
+            pipe_.InitBuffer(midIdxBuf_, outW_ * sizeof(uint32_t));
+            LocalTensor<uint32_t> midIdx = midIdxBuf_.Get<uint32_t>();
+            const uint64_t lW = static_cast<uint64_t>(leftPad_[dimNum_ - 1]);
+            for (uint64_t j = 0; j < outW_; ++j) {
+                midIdx.SetValue(static_cast<uint32_t>(j), static_cast<uint32_t>((lW + j) * sizeof(float)));
+            }
+            // zero slot at end of full tile (persists; tile loads never touch it)
+            zeroSlot_ = tileH_ * inW_ * sizeof(float);
+            LocalTensor<float> fullZ = tileFullFloatBuf_.Get<float>();
+            Duplicate(fullZ[static_cast<int64_t>(tileH_ * inW_)], 0.0f, 8);
+            if (vecTaps_ != 0) {
+                const uint64_t rW = static_cast<uint64_t>(rightPad_[dimNum_ - 1]);
+                const uint64_t rJ = (outW_ - 1 >= rW) ? (outW_ - 1 - rW) : 0;
+                rJalign_ = (rJ / 8) * 8;
+                pipe_.InitBuffer(idxLBuf_, tileH_ * 8 * sizeof(uint32_t));
+                pipe_.InitBuffer(idxRBuf_, tileH_ * 8 * sizeof(uint32_t));
+                pipe_.InitBuffer(tapLBuf_, tileH_ * 8 * sizeof(float));
+                pipe_.InitBuffer(tapRBuf_, tileH_ * 8 * sizeof(float));
+                LocalTensor<uint32_t> iL = idxLBuf_.Get<uint32_t>();
+                LocalTensor<uint32_t> iR = idxRBuf_.Get<uint32_t>();
+                const int64_t outWs = static_cast<int64_t>(outW_);
+                const int64_t lWs = static_cast<int64_t>(lW);
+                const int64_t rWs = static_cast<int64_t>(rW);
+                for (uint64_t r = 0; r < tileH_; ++r) {
+                    const uint64_t rb = r * inW_ * sizeof(float);
+                    for (uint64_t k = 0; k < 8; ++k) {
+                        // left window: destination j = k
+                        int64_t srcL = -1;
+                        const int64_t jl = static_cast<int64_t>(k);
+                        if (mode_ == PAD_V3_GRAD_MODE_REFLECT) {
+                            if (jl >= 1 && jl <= MinI64(lWs, outWs - 1)) {
+                                srcL = lWs - jl;
+                            }
+                        } else if (mode_ == PAD_V3_GRAD_MODE_SYMMETRIC) {
+                            if (jl <= MinI64(lWs, outWs) - 1) {
+                                srcL = lWs - 1 - jl;
+                            }
+                        } else if (mode_ == PAD_V3_GRAD_MODE_CIRCULAR) {
+                            if (jl >= MaxI64(0, outWs - lWs) && jl <= outWs - 1) {
+                                srcL = jl + lWs - outWs;
+                            } else if (jl <= MinI64(rWs, outWs) - 1) {
+                                srcL = jl + lWs + outWs;
+                            }
+                        }
+                        iL.SetValue(static_cast<uint32_t>(r * 8 + k),
+                                    (srcL < 0) ? static_cast<uint32_t>(zeroSlot_)
+                                               : static_cast<uint32_t>(rb + static_cast<uint64_t>(srcL) * sizeof(float)));
+                        // right window: destination j = rJalign + k
+                        const int64_t jr = static_cast<int64_t>(rJalign_ + k);
+                        int64_t srcR = -1;
+                        if (jr <= outWs - 1) {
+                            if (mode_ == PAD_V3_GRAD_MODE_REFLECT) {
+                                if (jr >= MaxI64(0, outWs - 1 - rWs) && jr <= outWs - 2) {
+                                    srcR = 2 * outWs + lWs - 2 - jr;
+                                }
+                            } else if (mode_ == PAD_V3_GRAD_MODE_SYMMETRIC) {
+                                if (jr >= MaxI64(0, outWs - rWs)) {
+                                    srcR = 2 * outWs + lWs - 1 - jr;
+                                }
+                            } else if (mode_ == PAD_V3_GRAD_MODE_CIRCULAR) {
+                                if (jr >= MaxI64(0, outWs - lWs)) {
+                                    srcR = jr + lWs - outWs;
+                                }
+                            }
+                        }
+                        iR.SetValue(static_cast<uint32_t>(r * 8 + k),
+                                    (srcR < 0) ? static_cast<uint32_t>(zeroSlot_)
+                                               : static_cast<uint32_t>(rb + static_cast<uint64_t>(srcR) * sizeof(float)));
+                    }
+                }
+            }
+            PipeBarrier<PIPE_ALL>();
+        }
+    }
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::GenerateIndices()
+{
+    LocalTensor<uint32_t> idx = idxBuf_.Get<uint32_t>();
+    const int64_t outW = static_cast<int64_t>(outW_);
+    const int64_t inWv = static_cast<int64_t>(inW_);
+    const uint32_t eb = static_cast<uint32_t>(sizeof(float));
+    const uint32_t zeroIdx = static_cast<uint32_t>(inWv) * eb;
+    const int64_t st = static_cast<int64_t>(idxStride_);
+    for (int64_t j = 0; j < outW; ++j) {
+        idx.SetValue(static_cast<uint32_t>(j), static_cast<uint32_t>(j) * eb);
+        idx.SetValue(static_cast<uint32_t>(st + j), zeroIdx);
+        idx.SetValue(static_cast<uint32_t>(2 * st + j), zeroIdx);
+    }
+    hasLeft_ = false;
+    hasRight_ = false;
+    const int64_t leftW = leftPad_[dimNum_ - 1];
+    const int64_t rightW = rightPad_[dimNum_ - 1];
+    if (mode_ == PAD_V3_GRAD_MODE_REFLECT) {
+        for (int64_t j = 1; j <= MinI64(leftW, outW - 1); ++j) {
+            idx.SetValue(static_cast<uint32_t>(st + j),
+                         static_cast<uint32_t>(leftW - j) * eb);
+            hasLeft_ = true;
+        }
+        for (int64_t j = MaxI64(0, outW - 1 - rightW); j <= outW - 2; ++j) {
+            idx.SetValue(static_cast<uint32_t>(2 * st + j),
+                         static_cast<uint32_t>(2 * outW - j + leftW - 2) * eb);
+            hasRight_ = true;
+        }
+    } else if (mode_ == PAD_V3_GRAD_MODE_SYMMETRIC) {
+        for (int64_t j = 0; j <= MinI64(leftW, outW) - 1; ++j) {
+            idx.SetValue(static_cast<uint32_t>(st + j),
+                         static_cast<uint32_t>(leftW - 1 - j) * eb);
+            hasLeft_ = true;
+        }
+        for (int64_t j = MaxI64(0, outW - rightW); j <= outW - 1; ++j) {
+            idx.SetValue(static_cast<uint32_t>(2 * st + j),
+                         static_cast<uint32_t>(2 * outW - j + leftW - 1) * eb);
+            hasRight_ = true;
+        }
+    } else if (mode_ == PAD_V3_GRAD_MODE_CIRCULAR) {
+        for (int64_t j = MaxI64(0, outW - leftW); j <= outW - 1; ++j) {
+            idx.SetValue(static_cast<uint32_t>(st + j),
+                         static_cast<uint32_t>(j + leftW - outW) * eb);
+            hasLeft_ = true;
+        }
+        for (int64_t j = 0; j <= MinI64(rightW, outW) - 1; ++j) {
+            idx.SetValue(static_cast<uint32_t>(2 * st + j),
+                         static_cast<uint32_t>(j + leftW + outW) * eb);
+            hasRight_ = true;
+        }
+    }
+    if (hasLeft_ || hasRight_) {
+        PipeBarrier<PIPE_ALL>();
+    }
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::DecodeOutRow(uint64_t row)
+{
+    uint64_t rem = row;
+    for (uint32_t d = 0; d + 1 < dimNum_; ++d) {
+        uint64_t stride = outStride_[d] / outW_;
+        int64_t v = static_cast<int64_t>(rem / stride);
+        outIdx_[d] = v;
+        rem -= static_cast<uint64_t>(v) * stride;
+    }
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::DecodeOutElement(uint64_t idx)
+{
+    uint64_t rem = idx;
+    for (uint32_t d = 0; d < dimNum_; ++d) {
+        uint64_t stride = outStride_[d];
+        int64_t v = static_cast<int64_t>(rem / stride);
+        outIdx_[d] = v;
+        rem -= static_cast<uint64_t>(v) * stride;
+    }
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::PrepareOuterCandidates()
+{
+    for (uint32_t d = 0; d + 1 < dimNum_; ++d) {
+        const int64_t oi = outIdx_[d];
+        const int64_t n = static_cast<int64_t>(outShape_[d]);
+        const int64_t l = leftPad_[d];
+        const int64_t r = rightPad_[d];
+        candIsRange_[d] = 0;
+        candCnt_[d] = 0;
+        if (mode_ == PAD_V3_GRAD_MODE_CONSTANT) {
+            candVal_[d][0] = oi + l;
+            candCnt_[d] = 1;
+        } else if (mode_ == PAD_V3_GRAD_MODE_EDGE) {
+            int64_t s;
+            int64_t e;
+            if (oi == 0 && oi == n - 1) {
+                s = 0;
+                e = static_cast<int64_t>(inShape_[d]) - 1;
+            } else if (oi == 0) {
+                s = 0;
+                e = l;
+            } else if (oi == n - 1) {
+                s = oi + l;
+                e = s + r;
+            } else {
+                s = oi + l;
+                e = s;
+            }
+            candIsRange_[d] = 1;
+            candStart_[d] = s;
+            candEnd_[d] = e;
+            candCnt_[d] = e - s + 1;
+        } else {
+            int64_t cnt = 0;
+            candVal_[d][cnt++] = oi + l;
+            if (mode_ == PAD_V3_GRAD_MODE_REFLECT) {
+                if (oi > 0 && oi - 1 < l) {
+                    candVal_[d][cnt++] = l - oi;
+                }
+                if (n - oi - 1 > 0 && n - oi - 1 <= r) {
+                    candVal_[d][cnt++] = 2 * n - oi + l - 2;
+                }
+            } else if (mode_ == PAD_V3_GRAD_MODE_SYMMETRIC) {
+                if (oi < l) {
+                    candVal_[d][cnt++] = l - oi - 1;
+                }
+                if (n - oi <= r) {
+                    candVal_[d][cnt++] = 2 * n - oi + l - 1;
+                }
+            } else if (mode_ == PAD_V3_GRAD_MODE_CIRCULAR) {
+                if (oi >= n - l) {
+                    candVal_[d][cnt++] = oi + l - n;
+                }
+                if (oi < r) {
+                    candVal_[d][cnt++] = oi + l + n;
+                }
+            }
+            candCnt_[d] = cnt;
+        }
+    }
+}
+
+template <typename T>
+__aicore__ inline int64_t PadV3Grad<T>::GetCandidate(uint32_t d, int64_t i) const
+{
+    if (candIsRange_[d] != 0) {
+        return candStart_[d] + i;
+    }
+    return candVal_[d][i];
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::EnumerateOuter()
+{
+    const uint32_t outerDims = dimNum_ - 1;
+    for (uint32_t d = 0; d < outerDims; ++d) {
+        odom_[d] = 0;
+    }
+    while (true) {
+        uint64_t base = 0;
+        for (uint32_t d = 0; d < outerDims; ++d) {
+            base += static_cast<uint64_t>(GetCandidate(d, odom_[d])) * inStride_[d];
+        }
+        AccumulateRow(base);
+
+        int32_t d = static_cast<int32_t>(outerDims) - 1;
+        while (d >= 0) {
+            odom_[d]++;
+            if (odom_[d] < candCnt_[d]) {
+                break;
+            }
+            odom_[d] = 0;
+            --d;
+        }
+        if (d < 0) {
+            break;
+        }
+    }
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::AccumulateRow(uint64_t base)
+{
+    LocalTensor<T> inLocal = inputQue_.template AllocTensor<T>();
+    DataCopyExtParams copyParams(1, static_cast<uint32_t>(inW_ * sizeof(T)), 0, 0, 0);
+    DataCopyPadExtParams<T> padParams(false, 0, 0, 0);
+    DataCopyPad(inLocal, inputGM_[base], copyParams, padParams);
+    inputQue_.EnQue(inLocal);
+    inLocal = inputQue_.template DeQue<T>();
+
+    LocalTensor<float> inF = inputFloatBuf_.Get<float>();
+    if constexpr (std::is_same_v<T, float>) {
+        Adds(inF, inLocal, 0.0f, static_cast<uint32_t>(inW_));
+    } else {
+        Cast(inF, inLocal, RoundMode::CAST_NONE, static_cast<uint32_t>(inW_));
+    }
+    AccumulateFromFloat(inF);
+    inputQue_.FreeTensor(inLocal);
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::AccumulateFromFloat(const LocalTensor<float>& src)
+{
+    LocalTensor<float> acc = accBuf_.Get<float>();
+    LocalTensor<float> mid = midBuf_.Get<float>();
+    LocalTensor<uint32_t> idx = idxBuf_.Get<uint32_t>();
+    const uint32_t outW = static_cast<uint32_t>(outW_);
+    const int64_t leftW = leftPad_[dimNum_ - 1];
+    const int64_t rightW = rightPad_[dimNum_ - 1];
+
+    // mid: src[leftW + j]
+    Gather(mid, src, idx, static_cast<uint32_t>(leftW * sizeof(float)), outW);
+    Add(acc, acc, mid, outW);
+
+    if (mode_ == PAD_V3_GRAD_MODE_REFLECT || mode_ == PAD_V3_GRAD_MODE_SYMMETRIC ||
+        mode_ == PAD_V3_GRAD_MODE_CIRCULAR) {
+        LocalTensor<float> seg = segBuf_.Get<float>();
+        if (hasLeft_) {
+            Gather(seg, src, idx[static_cast<int64_t>(idxStride_)], 0, outW);
+            Add(acc, acc, seg, outW);
+        }
+        if (hasRight_) {
+            Gather(seg, src, idx[static_cast<int64_t>(2 * idxStride_)], 0, outW);
+            Add(acc, acc, seg, outW);
+        }
+    } else if (mode_ == PAD_V3_GRAD_MODE_EDGE) {
+        if (leftW > 0) {
+            float s = 0.0f;
+            for (int64_t i = 0; i < leftW; ++i) {
+                s += src.GetValue(static_cast<int32_t>(i));
+            }
+            acc.SetValue(0, acc.GetValue(0) + s);
+        }
+        if (rightW > 0) {
+            float s = 0.0f;
+            int64_t start = leftW + static_cast<int64_t>(outW);
+            for (int64_t i = 0; i < rightW; ++i) {
+                s += src.GetValue(static_cast<int32_t>(start + i));
+            }
+            acc.SetValue(static_cast<int64_t>(outW) - 1, acc.GetValue(static_cast<int64_t>(outW) - 1) + s);
+            PipeBarrier<PIPE_ALL>();
+        }
+    }
+}
+
+template <typename T>
+template <uint32_t MODE>
+__aicore__ inline void PadV3Grad<T>::ProcessFast()
+{
+    LocalTensor<float> acc = accBuf_.Get<float>();
+    const uint32_t outW = static_cast<uint32_t>(outW_);
+    uint64_t row = rowStart_;
+    while (row < rowEnd_) {
+        if (tileH_ > 0) {
+            const uint64_t h = row % planeOut_;
+            const uint64_t nc = row / planeOut_;
+            if (h >= interiorStart_ && h < interiorEnd_) {
+                uint64_t nRows = MinU64(tileH_, interiorEnd_ - h);
+                nRows = MinU64(nRows, planeOut_ - h);
+                nRows = MinU64(nRows, rowEnd_ - row);
+                ProcessTile(row, nRows, nc, h);
+                row += nRows;
+                continue;
+            }
+        }
+        DecodeOutRow(row);
+        Duplicate(acc, 0.0f, outW);
+        if (dimNum_ == 1) {
+            AccumulateRow(0);
+        } else {
+            PrepareOuterCandidates();
+            EnumerateOuter();
+        }
+        LocalTensor<T> outLocal = outputQue_.template AllocTensor<T>();
+        if constexpr (std::is_same_v<T, float>) {
+            Adds(outLocal, acc, 0.0f, outW);
+        } else {
+            Cast(outLocal, acc, RoundMode::CAST_RINT, outW);
+        }
+        outputQue_.EnQue(outLocal);
+        outLocal = outputQue_.template DeQue<T>();
+        DataCopyExtParams copyParams(1, static_cast<uint32_t>(outW * sizeof(T)), 0, 0, 0);
+        DataCopyPad(outputGM_[row * outW_], outLocal, copyParams);
+        outputQue_.FreeTensor(outLocal);
+        ++row;
+    }
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::ProcessTile(uint64_t row, uint64_t nRows, uint64_t nc, uint64_t h)
+{
+    const int64_t leftW = leftPad_[dimNum_ - 1];
+    const int64_t rightW = rightPad_[dimNum_ - 1];
+    const uint64_t outW = outW_;
+    const uint64_t inW = inW_;
+    const uint64_t st = (outW + 7) / 8 * 8;
+    const uint64_t srcRow0 = (nc * planeIn_ + (h + static_cast<uint64_t>(leftPad_[2]))) * inW;
+    DataCopyPadExtParams<T> pp(false, 0, 0, 0);
+
+    // 1) load nRows full input rows contiguously (nRows*inW*sizeof(T) is 32B aligned)
+    LocalTensor<T> fullT = tileFullQue_.template AllocTensor<T>();
+    DataCopyExtParams fc(1, static_cast<uint32_t>(nRows * inW * sizeof(T)), 0, 0, 0);
+    DataCopyPad(fullT, inputGM_[srcRow0], fc, pp);
+    tileFullQue_.EnQue(fullT);
+    fullT = tileFullQue_.template DeQue<T>();
+    LocalTensor<float> fullF = tileFullFloatBuf_.Get<float>();
+    if constexpr (std::is_same_v<T, float>) {
+        Adds(fullF, fullT, 0.0f, static_cast<uint32_t>(nRows * inW));
+    } else {
+        Cast(fullF, fullT, RoundMode::CAST_NONE, static_cast<uint32_t>(nRows * inW));
+    }
+    tileFullQue_.FreeTensor(fullT);
+
+    // 2) one gather per row: mid = full[lW .. lW+outW)
+    LocalTensor<float> tf = tileFloatBuf_.Get<float>();
+    LocalTensor<uint32_t> midIdx = midIdxBuf_.Get<uint32_t>();
+    for (uint64_t r = 0; r < nRows; ++r) {
+        Gather(tf[r * st], fullF[r * inW], midIdx, 0, static_cast<uint32_t>(outW));
+    }
+    PipeBarrier<PIPE_ALL>();
+
+    // 3) fold pad taps
+    if (vecTaps_ != 0) {
+        // vectorized: two 32B-aligned windows per row, values from precomputed gathers
+        LocalTensor<float> tapL = tapLBuf_.Get<float>();
+        LocalTensor<float> tapR = tapRBuf_.Get<float>();
+        Gather(tapL, fullF, idxLBuf_.Get<uint32_t>(), 0, static_cast<uint32_t>(nRows * 8));
+        Gather(tapR, fullF, idxRBuf_.Get<uint32_t>(), 0, static_cast<uint32_t>(nRows * 8));
+        PipeBarrier<PIPE_ALL>();
+        for (uint64_t r = 0; r < nRows; ++r) {
+            Add(tf[r * st], tf[r * st], tapL[r * 8], 8);
+            Add(tf[r * st + rJalign_], tf[r * st + rJalign_], tapR[r * 8], 8);
+        }
+    } else if (mode_ == PAD_V3_GRAD_MODE_EDGE) {
+        {
+            for (uint64_t r = 0; r < nRows; ++r) {
+                const uint64_t srcRow = r * inW;
+                if (leftW > 0) {
+                    float s = 0.0f;
+                    for (int64_t i = 0; i < leftW; ++i) {
+                        s += fullF.GetValue(static_cast<int32_t>(srcRow + static_cast<uint64_t>(i)));
+                    }
+                    tf.SetValue(static_cast<int64_t>(r * st), tf.GetValue(static_cast<int64_t>(r * st)) + s);
+                }
+                if (rightW > 0) {
+                    float s = 0.0f;
+                    const uint64_t stR = srcRow + static_cast<uint64_t>(leftW + static_cast<int64_t>(outW));
+                    for (int64_t i = 0; i < rightW; ++i) {
+                        s += fullF.GetValue(static_cast<int32_t>(stR + static_cast<uint64_t>(i)));
+                    }
+                    tf.SetValue(static_cast<int64_t>(r * st + outW - 1),
+                                tf.GetValue(static_cast<int64_t>(r * st + outW - 1)) + s);
+                }
+            }
+        }
+    } else if (mode_ == PAD_V3_GRAD_MODE_CONSTANT) {
+        // no taps
+    } else {
+        for (uint64_t r = 0; r < nRows; ++r) {
+            const uint64_t srcRow = r * inW;
+            for (int64_t j = 1; j <= MinI64(leftW, static_cast<int64_t>(outW) - 1); ++j) {
+                tf.SetValue(static_cast<int64_t>(r * st + static_cast<uint64_t>(j)),
+                            tf.GetValue(static_cast<int64_t>(r * st + static_cast<uint64_t>(j))) +
+                            fullF.GetValue(static_cast<int32_t>(srcRow + static_cast<uint64_t>(leftW - j))));
+            }
+            for (int64_t j = MaxI64(0, static_cast<int64_t>(outW) - 1 - rightW); j <= static_cast<int64_t>(outW) - 2; ++j) {
+                const int64_t src = 2 * static_cast<int64_t>(outW) + leftW - 2 - j;
+                tf.SetValue(static_cast<int64_t>(r * st + static_cast<uint64_t>(j)),
+                            tf.GetValue(static_cast<int64_t>(r * st + static_cast<uint64_t>(j))) +
+                            fullF.GetValue(static_cast<int32_t>(srcRow + static_cast<uint64_t>(src))));
+            }
+        }
+    }
+    PipeBarrier<PIPE_ALL>();
+
+    // 4) store rows: fill whole tile, one sync pair, per-row async stores
+    LocalTensor<T> outTile = tileOutQue_.template AllocTensor<T>();
+    for (uint64_t r = 0; r < nRows; ++r) {
+        if constexpr (std::is_same_v<T, float>) {
+            Adds(outTile[r * st], tf[r * st], 0.0f, static_cast<uint32_t>(outW));
+        } else {
+            Cast(outTile[r * st], tf[r * st], RoundMode::CAST_RINT, static_cast<uint32_t>(outW));
+        }
+    }
+    tileOutQue_.EnQue(outTile);
+    outTile = tileOutQue_.template DeQue<T>();
+    for (uint64_t r = 0; r < nRows; ++r) {
+        DataCopyExtParams oc(1, static_cast<uint32_t>(outW * sizeof(T)), 0, 0, 0);
+        DataCopyPad(outputGM_[(row + r) * outW_], outTile[r * st], oc);
+    }
+    tileOutQue_.FreeTensor(outTile);
+
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::PreparePreimages(uint32_t d)
+{
+    const int64_t oi = outIdx_[d];
+    const int64_t n = static_cast<int64_t>(outShape_[d]);
+    const int64_t l = leftPad_[d];
+    const int64_t r = rightPad_[d];
+    const int64_t inN = static_cast<int64_t>(inShape_[d]);
+
+    seqCnt_[d] = 1;
+    seqStart_[d][0] = 0;
+    seqStep_[d][0] = 1;
+    seqEnd_[d][0] = -1;
+
+    if (mode_ == PAD_V3_GRAD_MODE_CONSTANT) {
+        seqStart_[d][0] = oi + l;
+        seqEnd_[d][0] = oi + l;
+    } else if (mode_ == PAD_V3_GRAD_MODE_EDGE) {
+        int64_t s;
+        int64_t e;
+        if (oi == 0 && oi == n - 1) {
+            s = 0;
+            e = inN - 1;
+        } else if (oi == 0) {
+            s = 0;
+            e = l;
+        } else if (oi == n - 1) {
+            s = oi + l;
+            e = s + r;
+        } else {
+            s = oi + l;
+            e = s;
+        }
+        seqStart_[d][0] = s;
+        seqEnd_[d][0] = e;
+    } else if (mode_ == PAD_V3_GRAD_MODE_CIRCULAR) {
+        int64_t j0 = (oi + l) % n;
+        seqStart_[d][0] = j0;
+        seqStep_[d][0] = n;
+        seqEnd_[d][0] = j0 + ((inN - 1 - j0) / n) * n;
+    } else {
+        if (n == 1) {
+            seqStart_[d][0] = 0;
+            seqStep_[d][0] = 1;
+            seqEnd_[d][0] = inN - 1;
+        } else {
+            const int64_t P = (mode_ == PAD_V3_GRAD_MODE_REFLECT) ? 2 * (n - 1) : 2 * n;
+            const int64_t lo = -l;
+            const int64_t hi = n + r - 1;
+            int32_t seq = 0;
+            for (int32_t fam = 0; fam < 2; ++fam) {
+                if (mode_ == PAD_V3_GRAD_MODE_REFLECT && fam == 1 && (oi == 0 || oi == n - 1)) {
+                    continue;
+                }
+                int64_t x = 0;
+                if (mode_ == PAD_V3_GRAD_MODE_REFLECT) {
+                    x = (fam == 0) ? oi : -oi;
+                } else {
+                    x = (fam == 0) ? oi : (-oi - 1);
+                }
+                int64_t rem = (x - lo) % P;
+                if (rem < 0) {
+                    rem += P;
+                }
+                int64_t k0 = lo + rem;
+                if (k0 > hi) {
+                    continue;
+                }
+                seqStart_[d][seq] = k0 + l;
+                seqStep_[d][seq] = P;
+                seqEnd_[d][seq] = k0 + ((hi - k0) / P) * P + l;
+                ++seq;
+            }
+            seqCnt_[d] = seq;
+            if (seq == 0) {
+                seqStart_[d][0] = 0;
+                seqEnd_[d][0] = -1;
+            }
+        }
+    }
+    seqIdx_[d] = 0;
+    seqCur_[d] = seqStart_[d][0];
+}
+
+template <typename T>
+__aicore__ inline bool PadV3Grad<T>::AdvancePreimage(uint32_t d)
+{
+    const int64_t si = seqIdx_[d];
+    const int64_t next = seqCur_[d] + seqStep_[d][si];
+    if (next <= seqEnd_[d][si]) {
+        seqCur_[d] = next;
+        return true;
+    }
+    if (si + 1 < seqCnt_[d]) {
+        seqIdx_[d] = si + 1;
+        seqCur_[d] = seqStart_[d][si + 1];
+        return true;
+    }
+    return false;
+}
+
+template <typename T>
+__aicore__ inline float PadV3Grad<T>::SumPreimages()
+{
+    for (uint32_t d = 0; d < dimNum_; ++d) {
+        PreparePreimages(d);
+    }
+    float total = 0.0f;
+    while (true) {
+        uint64_t base = 0;
+        for (uint32_t d = 0; d < dimNum_; ++d) {
+            base += static_cast<uint64_t>(seqCur_[d]) * inStride_[d];
+        }
+        total += static_cast<float>(inputGM_.GetValue(base));
+
+        int32_t d = static_cast<int32_t>(dimNum_) - 1;
+        while (d >= 0) {
+            if (AdvancePreimage(static_cast<uint32_t>(d))) {
+                break;
+            }
+            seqIdx_[d] = 0;
+            seqCur_[d] = seqStart_[d][0];
+            --d;
+        }
+        if (d < 0) {
+            break;
+        }
+    }
+    return total;
+}
+
+template <typename T>
+template <uint32_t MODE>
+__aicore__ inline void PadV3Grad<T>::ProcessGeneric()
+{
+    uint64_t start = rowStart_ * outW_;
+    uint64_t end = rowEnd_ * outW_;
+    if (end > outTotal_) {
+        end = outTotal_;
+    }
+    for (uint64_t idx = start; idx < end; ++idx) {
+        DecodeOutElement(idx);
+        float total = SumPreimages();
+        outputGM_.SetValue(idx, static_cast<T>(total));
+    }
+}
+
+template <typename T>
+template <uint32_t MODE>
+__aicore__ inline void PadV3Grad<T>::ProcessMode()
+{
+    if (useGeneric_ != 0) {
+        ProcessGeneric<MODE>();
+    } else {
+        ProcessFast<MODE>();
+    }
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::Process()
+{
+    switch (mode_) {
+        case PAD_V3_GRAD_MODE_CONSTANT:
+            ProcessMode<PAD_V3_GRAD_MODE_CONSTANT>();
+            break;
+        case PAD_V3_GRAD_MODE_EDGE:
+            ProcessMode<PAD_V3_GRAD_MODE_EDGE>();
+            break;
+        case PAD_V3_GRAD_MODE_REFLECT:
+            ProcessMode<PAD_V3_GRAD_MODE_REFLECT>();
+            break;
+        case PAD_V3_GRAD_MODE_SYMMETRIC:
+            ProcessMode<PAD_V3_GRAD_MODE_SYMMETRIC>();
+            break;
+        case PAD_V3_GRAD_MODE_CIRCULAR:
+            ProcessMode<PAD_V3_GRAD_MODE_CIRCULAR>();
+            break;
+        default:
+            ProcessMode<PAD_V3_GRAD_MODE_REFLECT>();
+            break;
+    }
+}
+
+}  // namespace NsPadV3Grad
+#endif  // PADV3GRAD_H

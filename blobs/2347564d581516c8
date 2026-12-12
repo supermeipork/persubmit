@@ -1,0 +1,30 @@
+/*!
+ * \file confusion_transpose_d.cpp
+ * \brief ConfusionTransposeD 算子 kernel 入口
+ */
+
+#include "confusion_transpose_d.h"
+
+enum class ConfusionTransposeDTilingKey : uint32_t
+{
+    TILING_KEY_CONFUSIONTRANSPOSED_MODE_0 = 0,
+    TILING_KEY_CONFUSIONTRANSPOSED_MODE_1 = 1,
+    TILING_KEY_CONFUSIONTRANSPOSED_MODE_2 = 2,
+};
+
+template <uint32_t schMode>
+__global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+{
+    REGISTER_TILING_DEFAULT(ConfusionTransposeDTilingData);
+    if constexpr (schMode == 2) {
+        GET_TILING_DATA_WITH_STRUCT(ConfusionTransposeDTinyHeader, tinyData, tiling);
+        NsConfusionTransposeD::ConfusionTransposeDTiny op;
+        op.Init(x, y, tiling, &tinyData);
+        op.Process();
+    } else {
+        GET_TILING_DATA_WITH_STRUCT(ConfusionTransposeDTilingData, tilingData, tiling);
+        NsConfusionTransposeD::ConfusionTransposeD op;
+        op.Init(x, y, &tilingData);
+        op.Process();
+    }
+}

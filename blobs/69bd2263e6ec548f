@@ -1,0 +1,92 @@
+/*!
+ * \file ctc_loss_v2.cpp
+ * \brief CtcLossV2 kernel entry
+ *
+ * 16 tiling keys: bits[2:0] = dtype combination, bit[3] = data path
+ * (0 = vector path, 1 = N==1 direct path). Only one path is instantiated per
+ * key, so the executed kernel function is roughly halved.
+ */
+
+#include "ctc_loss_v2.h"
+
+#ifndef CTC_LOSS_V2_ENABLE_PROFILE
+#define CTC_LOSS_V2_ENABLE_PROFILE 0
+#endif
+
+#ifndef CTC_LOSS_V2_ENABLE_AIV_META
+#define CTC_LOSS_V2_ENABLE_AIV_META 1
+#endif
+
+#define CTCLOSSV2_RUN(TARGET_T, INPUT_LEN_T, TARGET_LEN_T, DIRECT)                                \
+    do {                                                                                          \
+        NsCtcLossV2::CtcLossV2<TARGET_T, INPUT_LEN_T, TARGET_LEN_T, DIRECT> op;                   \
+        op.Init(log_probs, targets, input_lengths, target_lengths, neg_log_likelihood, log_alpha, \
+                &tilingData);                                                                     \
+        op.Process();                                                                             \
+    } while (0)
+
+template <uint32_t schMode>
+__global__ __aicore__ void ctc_loss_v2(
+    GM_ADDR log_probs, GM_ADDR targets, GM_ADDR input_lengths, GM_ADDR target_lengths,
+    GM_ADDR neg_log_likelihood, GM_ADDR log_alpha, GM_ADDR workspace, GM_ADDR tiling)
+{
+    (void)workspace;
+    REGISTER_TILING_DEFAULT(CtcLossV2TilingData);
+    GET_TILING_DATA_WITH_STRUCT(CtcLossV2TilingData, tilingData, tiling);
+
+#if CTC_LOSS_V2_ENABLE_AIV_META
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#endif
+
+    if constexpr (schMode < 8) {
+        if constexpr (schMode == 0) {
+            CTCLOSSV2_RUN(int32_t, int32_t, int32_t, false);
+        }
+        if constexpr (schMode == 1) {
+            CTCLOSSV2_RUN(int32_t, int32_t, int64_t, false);
+        }
+        if constexpr (schMode == 2) {
+            CTCLOSSV2_RUN(int32_t, int64_t, int32_t, false);
+        }
+        if constexpr (schMode == 3) {
+            CTCLOSSV2_RUN(int32_t, int64_t, int64_t, false);
+        }
+        if constexpr (schMode == 4) {
+            CTCLOSSV2_RUN(int64_t, int32_t, int32_t, false);
+        }
+        if constexpr (schMode == 5) {
+            CTCLOSSV2_RUN(int64_t, int32_t, int64_t, false);
+        }
+        if constexpr (schMode == 6) {
+            CTCLOSSV2_RUN(int64_t, int64_t, int32_t, false);
+        }
+        if constexpr (schMode == 7) {
+            CTCLOSSV2_RUN(int64_t, int64_t, int64_t, false);
+        }
+    } else {
+        if constexpr (schMode == 8) {
+            CTCLOSSV2_RUN(int32_t, int32_t, int32_t, true);
+        }
+        if constexpr (schMode == 9) {
+            CTCLOSSV2_RUN(int32_t, int32_t, int64_t, true);
+        }
+        if constexpr (schMode == 10) {
+            CTCLOSSV2_RUN(int32_t, int64_t, int32_t, true);
+        }
+        if constexpr (schMode == 11) {
+            CTCLOSSV2_RUN(int32_t, int64_t, int64_t, true);
+        }
+        if constexpr (schMode == 12) {
+            CTCLOSSV2_RUN(int64_t, int32_t, int32_t, true);
+        }
+        if constexpr (schMode == 13) {
+            CTCLOSSV2_RUN(int64_t, int32_t, int64_t, true);
+        }
+        if constexpr (schMode == 14) {
+            CTCLOSSV2_RUN(int64_t, int64_t, int32_t, true);
+        }
+        if constexpr (schMode == 15) {
+            CTCLOSSV2_RUN(int64_t, int64_t, int64_t, true);
+        }
+    }
+}

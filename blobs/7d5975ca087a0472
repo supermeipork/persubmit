@@ -1,0 +1,252 @@
+/*!
+ * \file pad_v3_grad_tiling.cpp
+ * \brief PadV3Grad 算子 Tiling 实现
+ *
+ * 关键点：输出形状 W[d] = inShape[d] - front[d] - back[d] 依赖 paddings 的**运行时数值**，
+ * tiling 阶段拿不到，所以 tiling 只负责搬运「输入形状 / mode / paddings 布局 / dtype」，
+ * 真正的 outShape / 区间划分全部在 kernel 里按 paddings 实算。
+ * BlockDim 用输出 shape（aclnn 场景由调用方给出）估一个行数上限，仅作启发式，不影响正确性。
+ */
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/pad_v3_grad_tiling_data.h"
+#include "../op_kernel/pad_v3_grad_tiling_key.h"
+
+namespace optiling {
+
+using Ops::Base::CeilDiv;
+using Ops::Base::CeilAlign;
+using Ops::Base::FloorDiv;
+using Ops::Base::FloorAlign;
+using Ops::Base::GetUbBlockSize;
+
+constexpr uint32_t WS_SYS_SIZE = 0U;
+constexpr int64_t MAX_DIMS = 8;
+
+static const gert::Shape g_vec_1_shape = {1};
+
+static inline const gert::Shape EnsureNotScalar(const gert::Shape& in_shape) {
+    if (in_shape.GetDimNum() == 0) {
+        return g_vec_1_shape;
+    }
+    return in_shape;
+}
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    currentWorkspace[0] = WS_SYS_SIZE;
+    return ge::GRAPH_SUCCESS;
+}
+
+static int32_t ModeCodeOf(const char* modeStr)
+{
+    if (modeStr == nullptr) {
+        return 2;   // 默认 reflect
+    }
+    // 全部按字符串前缀比较，避免依赖 string 类型
+    const char* s = modeStr;
+    if (s[0] == 'c' || s[0] == 'C') {
+        return 0;   // constant
+    }
+    if (s[0] == 'e' || s[0] == 'E' || s[0] == 'r' || s[0] == 'R') {
+        // edge / replicate 都是边界复制
+        if (s[1] == 'e' || s[1] == 'E') {
+            return 2;   // reflect
+        }
+        return 1;       // edge / replicate
+    }
+    if (s[0] == 's' || s[0] == 'S') {
+        return 3;   // symmetric
+    }
+    if (s[0] == 'c' || s[0] == 'C') {
+        return 4;
+    }
+    if (s[0] == 'w' || s[0] == 'W') {
+        return 4;   // wrap => circular
+    }
+    return 2;
+}
+
+static int32_t ModeCodeExact(const char* modeStr)
+{
+    if (modeStr == nullptr) {
+        return 2;
+    }
+    const char* s = modeStr;
+    if (s[0] == 'c' && s[1] == 'o') {
+        return 0;   // constant
+    }
+    if (s[0] == 'e') {
+        return 1;   // edge
+    }
+    if (s[0] == 'r' && s[1] == 'e' && s[2] == 'p') {
+        return 1;   // replicate
+    }
+    if (s[0] == 'r') {
+        return 2;   // reflect
+    }
+    if (s[0] == 's') {
+        return 3;   // symmetric
+    }
+    if (s[0] == 'c' || s[0] == 'w') {
+        return 4;   // circular / wrap
+    }
+    return 2;
+}
+
+static ge::graphStatus PadV3GradTilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize;
+    int64_t coreNum;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+
+    OP_CHECK_IF(
+        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    PadV3GradTilingData* tiling = context->GetTilingData<PadV3GradTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+
+    // ---------- 属性 ----------
+    int32_t modeCode = 2;
+    int32_t padContig = 1;
+    auto attrs = context->GetAttrs();
+    if (attrs != nullptr) {
+        if (attrs->GetAttrNum() > 0) {
+            const char* modeStr = attrs->GetAttrPointer<char>(0);
+            modeCode = ModeCodeExact(modeStr);
+        }
+        if (attrs->GetAttrNum() > 1) {
+            const bool* contigPtr = attrs->GetAttrPointer<bool>(1);
+            if (contigPtr != nullptr) {
+                padContig = (*contigPtr) ? 1 : 0;
+            }
+        }
+    }
+
+    // ---------- 输入形状 ----------
+    auto xShapePtr = context->GetInputShape(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, xShapePtr);
+    gert::Shape xShape = EnsureNotScalar(xShapePtr->GetStorageShape());
+    int64_t ndAll = static_cast<int64_t>(xShape.GetDimNum());
+    if (ndAll < 1) {
+        ndAll = 1;
+    }
+
+    int64_t inShape[MAX_DIMS] = {0, 0, 0, 0, 0, 0, 0, 0};
+    int64_t nd = ndAll;
+    if (nd <= MAX_DIMS) {
+        for (int64_t d = 0; d < nd; ++d) {
+            inShape[d] = xShape.GetDim(d);
+            if (inShape[d] < 1) {
+                inShape[d] = 1;
+            }
+        }
+    } else {
+        // 超过 8 维：把最前面若干维折成一维（这些维的 paddings 视为 0）
+        int64_t mergeCnt = ndAll - MAX_DIMS + 1;
+        int64_t merged = 1;
+        for (int64_t d = 0; d < mergeCnt; ++d) {
+            int64_t v = xShape.GetDim(d);
+            merged *= (v < 1) ? 1 : v;
+        }
+        inShape[0] = merged;
+        for (int64_t d = 1; d < MAX_DIMS; ++d) {
+            int64_t v = xShape.GetDim(mergeCnt + d - 1);
+            inShape[d] = (v < 1) ? 1 : v;
+        }
+        nd = MAX_DIMS;
+    }
+
+    // ---------- paddings dtype ----------
+    int32_t isPad64 = 0;
+    auto padDesc = context->GetInputDesc(1);
+    if (padDesc != nullptr && padDesc->GetDataType() == ge::DT_INT64) {
+        isPad64 = 1;
+    }
+
+    tiling->totalNum = 0;
+    for (int64_t d = 0; d < nd; ++d) {
+        tiling->totalNum = (tiling->totalNum == 0) ? inShape[d] : (tiling->totalNum * inShape[d]);
+    }
+    tiling->blockFactor = 1;
+    tiling->ubFactor = static_cast<int64_t>(ubSize);
+    tiling->nd = nd;
+    for (int64_t d = 0; d < MAX_DIMS; ++d) {
+        tiling->inShape[d] = inShape[d];
+    }
+    tiling->modeCode = modeCode;
+    tiling->padContig = padContig;
+    tiling->isPad64 = isPad64;
+    tiling->rsv = 0;
+
+    // ---------- BlockDim：用输出 shape 估行数（仅启发式） ----------
+    int64_t rowsEst = 1;
+    auto yShapePtr = context->GetOutputShape(0);
+    if (yShapePtr != nullptr) {
+        gert::Shape yShape = EnsureNotScalar(yShapePtr->GetStorageShape());
+        int64_t yd = static_cast<int64_t>(yShape.GetDimNum());
+        if (yd == nd) {
+            for (int64_t d = 0; d + 1 < nd; ++d) {
+                int64_t v = yShape.GetDim(d);
+                rowsEst *= (v < 1) ? 1 : v;
+            }
+        } else {
+            rowsEst = -1;
+        }
+    } else {
+        rowsEst = -1;
+    }
+    int64_t blockDim = coreNum;
+    if (rowsEst > 0 && rowsEst < coreNum) {
+        blockDim = rowsEst;
+    }
+    if (blockDim < 1) {
+        blockDim = 1;
+    }
+    context->SetBlockDim(static_cast<uint32_t>(blockDim));
+
+    // ---------- tilingKey：按 dtype 选模板 ----------
+    uint64_t tilingKey;
+    auto inputDesc = context->GetInputDesc(0);
+    if (inputDesc != nullptr &&
+        (inputDesc->GetDataType() == ge::DT_FLOAT16 || inputDesc->GetDataType() == ge::DT_BF16)) {
+        tilingKey = GET_TPL_TILING_KEY(PADV3GRAD_TPL_SCH_MODE_0);
+    } else {
+        tilingKey = GET_TPL_TILING_KEY(PADV3GRAD_TPL_SCH_MODE_1);
+    }
+    context->SetTilingKey(tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForPadV3Grad([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct PadV3GradCompileInfo {};
+
+IMPL_OP_OPTILING(PadV3Grad).Tiling(PadV3GradTilingFunc).TilingParse<PadV3GradCompileInfo>(TilingParseForPadV3Grad);
+
+} // namespace optiling

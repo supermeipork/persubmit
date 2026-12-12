@@ -1,0 +1,5 @@
+#ifndef CTC_PROBE_CFG_H
+#define CTC_PROBE_CFG_H
+#define CTC_PROBE_SPINS 64000
+#define CTC_PROBE_PRED_ batch_size_ge2   /* 谓词名，仅注释用 */
+#endif

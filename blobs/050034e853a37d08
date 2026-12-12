@@ -1,0 +1,38 @@
+/*!
+ * \file concat_d_tiling_data.h
+ * \brief ConcatD tiling data struct
+ *
+ * 设计要点：ConcatD 是纯数据搬运算子，kernel 在「字节域」实现，只依赖 elemBytes 做偏移换算，
+ * 因此 1/2/4/8 字节的全部 dtype 共用一条通路，不需要按 dtype 实例化多份 kernel。
+ *
+ * 输出按 [outer, totalRun] 二维组织：
+ *   outer    = prod(shape[0 .. concatDim))         —— 所有输入相同
+ *   tail     = prod(shape[concatDim+1 .. rank))    —— 所有输入相同
+ *   run_k    = shape_k[concatDim] * tail           —— 第 k 个输入单行贡献的元素数
+ *   totalRun = sum_k run_k                         —— 单行输出的元素数
+ * 于是输出第 o 行 = [run_0, run_1, ...] 的拼接，全部是连续段，可以逐段 DataCopy/DataCopyPad。
+ */
+
+#ifndef _CONCATD_TILING_DATA_H_
+#define _CONCATD_TILING_DATA_H_
+
+constexpr int64_t CONCATD_MAX_INPUTS = 32;
+
+struct ConcatDTilingData {
+    int64_t totalNum = 0;      // 输出元素总数（outer * totalRun）
+    int64_t blockFactor = 1;   // 每个核处理的元素数量（已按对齐粒度向上取整）
+    int64_t ubFactor = 0;      // 单次 UB 搬运的元素数量
+    int64_t outer = 1;         // concatDim 之前各维乘积
+    int64_t tail = 1;          // concatDim 之后各维乘积
+    int64_t totalRun = 0;      // 单行输出元素数（= sum_k shape_k[concatDim] * tail）
+    int64_t elemBytes = 4;     // 元素字节数（1/2/4/8）
+    int64_t concatDim = 0;     // 归一化后的拼接维（>= 0）
+    int64_t inputNum = 0;      // 动态输入个数
+    int64_t blockNum = 1;      // 实际使用核数
+    // ===== v2: 行批（dstStride 跨列写）路径 =====
+    int64_t path = 0;          // 0 = 按输出字节区间分核（扁平段流）；1 = 按行分核 + 行批跨步写
+    int64_t rowsPerCore = 0;   // path=1 时每核负责的 outer 行数
+    int64_t outputRowBytes = 0;// path=1 时单行输出字节数
+    int64_t inputRowBytes[CONCATD_MAX_INPUTS] = {0};  // 各输入单行字节数
+};
+#endif

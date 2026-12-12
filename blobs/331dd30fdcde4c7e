@@ -1,0 +1,598 @@
+/*!
+ * \file multilabel_margin_loss.h
+ * \brief MultilabelMarginLoss 算子 kernel 类定义
+ *
+ * ---------------------------------------------------------------------------
+ * 第一性原理设计
+ * ---------------------------------------------------------------------------
+ * 1) 语义（与 910B 内置 TBE / samples/reference.py 严格一致）
+ *    对第 i 行：
+ *      end   = target[i] 中第一个 <0 的下标（没有则 K）
+ *      cnt[c] = target[i][0:end] 中取值等于 c 且 0<=c<C 的出现次数
+ *      is_target[i,:] = cnt            （注意：是“次数”，不是 0/1）
+ *      loss_i = 1/C * sum_{l: cnt[l]>0} cnt[l]
+ *                     * sum_{j: cnt[j]==0} max(0, 1 + x[j] - x[l])
+ *    等价写法（本 kernel 采用）：
+ *      loss_i = 1/C * sum_{k: 0<=target[i][k]<C 且在前缀内}
+ *                     sum_{j: cnt[j]==0} max(0, 1 + x[j] - x[target[i][k]])
+ *    即直接按 target 前缀的每个位置展开，重复标签天然获得 cnt 权重，省掉了
+ *    “去重 + 权重数组”的额外数据通路。
+ *
+ * 2) 分支消除
+ *    朴素实现会在内层写 if (cnt[j]==0)。这里在搬入 x 后，把目标类位置写成
+ *    哨兵 -3e38；于是 relu(1 + x_j - x_t) 对目标类恒为 0，内层只剩
+ *    Adds / Relu / Add 三条无分支向量指令。标量只负责一次 O(K) 的地址计算。
+ *
+ * 3) 访存
+ *    x 行常驻 UB（wholeRow=1）时，内层只做 UB->UB 的向量读写，没有任何
+ *    gather。只有 C 大到放不下时才退化为按 segC 分段流式搬入（wholeRow=0），
+ *    该路径走两遍分段：第一遍在 UB 内收集 x[target[k]]，第二遍计算，避免
+ *    GLOBAL 标量随机读。仅作为极端 Shape 的正确性兜底。
+ *
+ * 4) 流水线
+ *    x / target 均为 2 级 TQue，行 r 计算时预取行 r+1；计数结果写入
+ *    VECOUT 队列，MTE3 与后续 Vector 计算重叠。
+ *
+ * 5) 规约
+ *    mean/sum：每个核用 Kahan 补偿求和累计本核行 loss，写入 workspace，
+ *    软件全核屏障后由 0 号核按固定顺序二次求和，保证确定性。
+ * ---------------------------------------------------------------------------
+ */
+
+#ifndef MULTILABELMARGINLOSS_H
+#define MULTILABELMARGINLOSS_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "multilabel_margin_loss_tiling_data.h"
+#include "multilabel_margin_loss_tiling_key.h"
+
+namespace NsMultilabelMarginLoss {
+
+using namespace AscendC;
+
+constexpr int32_t BUFFER_NUM = 2;
+constexpr int32_t WS_QUEUE_LEN = 64;          // 单卡 AIV 核数上限
+constexpr float NEG_SENTINEL = -3.0e38f;      // 目标类屏蔽哨兵（有限值）
+
+__aicore__ inline int64_t AlignUp32(int64_t v)
+{
+    if (v <= 0) {
+        return 32;  // InitBuffer 不接受 0 字节
+    }
+    return (v + 31) & (~static_cast<int64_t>(31));
+}
+
+template <typename T>
+class MultilabelMarginLoss {
+public:
+    __aicore__ inline MultilabelMarginLoss(){};
+
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR target, GM_ADDR y, GM_ADDR is_target,
+                                GM_ADDR workspace, const MultilabelMarginLossTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline void CopyInXRow(int64_t row);
+    __aicore__ inline void CountTarget(int64_t row, LocalTensor<int32_t> cntLocal, int64_t& nPos,
+                                       int64_t& distinct);
+    __aicore__ inline void CopyOutCounts(int64_t row, LocalTensor<int32_t> cntLocal);
+    __aicore__ inline float AccumulateSegment(LocalTensor<float> xWork,
+                                              LocalTensor<float> xT,
+                                              LocalTensor<int32_t> idx,
+                                              int64_t nPos, int64_t off, int64_t len);
+    __aicore__ inline void ComputeWholeRow(int64_t nPos, LocalTensor<int32_t> idx,
+                                           LocalTensor<float> xT,
+                                           LocalTensor<T> xLocal, float& loss);
+    __aicore__ inline void ComputeSegmentedRow(int64_t row, int64_t nPos,
+                                               LocalTensor<int32_t> idx,
+                                               LocalTensor<float> xT, float& loss);
+    __aicore__ inline void FlushY();
+    __aicore__ inline void StoreY(float loss, int64_t row);
+    __aicore__ inline void KahanAdd(float v);
+    __aicore__ inline void Finalize();
+
+private:
+    TPipe pipe;
+    TQue<QuePosition::VECIN, BUFFER_NUM> inputQueueX;
+    TQue<QuePosition::VECIN, BUFFER_NUM> inputQueueT;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outputQueueCnt;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outputQueueY;
+    TQue<QuePosition::VECIN, 1> wsQueue;
+
+    TBuf<TPosition::VECCALC> xF32Buf;
+    TBuf<TPosition::VECCALC> accBuf;
+    TBuf<TPosition::VECCALC> dBuf;
+    TBuf<TPosition::VECCALC> xTBuf;
+    TBuf<TPosition::VECCALC> idxBuf;
+    TBuf<TPosition::VECCALC> yF32Buf;
+    TBuf<TPosition::VECCALC> redBuf;
+    TBuf<TPosition::VECCALC> wsStageBuf;
+    TBuf<TPosition::VECCALC> syncBuf;
+
+    GlobalTensor<T> xGm;
+    GlobalTensor<int32_t> targetGm;
+    GlobalTensor<T> yGm;
+    GlobalTensor<int32_t> isTargetGm;
+    GlobalTensor<float> wsGm;
+    GlobalTensor<int32_t> syncGm;
+
+    int64_t n_ = 0;
+    int64_t c_ = 0;
+    int64_t k_ = 0;
+    int64_t usedCores_ = 1;
+    int64_t targetChunk_ = 1;
+    int64_t segC_ = 1;
+    int64_t segCount_ = 1;
+    int64_t reduction_ = 1;
+    int64_t wholeRow_ = 1;
+    int64_t yBatch_ = 1;
+    int64_t rowStart_ = 0;
+    int64_t rowEnd_ = 0;
+    int64_t yCount_ = 0;
+    int64_t yFlushStart_ = 0;
+    int32_t blockIdx_ = 0;
+
+    float coreSum_ = 0.0f;
+    float coreComp_ = 0.0f;
+};
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::Init(GM_ADDR x, GM_ADDR target, GM_ADDR y,
+                                                     GM_ADDR is_target, GM_ADDR workspace,
+                                                     const MultilabelMarginLossTilingData* tilingData)
+{
+    n_ = tilingData->n;
+    c_ = tilingData->c;
+    k_ = tilingData->k;
+    usedCores_ = tilingData->usedCores;
+    targetChunk_ = tilingData->targetChunk;
+    segC_ = tilingData->segC;
+    segCount_ = tilingData->segCount;
+    reduction_ = tilingData->reduction;
+    wholeRow_ = tilingData->wholeRow;
+    yBatch_ = tilingData->yBatch;
+
+    if (usedCores_ < 1) {
+        usedCores_ = 1;
+    }
+    if (targetChunk_ < 1) {
+        targetChunk_ = 1;
+    }
+    if (segC_ < 1) {
+        segC_ = 1;
+    }
+    if (segCount_ < 1) {
+        segCount_ = 1;
+    }
+    if (yBatch_ < 1) {
+        yBatch_ = 1;
+    }
+
+    blockIdx_ = static_cast<int32_t>(GetBlockIdx());
+    // 均衡按行切分：前若干核多一行，避免 ceil 切分的尾部空转
+    rowStart_ = static_cast<int64_t>(blockIdx_) * n_ / usedCores_;
+    rowEnd_ = (static_cast<int64_t>(blockIdx_) + 1) * n_ / usedCores_;
+    yFlushStart_ = rowStart_;
+
+    xGm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(x));
+    targetGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(target));
+    yGm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(y));
+    isTargetGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(is_target));
+    // kernel 侧拿到的 workspace 已由框架跳过系统保留区，直接使用即可。
+    // 布局：[0, usedCores*32) 为软件屏障区；之后是每核一个 float 的 partial。
+    syncGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(workspace),
+                           static_cast<uint64_t>(usedCores_ * 8));
+    wsGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(workspace + usedCores_ * 32));
+
+    const int64_t xBytes = segC_ * static_cast<int64_t>(sizeof(T));
+    const int64_t fBytes = segC_ * 4;
+    const int64_t outBytes = c_ * 4;
+    const int64_t tBytes = targetChunk_ * 4;
+    const int64_t yb = yBatch_;
+
+    pipe.InitBuffer(inputQueueX, BUFFER_NUM, AlignUp32(xBytes));
+    pipe.InitBuffer(inputQueueT, BUFFER_NUM, AlignUp32(tBytes));
+    pipe.InitBuffer(outputQueueCnt, BUFFER_NUM, AlignUp32(outBytes));
+    pipe.InitBuffer(outputQueueY, BUFFER_NUM, AlignUp32(yb * static_cast<int64_t>(sizeof(T))));
+    pipe.InitBuffer(wsQueue, 1, AlignUp32(WS_QUEUE_LEN * 4));
+    pipe.InitBuffer(xF32Buf, AlignUp32(fBytes));
+    pipe.InitBuffer(accBuf, AlignUp32(fBytes));
+    pipe.InitBuffer(dBuf, AlignUp32(fBytes));
+    pipe.InitBuffer(xTBuf, AlignUp32(k_ * 4));
+    pipe.InitBuffer(idxBuf, AlignUp32(k_ * 4));
+    pipe.InitBuffer(yF32Buf, AlignUp32(yb * 4));
+    pipe.InitBuffer(redBuf, 32);
+    pipe.InitBuffer(wsStageBuf, 32);
+    pipe.InitBuffer(syncBuf, AlignUp32(WS_QUEUE_LEN * 32));
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::CopyInXRow(int64_t row)
+{
+    LocalTensor<T> xLocal = inputQueueX.AllocTensor<T>();
+    DataCopyExtParams copyParams{1, static_cast<uint32_t>(c_ * static_cast<int64_t>(sizeof(T))), 0, 0, 0};
+    DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+    DataCopyPad(xLocal, xGm[row * c_], copyParams, padParams);
+    inputQueueX.EnQue(xLocal);
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::CountTarget(int64_t row,
+                                                            LocalTensor<int32_t> cntLocal,
+                                                            int64_t& nPos, int64_t& distinct)
+{
+    Duplicate(cntLocal, static_cast<int32_t>(0), static_cast<int32_t>(c_));
+    PipeBarrier<PIPE_ALL>();
+
+    LocalTensor<int32_t> idx = idxBuf.Get<int32_t>();
+    nPos = 0;
+    distinct = 0;
+    int64_t pos = 0;
+    bool stopped = false;
+
+    while ((pos < k_) && (!stopped)) {
+        int64_t len = k_ - pos;
+        if (len > targetChunk_) {
+            len = targetChunk_;
+        }
+        LocalTensor<int32_t> tLocal = inputQueueT.AllocTensor<int32_t>();
+        DataCopyExtParams copyParams{1, static_cast<uint32_t>(len * 4), 0, 0, 0};
+        DataCopyPadExtParams<int32_t> padParams{false, 0, 0, 0};
+        DataCopyPad(tLocal, targetGm[row * k_ + pos], copyParams, padParams);
+        inputQueueT.EnQue(tLocal);
+        tLocal = inputQueueT.DeQue<int32_t>();
+        PipeBarrier<PIPE_ALL>();
+
+        for (int64_t i = 0; i < len; ++i) {
+            int32_t t = tLocal.GetValue(i);
+            if (t < 0) {
+                stopped = true;
+                break;
+            }
+            if (t < static_cast<int32_t>(c_)) {
+                int32_t v = cntLocal.GetValue(t);
+                cntLocal.SetValue(t, v + 1);
+                if (v == 0) {
+                    ++distinct;
+                }
+                idx.SetValue(nPos, t);
+                ++nPos;
+            }
+        }
+        inputQueueT.FreeTensor(tLocal);
+        pos += len;
+    }
+    PipeBarrier<PIPE_ALL>();
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::CopyOutCounts(int64_t row,
+                                                              LocalTensor<int32_t> cntLocal)
+{
+    outputQueueCnt.EnQue(cntLocal);
+    LocalTensor<int32_t> out = outputQueueCnt.DeQue<int32_t>();
+    DataCopyExtParams copyParams{1, static_cast<uint32_t>(c_ * 4), 0, 0, 0};
+    DataCopyPad(isTargetGm[row * c_], out, copyParams);
+    outputQueueCnt.FreeTensor(out);
+}
+
+template <typename T>
+__aicore__ inline float MultilabelMarginLoss<T>::AccumulateSegment(LocalTensor<float> xWork,
+                                                                   LocalTensor<float> xT,
+                                                                   LocalTensor<int32_t> idx,
+                                                                   int64_t nPos, int64_t off, int64_t len)
+{
+    LocalTensor<float> acc = accBuf.Get<float>();
+    LocalTensor<float> d = dBuf.Get<float>();
+
+    Duplicate(acc, 0.0f, static_cast<int32_t>(len));
+    PipeBarrier<PIPE_ALL>();
+
+    // 目标类位置写入哨兵：relu(1 + (-3e38) - x_t) == 0，内层无需任何 if
+    for (int64_t p = 0; p < nPos; ++p) {
+        int32_t t = idx.GetValue(p);
+        if ((t >= off) && (t < off + len)) {
+            xWork.SetValue(t - off, NEG_SENTINEL);
+        }
+    }
+    PipeBarrier<PIPE_ALL>();
+
+    for (int64_t p = 0; p < nPos; ++p) {
+        const float xk = xT.GetValue(p);
+        const float bias = 1.0f - xk;
+        Adds(d, xWork, bias, static_cast<int32_t>(len));
+        Relu(d, d, static_cast<int32_t>(len));
+        Add(acc, acc, d, static_cast<int32_t>(len));
+    }
+
+    LocalTensor<float> red = redBuf.Get<float>();
+    ReduceSum<float>(red, acc, d, static_cast<int32_t>(len));
+    PipeBarrier<PIPE_ALL>();
+    return red.GetValue(0);
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::ComputeWholeRow(int64_t nPos,
+                                                                LocalTensor<int32_t> idx,
+                                                                LocalTensor<float> xT,
+                                                                LocalTensor<T> xLocal,
+                                                                float& loss)
+{
+    LocalTensor<float> xWork;
+    if constexpr (sizeof(T) == 4) {
+        xWork = xLocal;
+    } else {
+        xWork = xF32Buf.Get<float>();
+        Cast(xWork, xLocal, RoundMode::CAST_NONE, static_cast<int32_t>(c_));
+    }
+    PipeBarrier<PIPE_ALL>();
+
+    // 先把每个 target 位置的 x 值取到 xT（必须在写哨兵之前，重复标签需要原值）
+    for (int64_t p = 0; p < nPos; ++p) {
+        const int32_t t = idx.GetValue(p);
+        xT.SetValue(p, xWork.GetValue(t));
+    }
+    PipeBarrier<PIPE_ALL>();
+
+    const float rowSum = AccumulateSegment(xWork, xT, idx, nPos, 0, c_);
+    loss = (c_ > 0) ? (rowSum / static_cast<float>(c_)) : 0.0f;
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::ComputeSegmentedRow(int64_t row, int64_t nPos,
+                                                                    LocalTensor<int32_t> idx,
+                                                                    LocalTensor<float> xT,
+                                                                    float& loss)
+{
+    // 极端 Shape 兜底：x 行放不进 UB。
+    // Pass 1：分段搬入，把每个 target 位置的 x 值收进 xT（UB 内标量取数）；
+    // Pass 2：再分段搬入并计算。多一次 x 的 DMA，换取零 GLOBAL 标量读。
+    for (int64_t s = 0; s < segCount_; ++s) {
+        const int64_t off = s * segC_;
+        int64_t len = c_ - off;
+        if (len > segC_) {
+            len = segC_;
+        }
+        if (len <= 0) {
+            break;
+        }
+        LocalTensor<T> xLocal = inputQueueX.AllocTensor<T>();
+        DataCopyExtParams copyParams{1, static_cast<uint32_t>(len * static_cast<int64_t>(sizeof(T))), 0, 0, 0};
+        DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+        DataCopyPad(xLocal, xGm[row * c_ + off], copyParams, padParams);
+        inputQueueX.EnQue(xLocal);
+        xLocal = inputQueueX.DeQue<T>();
+
+        LocalTensor<float> xWork;
+        if constexpr (sizeof(T) == 4) {
+            xWork = xLocal;
+        } else {
+            xWork = xF32Buf.Get<float>();
+            Cast(xWork, xLocal, RoundMode::CAST_NONE, static_cast<int32_t>(len));
+        }
+        PipeBarrier<PIPE_ALL>();
+
+        for (int64_t p = 0; p < nPos; ++p) {
+            const int32_t t = idx.GetValue(p);
+            if ((t >= off) && (t < off + len)) {
+                xT.SetValue(p, xWork.GetValue(t - off));
+            }
+        }
+        inputQueueX.FreeTensor(xLocal);
+    }
+    PipeBarrier<PIPE_ALL>();
+
+    float total = 0.0f;
+    for (int64_t s = 0; s < segCount_; ++s) {
+        const int64_t off = s * segC_;
+        int64_t len = c_ - off;
+        if (len > segC_) {
+            len = segC_;
+        }
+        if (len <= 0) {
+            break;
+        }
+
+        LocalTensor<T> xLocal = inputQueueX.AllocTensor<T>();
+        DataCopyExtParams copyParams{1, static_cast<uint32_t>(len * static_cast<int64_t>(sizeof(T))), 0, 0, 0};
+        DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+        DataCopyPad(xLocal, xGm[row * c_ + off], copyParams, padParams);
+        inputQueueX.EnQue(xLocal);
+        xLocal = inputQueueX.DeQue<T>();
+
+        LocalTensor<float> xWork;
+        if constexpr (sizeof(T) == 4) {
+            xWork = xLocal;
+        } else {
+            xWork = xF32Buf.Get<float>();
+            Cast(xWork, xLocal, RoundMode::CAST_NONE, static_cast<int32_t>(len));
+        }
+        PipeBarrier<PIPE_ALL>();
+
+        total += AccumulateSegment(xWork, xT, idx, nPos, off, len);
+        inputQueueX.FreeTensor(xLocal);
+    }
+    loss = (c_ > 0) ? (total / static_cast<float>(c_)) : 0.0f;
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::KahanAdd(float v)
+{
+    constexpr float kFiniteMax = 3.402823466e+38f;
+    const bool vFinite = (v <= kFiniteMax) && (v >= -kFiniteMax);
+    const bool sFinite = (coreSum_ <= kFiniteMax) && (coreSum_ >= -kFiniteMax);
+    if ((!vFinite) || (!sFinite)) {
+        // Inf/NaN 场景下 Kahan 补偿会变成 NaN，退化为普通累加以保持 IEEE 语义
+        coreSum_ = coreSum_ + v;
+        coreComp_ = 0.0f;
+        return;
+    }
+    const float y = v - coreComp_;
+    const float t = coreSum_ + y;
+    coreComp_ = (t - coreSum_) - y;
+    coreSum_ = t;
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::StoreY(float loss, int64_t row)
+{
+    if (reduction_ != 0) {
+        KahanAdd(loss);
+        return;
+    }
+    LocalTensor<float> yf = yF32Buf.Get<float>();
+    yf.SetValue(yCount_, loss);
+    ++yCount_;
+    if ((yCount_ >= yBatch_) || (row + 1 >= rowEnd_)) {
+        FlushY();
+    }
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::FlushY()
+{
+    if (yCount_ <= 0) {
+        return;
+    }
+    LocalTensor<float> yf = yF32Buf.Get<float>();
+    PipeBarrier<PIPE_ALL>();
+
+    LocalTensor<T> yo = outputQueueY.AllocTensor<T>();
+    if constexpr (sizeof(T) == 4) {
+        Adds(yo, yf, 0.0f, static_cast<int32_t>(yCount_));
+    } else {
+        Cast(yo, yf, RoundMode::CAST_RINT, static_cast<int32_t>(yCount_));
+    }
+    PipeBarrier<PIPE_ALL>();
+    outputQueueY.EnQue(yo);
+
+    LocalTensor<T> out = outputQueueY.DeQue<T>();
+    DataCopyExtParams copyParams{1,
+                                 static_cast<uint32_t>(yCount_ * static_cast<int64_t>(sizeof(T))), 0, 0, 0};
+    DataCopyPad(yGm[yFlushStart_], out, copyParams);
+    outputQueueY.FreeTensor(out);
+
+    yFlushStart_ += yCount_;
+    yCount_ = 0;
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::Finalize()
+{
+    if (reduction_ == 0) {
+        FlushY();
+        return;
+    }
+
+    float total = coreSum_;
+    if (usedCores_ > 1) {
+        LocalTensor<float> st = wsStageBuf.Get<float>();
+        st.SetValue(0, coreSum_);
+        PipeBarrier<PIPE_ALL>();
+        DataCopyExtParams cp{1, 4, 0, 0, 0};
+        DataCopyPad(wsGm[blockIdx_], st, cp);
+
+        // 软件全核屏障：内部用 GM 计数 + dcci，保证 partial 对所有核可见
+        LocalTensor<int32_t> syncUb = syncBuf.Get<int32_t>();
+        AscendC::SyncAll(syncGm, syncUb, static_cast<int32_t>(usedCores_));
+
+        if (blockIdx_ == 0) {
+            LocalTensor<float> wsLocal = wsQueue.AllocTensor<float>();
+            DataCopyExtParams rp{1, static_cast<uint32_t>(usedCores_ * 4), 0, 0, 0};
+            DataCopyPadExtParams<float> wsPad{false, 0, 0, 0};
+            DataCopyPad(wsLocal, wsGm[0], rp, wsPad);
+            wsQueue.EnQue(wsLocal);
+            wsLocal = wsQueue.DeQue<float>();
+            PipeBarrier<PIPE_ALL>();
+
+            constexpr float kFiniteMax = 3.402823466e+38f;
+            float s = 0.0f;
+            float comp = 0.0f;
+            for (int64_t i = 0; i < usedCores_; ++i) {
+                const float v = wsLocal.GetValue(i);
+                const bool vFinite = (v <= kFiniteMax) && (v >= -kFiniteMax);
+                const bool sFinite = (s <= kFiniteMax) && (s >= -kFiniteMax);
+                if ((!vFinite) || (!sFinite)) {
+                    s = s + v;
+                    comp = 0.0f;
+                    continue;
+                }
+                const float y = v - comp;
+                const float t = s + y;
+                comp = (t - s) - y;
+                s = t;
+            }
+            wsQueue.FreeTensor(wsLocal);
+            total = s;
+        }
+    }
+
+    if (blockIdx_ == 0) {
+        if ((reduction_ == 1) && (n_ > 0)) {
+            total = total / static_cast<float>(n_);
+        }
+        LocalTensor<float> st = wsStageBuf.Get<float>();
+        st.SetValue(0, total);
+        PipeBarrier<PIPE_ALL>();
+
+        if constexpr (sizeof(T) == 4) {
+            DataCopyExtParams cp{1, 4, 0, 0, 0};
+            DataCopyPad(yGm[0], st, cp);
+        } else {
+            LocalTensor<T> yo = outputQueueY.AllocTensor<T>();
+            Cast(yo, st, RoundMode::CAST_RINT, 1);
+            PipeBarrier<PIPE_ALL>();
+            outputQueueY.EnQue(yo);
+            LocalTensor<T> out = outputQueueY.DeQue<T>();
+            DataCopyExtParams cp{1, static_cast<uint32_t>(sizeof(T)), 0, 0, 0};
+            DataCopyPad(yGm[0], out, cp);
+            outputQueueY.FreeTensor(out);
+        }
+    }
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::Process()
+{
+    LocalTensor<int32_t> idx = idxBuf.Get<int32_t>();
+    LocalTensor<float> xT = xTBuf.Get<float>();
+
+    if (wholeRow_ != 0) {
+        if (rowStart_ < rowEnd_) {
+            CopyInXRow(rowStart_);
+        }
+    }
+
+    for (int64_t row = rowStart_; row < rowEnd_; ++row) {
+        if ((wholeRow_ != 0) && (row + 1 < rowEnd_)) {
+            CopyInXRow(row + 1);  // 双缓冲：MTE2 预取下一行
+        }
+
+        LocalTensor<int32_t> cntLocal = outputQueueCnt.AllocTensor<int32_t>();
+        int64_t nPos = 0;
+        int64_t distinct = 0;
+        CountTarget(row, cntLocal, nPos, distinct);
+        CopyOutCounts(row, cntLocal);  // 计数立即异步回写，与后续计算重叠
+
+        float loss = 0.0f;
+        // distinct == c 表示该行所有类都是目标类，非目标集合为空，loss 恒为 0；
+        // 该快路径同时避免“哨兵 + (-Inf 目标值)”的极端数值组合。
+        const bool allTarget = (distinct >= c_);
+        if (wholeRow_ != 0) {
+            LocalTensor<T> xLocal = inputQueueX.DeQue<T>();
+            if ((nPos > 0) && (!allTarget)) {
+                ComputeWholeRow(nPos, idx, xT, xLocal, loss);
+            }
+            inputQueueX.FreeTensor(xLocal);
+        } else if ((nPos > 0) && (!allTarget)) {
+            ComputeSegmentedRow(row, nPos, idx, xT, loss);
+        }
+        StoreY(loss, row);
+    }
+
+    Finalize();
+}
+
+} // namespace NsMultilabelMarginLoss
+#endif // MULTILABELMARGINLOSS_H

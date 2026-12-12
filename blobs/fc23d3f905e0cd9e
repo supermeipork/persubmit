@@ -1,0 +1,21 @@
+/*!
+ * \file pad_v3_grad_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _PADV3GRAD_TILING_DATA_H_
+#define _PADV3GRAD_TILING_DATA_H_
+
+struct PadV3GradTilingData {
+    int64_t totalNum = 0;     // 总元素数量
+    int64_t blockFactor = 1;  // 每个核处理的元素数量
+    int64_t ubFactor = 0;     // 每次 UB 循环处理的元素数量
+    // ---- PadV3Grad 专用字段 ----
+    int64_t nd = 0;           // 输入维度数（<= 8）
+    int64_t inShape[8] = {0, 0, 0, 0, 0, 0, 0, 0};  // 输入（已 pad）形状
+    int32_t modeCode = 2;     // 0 constant, 1 edge/replicate, 2 reflect, 3 symmetric, 4 circular
+    int32_t padContig = 1;    // 1: paddings = [f0,b0,f1,b1,...]；0: 前半 front 后半 back
+    int32_t isPad64 = 0;      // 1: paddings 为 int64，0: int32
+    int32_t rsv = 0;
+};
+#endif

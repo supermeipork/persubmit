@@ -1,0 +1,690 @@
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+#ifndef CONFUSIONTRANSPOSED_H
+#define CONFUSIONTRANSPOSED_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "confusion_transpose_d_tiling_data.h"
+#include "confusion_transpose_d_tiling_key.h"
+
+namespace NsConfusionTransposeD {
+
+using namespace AscendC;
+
+constexpr int32_t CTD_BUFFER_NUM = 2;
+
+
+
+
+
+
+
+constexpr int64_t CTD_TBIG = 64;
+
+class ConfusionTransposeD {
+public:
+    __aicore__ inline ConfusionTransposeD() {}
+
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR y, const ConfusionTransposeDTilingData* tilingData)
+    {
+        td_ = *tilingData;
+        x_.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(x));
+        y_.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(y));
+        if (td_.totalNum == 0) {
+            return;
+        }
+        const int64_t es = td_.elemSize;
+        const int64_t step = Step();
+
+        
+
+        
+
+        
+
+        
+
+        useRun_ = false;
+        if (td_.mode == 0 && td_.outerNum >= 2 && td_.tileRows > 0 && td_.tileCols > 0) {
+            const int64_t dRow0 = RowBase(1) - RowBase(0);
+            if (dRow0 == 1) {
+                useRun_ = true;
+            }
+        }
+
+        
+
+        
+
+        
+
+        
+
+        
+
+        
+
+        useTranspose16_ = false;
+        useTransposeBig_ = false;
+        if (td_.mode == 0 && useRun_ && es == 2 &&
+            td_.outerNum >= 16 && td_.innerLen >= 16 &&
+            RowBase(td_.outerNum - 1) == td_.outerNum - 1) {
+            useTranspose16_ = true;
+            if (td_.outerNum >= CTD_TBIG && td_.innerLen >= CTD_TBIG &&
+                (td_.innerLen % 16) == 0) {
+                useTransposeBig_ = true;
+            }
+        }
+
+        if (td_.mode == 0 && useRun_) {
+            
+
+            
+
+            
+
+            
+
+            
+
+            
+
+            
+
+            
+
+            
+
+            
+
+            int64_t pitch = 0, inB = 0, sc = 0;
+            if (useTranspose16_) {
+                pitch = (CTD_TBIG * es + 31) / 32 * 32;
+                inB = CTD_TBIG * pitch;
+                sc = (CTD_TBIG * es + 31) / 32 * 32;
+            } else {
+                pitch = (td_.tileCols * es + 31) / 32 * 32;
+                inB = td_.tileRows * pitch;
+                sc = (td_.tileRows * es + 31) / 32 * 32;
+            }
+            if (pitch < 32) pitch = 32;
+            if (inB < 32) inB = 32;
+            if (sc < 32) sc = 32;
+            inB = (inB + 31) / 32 * 32;
+            sc = (sc + 31) / 32 * 32;
+            edgePitch_ = pitch;
+            for (int32_t i = 0; i < CTD_BUFFER_NUM; ++i) {
+                pipe_.InitBuffer(inBuf_[i], inB);
+                pipe_.InitBuffer(scratch_[i], sc);
+            }
+            
+
+            
+
+            
+
+            
+
+            
+
+            
+
+            if (useTranspose16_) {
+                int64_t sub = 16 * 16 * es;
+                sub = (sub + 31) / 32 * 32;
+                for (int32_t i = 0; i < CTD_BUFFER_NUM; ++i) {
+                    pipe_.InitBuffer(trSrc_[i], sub);
+                    pipe_.InitBuffer(trDst_[i], sub);
+                }
+            }
+        } else if (td_.mode == 0) {
+            
+
+            
+
+            int64_t outBytes = (step * es + 31) / 32 * 32;
+            if (outBytes < 32) outBytes = 32;
+            int64_t inBytes = (((step - 1) * td_.innerStride + 1) * es + 31) / 32 * 32;
+            if (inBytes < 32) inBytes = 32;
+            for (int32_t i = 0; i < CTD_BUFFER_NUM; ++i) {
+                pipe_.InitBuffer(inBuf_[i], inBytes);
+                pipe_.InitBuffer(outBuf_[i], outBytes);
+            }
+        } else {
+            
+
+            int64_t outBytes = (step * es + 31) / 32 * 32;
+            if (outBytes < 32) outBytes = 32;
+            for (int32_t i = 0; i < CTD_BUFFER_NUM; ++i) {
+                pipe_.InitBuffer(outBuf_[i], outBytes);
+            }
+        }
+    }
+
+    __aicore__ inline void Process()
+    {
+        if (td_.totalNum == 0) {
+            return;
+        }
+        if (td_.mode == 0 && useTransposeBig_) {
+            ProcessTransposeBig();
+            return;
+        }
+        if (td_.mode == 0 && useTranspose16_) {
+            ProcessTranspose16();
+            return;
+        }
+        if (td_.mode == 0 && useRun_) {
+            ProcessTiled();
+            return;
+        }
+        ProcessSegments();
+    }
+
+private:
+    __aicore__ inline int64_t Min(int64_t a, int64_t b) { return a < b ? a : b; }
+    __aicore__ inline int64_t Step() { return td_.ubFactor > 0 ? td_.ubFactor : 1; }
+
+    template <HardEvent E>
+    __aicore__ inline void Sync()
+    {
+        auto id = pipe_.FetchEventID(E);
+        SetFlag<E>(id);
+        WaitFlag<E>(id);
+    }
+
+    __aicore__ inline void WaitForReuse()
+    {
+        Sync<HardEvent::MTE3_MTE2>();
+        Sync<HardEvent::MTE3_S>();
+    }
+
+    __aicore__ inline int64_t RowBase(int64_t row)
+    {
+        int64_t base = 0;
+        for (int64_t j = 0; j < td_.rank - 1; ++j) {
+            const int64_t c = (row / td_.rowStride[j]) % td_.dims[j];
+            base += c * td_.inStride[j];
+        }
+        return base;
+    }
+
+    __aicore__ inline void GmToUb(LocalTensor<uint8_t>& dst, int64_t gmByte, int64_t nBytes)
+    {
+        if (nBytes <= 0) {
+            return;
+        }
+        
+
+        
+
+        DataCopyExtParams cp{1, static_cast<uint32_t>(nBytes), 0, 0, 0};
+        DataCopyPadExtParams<uint8_t> pad{false, 0, 0, 0};
+        DataCopyPad(dst, x_[gmByte], cp, pad);
+        Sync<HardEvent::MTE2_S>();
+    }
+
+    __aicore__ inline void UbToGm(LocalTensor<uint8_t>& src, int64_t gmByte, int64_t nBytes)
+    {
+        if (nBytes <= 0) {
+            return;
+        }
+        
+
+        
+
+        DataCopyExtParams cp{1, static_cast<uint32_t>(nBytes), 0, 0, 0};
+        DataCopyPad(y_[gmByte], src, cp);
+    }
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    __aicore__ inline void ProcessSegments()
+    {
+        const int64_t tile = td_.tileElems > 0 ? td_.tileElems : 1;
+        const int64_t tiles = (td_.totalNum + tile - 1) / tile;
+        int64_t seg = 0;
+        for (int64_t t = GetBlockIdx(); t < tiles; t += GetBlockNum()) {
+            int64_t begin = t * tile;
+            const int64_t end = Min(td_.totalNum, begin + tile);
+            while (begin < end) {
+                const int32_t slot = static_cast<int32_t>(seg & 1);
+                if (seg >= CTD_BUFFER_NUM) {
+                    WaitForReuse();
+                }
+                int64_t len = 0;
+                if (td_.mode == 2) {
+                    len = Min(Step(), end - begin);
+                    CopyIdentity(begin, len, slot);
+                } else {
+                    const int64_t row = begin / td_.innerLen;
+                    const int64_t k0 = begin % td_.innerLen;
+                    len = Min(Min(td_.innerLen - k0, end - begin), Step());
+                    if (td_.mode == 1) {
+                        CopyContiguous(row, k0, len, slot);
+                    } else {
+                        CopyStrided(row, k0, len, slot);
+                    }
+                }
+                begin += len;
+                ++seg;
+            }
+        }
+        if (seg > 0) {
+            WaitForReuse();
+        }
+    }
+
+    __aicore__ inline void CopyContiguous(int64_t row, int64_t k0, int64_t len, int32_t slot)
+    {
+        const int64_t base = RowBase(row) + k0;
+        const int64_t nBytes = len * td_.elemSize;
+        LocalTensor<uint8_t> local = outBuf_[slot].Get<uint8_t>();
+        GmToUb(local, base * td_.elemSize, nBytes);
+        Sync<HardEvent::MTE2_MTE3>();
+        Sync<HardEvent::S_MTE3>();
+        UbToGm(local, (row * td_.innerLen + k0) * td_.elemSize, nBytes);
+    }
+
+    __aicore__ inline void CopyStrided(int64_t row, int64_t k0, int64_t len, int32_t slot)
+    {
+        const int64_t base = RowBase(row);
+        const int64_t srcBase = base + k0 * td_.innerStride;
+        const int64_t span = (len - 1) * td_.innerStride + 1;
+        LocalTensor<uint8_t> in = inBuf_[slot].Get<uint8_t>();
+        LocalTensor<uint8_t> out = outBuf_[slot].Get<uint8_t>();
+        GmToUb(in, srcBase * td_.elemSize, span * td_.elemSize);
+        Sync<HardEvent::MTE2_MTE3>();
+        Sync<HardEvent::S_MTE3>();
+        for (int64_t i = 0; i < len; ++i) {
+            for (int64_t b = 0; b < td_.elemSize; ++b) {
+                out.SetValue(i * td_.elemSize + b,
+                             in.GetValue((i * td_.innerStride) * td_.elemSize + b));
+            }
+        }
+        Sync<HardEvent::S_MTE3>();
+        UbToGm(out, (row * td_.innerLen + k0) * td_.elemSize, len * td_.elemSize);
+    }
+
+    __aicore__ inline void CopyIdentity(int64_t begin, int64_t len, int32_t slot)
+    {
+        const int64_t nBytes = len * td_.elemSize;
+        LocalTensor<uint8_t> local = outBuf_[slot].Get<uint8_t>();
+        GmToUb(local, begin * td_.elemSize, nBytes);
+        Sync<HardEvent::MTE2_MTE3>();
+        Sync<HardEvent::S_MTE3>();
+        UbToGm(local, begin * td_.elemSize, nBytes);
+    }
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    __aicore__ inline void ProcessTranspose16()
+    {
+        const int64_t B = 16;
+        const int64_t nRowBlocks = (td_.outerNum + B - 1) / B;
+        const int64_t nColBlocks = (td_.innerLen + B - 1) / B;
+        const int64_t totalBlocks = nRowBlocks * nColBlocks;
+        int64_t seg = 0;
+        for (int64_t tid = GetBlockIdx(); tid < totalBlocks; tid += GetBlockNum()) {
+            const int64_t rb = tid / nColBlocks;
+            const int64_t cb = tid % nColBlocks;
+            const int64_t r0 = rb * B;
+            const int64_t k0 = cb * B;
+            const int64_t tr = Min(td_.outerNum - r0, B);
+            const int64_t tk = Min(td_.innerLen - k0, B);
+            const int32_t slot = static_cast<int32_t>(seg & 1);
+            if (seg >= CTD_BUFFER_NUM) {
+                WaitForReuse();
+            }
+            if (tr == B && tk == B) {
+                CopyTileTranspose16(r0, k0, slot);
+            } else {
+                CopyStridedTiled(r0, k0, tr, tk, slot);
+            }
+            ++seg;
+        }
+        if (seg > 0) {
+            WaitForReuse();
+        }
+    }
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    __aicore__ inline void CopyTileTranspose16(int64_t r0, int64_t k0, int32_t slot)
+    {
+        const int64_t es = td_.elemSize;
+        const int64_t B = 16;
+        const int64_t blockLen = B * es;          
+
+        LocalTensor<uint8_t> srcUb = trSrc_[slot].Get<uint8_t>();
+        LocalTensor<uint8_t> dstUb = trDst_[slot].Get<uint8_t>();
+
+        
+
+        const int64_t srcPitch = td_.innerStride * es;   
+
+        const int64_t readBase = (r0 + k0 * td_.innerStride) * es;
+        if (srcPitch >= blockLen) {
+            const int64_t srcGap = srcPitch - blockLen;  
+
+            DataCopyExtParams cpR{static_cast<uint16_t>(B),
+                                  static_cast<uint32_t>(blockLen),
+                                  static_cast<uint32_t>(srcGap), 0, 0};
+            DataCopyPadExtParams<uint8_t> padR{false, 0, 0, 0};
+            DataCopyPad(srcUb, x_[readBase], cpR, padR);
+        } else {
+            
+
+            for (int64_t j = 0; j < B; ++j) {
+                const int64_t base = r0 + (k0 + j) * td_.innerStride;
+                LocalTensor<uint8_t> srcRow = srcUb[j * B * es];
+                GmToUb(srcRow, base * es, B * es);
+            }
+        }
+        Sync<HardEvent::MTE2_V>();   
+
+        Transpose(trDst_[slot].Get<uint16_t>(), trSrc_[slot].Get<uint16_t>());
+        Sync<HardEvent::V_MTE3>();   
+
+
+        
+
+        const int64_t dstPitch = td_.innerLen * es;      
+
+        const int64_t outBase = (r0 * td_.innerLen + k0) * es;
+        if (dstPitch >= blockLen) {
+            const int64_t dstGap = dstPitch - blockLen;  
+
+            DataCopyExtParams cpW{static_cast<uint16_t>(B),
+                                  static_cast<uint32_t>(blockLen),
+                                  0, static_cast<uint32_t>(dstGap), 0};
+            DataCopyPad(y_[outBase], dstUb, cpW);
+        } else {
+            
+
+            for (int64_t i = 0; i < B; ++i) {
+                const int64_t outElem = (r0 + i) * td_.innerLen + k0;
+                LocalTensor<uint8_t> dstRow = dstUb[i * B * es];
+                UbToGm(dstRow, outElem * es, B * es);
+            }
+        }
+    }
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    __aicore__ inline void ProcessTransposeBig()
+    {
+        const int64_t G = CTD_TBIG;          
+
+        const int64_t S = 16;                 
+
+        const int64_t nRowBlocks = (td_.outerNum + G - 1) / G;
+        const int64_t nColBlocks = (td_.innerLen + G - 1) / G;
+        const int64_t totalBlocks = nRowBlocks * nColBlocks;
+        int64_t seg = 0;
+        for (int64_t tid = GetBlockIdx(); tid < totalBlocks; tid += GetBlockNum()) {
+            const int64_t r0 = (tid / nColBlocks) * G;
+            const int64_t k0 = (tid % nColBlocks) * G;
+            const int64_t gRows = Min(td_.outerNum - r0, G);
+            const int64_t gCols = Min(td_.innerLen - k0, G);
+            const int64_t nsr = (gRows + S - 1) / S;
+            const int64_t nsc = (gCols + S - 1) / S;
+            for (int64_t si = 0; si < nsr; ++si) {
+                for (int64_t sj = 0; sj < nsc; ++sj) {
+                    const int64_t r = r0 + si * S;
+                    const int64_t k = k0 + sj * S;
+                    const int64_t tr = Min(td_.outerNum - r, S);
+                    const int64_t tk = Min(td_.innerLen - k, S);
+                    const int32_t slot = static_cast<int32_t>(seg & 1);
+                    if (seg >= CTD_BUFFER_NUM) {
+                        WaitForReuse();
+                    }
+                    if (tr == S && tk == S) {
+                        CopyTileTranspose16(r, k, slot);
+                    } else {
+                        CopyStridedTiled(r, k, tr, tk, slot);
+                    }
+                    ++seg;
+                }
+            }
+        }
+        if (seg > 0) {
+            WaitForReuse();
+        }
+    }
+
+    
+
+    
+
+
+    
+
+    
+
+    
+
+    __aicore__ inline void ProcessTiled()
+    {
+        const int64_t TR = td_.tileRows > 0 ? td_.tileRows : 1;
+        const int64_t TK = td_.tileCols > 0 ? td_.tileCols : 1;
+        const int64_t nRowTiles = (td_.outerNum + TR - 1) / TR;
+        const int64_t nColTiles = (td_.innerLen + TK - 1) / TK;
+        const int64_t totalTiles = nRowTiles * nColTiles;
+        int64_t seg = 0;
+        for (int64_t tid = GetBlockIdx(); tid < totalTiles; tid += GetBlockNum()) {
+            const int64_t rb = tid / nColTiles;
+            const int64_t cb = tid % nColTiles;
+            const int64_t r0 = rb * TR;
+            const int64_t k0 = cb * TK;
+            const int64_t tr = Min(td_.outerNum - r0, TR);
+            const int64_t tk = Min(td_.innerLen - k0, TK);
+            const int32_t slot = static_cast<int32_t>(seg & 1);
+            if (seg >= CTD_BUFFER_NUM) {
+                WaitForReuse();
+            }
+            CopyStridedTiled(r0, k0, tr, tk, slot);
+            ++seg;
+        }
+        if (seg > 0) {
+            WaitForReuse();
+        }
+    }
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    __aicore__ inline void CopyStridedTiled(int64_t r0, int64_t k0, int64_t tr, int64_t tk, int32_t slot)
+    {
+        const int64_t es = td_.elemSize;
+        const int64_t pitch = edgePitch_;   
+
+        LocalTensor<uint8_t> inB = inBuf_[slot].Get<uint8_t>();
+        LocalTensor<uint8_t> sc = scratch_[slot].Get<uint8_t>();
+
+        for (int64_t j = 0; j < tk; ++j) {
+            int64_t i = 0;
+            while (i < tr) {
+                const int64_t runBaseRow = r0 + i;
+                const int64_t base = RowBase(runBaseRow) + (k0 + j) * td_.innerStride;
+                int64_t runLen = 1;
+                while (i + runLen < tr) {
+                    const int64_t nxt =
+                        RowBase(runBaseRow + runLen) + (k0 + j) * td_.innerStride;
+                    if (nxt == base + runLen) {
+                        ++runLen;
+                    } else {
+                        break;
+                    }
+                }
+                Sync<HardEvent::S_MTE2>();
+                GmToUb(sc, base * es, runLen * es);
+                
+
+                for (int64_t p = 0; p < runLen; ++p) {
+                    const int64_t outOff = (i + p) * pitch + j * es;
+                    const int64_t inOff = p * es;
+                    for (int64_t b = 0; b < es; ++b) {
+                        inB.SetValue(outOff + b, sc.GetValue(inOff + b));
+                    }
+                }
+                i += runLen;
+            }
+        }
+        Sync<HardEvent::S_MTE3>();
+
+        
+
+        for (int64_t i = 0; i < tr; ++i) {
+            const int64_t outElem = (r0 + i) * td_.innerLen + k0;
+            
+
+            LocalTensor<uint8_t> rowSlice = inB[i * pitch];
+            UbToGm(rowSlice, outElem * es, tk * es);
+        }
+    }
+
+private:
+    TPipe pipe_;
+    TBuf<QuePosition::VECCALC> inBuf_[CTD_BUFFER_NUM];
+    TBuf<QuePosition::VECCALC> outBuf_[CTD_BUFFER_NUM];
+    TBuf<QuePosition::VECCALC> scratch_[CTD_BUFFER_NUM];
+    TBuf<QuePosition::VECCALC> trSrc_[CTD_BUFFER_NUM];   
+
+    TBuf<QuePosition::VECCALC> trDst_[CTD_BUFFER_NUM];   
+
+    GlobalTensor<uint8_t> x_;
+    GlobalTensor<uint8_t> y_;
+    ConfusionTransposeDTilingData td_;
+    bool useRun_ = false;
+    bool useTranspose16_ = false;
+    bool useTransposeBig_ = false;
+    int64_t edgePitch_ = 32;
+};
+
+} 
+
+#endif 
+

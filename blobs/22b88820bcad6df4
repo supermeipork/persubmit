@@ -1,0 +1,29 @@
+/*!
+ * \file strided_slice_grad_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _STRIDEDSLICEGRAD_TILING_DATA_H_
+#define _STRIDEDSLICEGRAD_TILING_DATA_H_
+
+struct StridedSliceGradTilingData {
+    int64_t totalNum = 0;     // dy 总元素数量
+    int64_t blockFactor = 1;  // 每个核处理的 dy 元素数量
+    int64_t ubFactor = 0;     // UB 每次循环处理的元素数量（32B 对齐）
+    // ---- R1 追加字段（只在末尾追加，不改原字段名/序）----
+    int64_t usedCores = 1;      // 实际启用核数（与 SetBlockDim 一致）
+    int64_t rank = 0;           // shape 输入的元素个数（原张量秩）
+    int64_t beginMask = 0;      // 5 个 mask 属性由 tiling 从 attr 透传
+    int64_t endMask = 0;
+    int64_t ellipsisMask = 0;
+    int64_t newAxisMask = 0;
+    int64_t shrinkAxisMask = 0;
+    int64_t idxIsInt64 = 0;     // shape/begin/end/strides 是否为 int64（1=是）
+    int64_t specLen = 0;        // begin/end/strides 的元素个数（slice 规格数，R6 追加）
+    // ---- R13 追加字段：三个下标张量各自的元素个数（允许互不相同，官方 infershape 的
+    //      GetMaxStridedLen 就是取 max）。kernel 对「短张量」用默认值补齐，杜绝越界读。
+    int64_t lenBegin = 0;
+    int64_t lenEnd = 0;
+    int64_t lenStrides = 0;
+};
+#endif

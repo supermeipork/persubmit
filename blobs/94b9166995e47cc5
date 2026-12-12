@@ -1,0 +1,755 @@
+/*!
+ * \file ctc_loss_v2.h
+ * \brief CtcLossV2 算子 kernel 实现（逐位复刻 910B 内置 TIK 实现语义）
+ *
+ * 语义要点（对应 samples/reference.py）：
+ *   1) 每行只计算窗口 [start(t), end(t))，窗口外一律 -inf（不是靠递推自然得到）；
+ *   2) 三路 logadd 不做 -inf 保护：窗口内三路全 -inf 时得到 nan，必须让 nan 自然产生；
+ *   3) 第 0 行不走递推：dst[0]=lp[blank]，dst[1]=lp[tgt[0]]（tgt[0]<0 用 blank），其余 -inf；
+ *   4) loss = -logadd(dst[2*s_i], dst[2*s_i-1])，含 all(-inf) -> +inf 与 nan 分支；
+ *   5) t_i < s_i 时不写 log_alpha，loss = inf（zero_infinity 时 0）。
+ *
+ * 行内向量化：状态 s 的递推只用 dst[s]、dst[s-1]、dst[s-2]。
+ * 移位用向量指令实现：dst[s-1] = ShiftLeft(prev, 1)（低 32 位清零），
+ * dst[s-2] = ShiftLeft(prev, 2)（低 33 位清零，靠 vsubrelu 把负残差夹到 0），
+ * 再按「奇状态且标签与前一标签不同」用两次 Select 把 dst[s-2] 掩到 -inf 前缀。
+ * float 被当作 uint32 位模式搬运，是精确逐位复制，不引入舍入误差。
+ * （count 形态的 Gather 在 910B 上对本用例返回错误结果，已弃用。）
+ */
+
+#ifndef CTCLOSSV2_H
+#define CTCLOSSV2_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "ctc_loss_v2_tiling_data.h"
+#include "ctc_loss_v2_tiling_key.h"
+
+#ifndef INFINITY
+#define INFINITY (__builtin_inff())
+#endif
+
+namespace NsCtcLossV2 {
+
+using namespace AscendC;
+
+constexpr int32_t BUFFER_NUM = 2;
+
+// 状态区前面的 -inf 前缀元素个数（8 个 float = 32B，保证状态视图地址 32B 对齐）
+constexpr int64_t SENT_ELEMS = 8;
+// 状态区尾部预留：移位链要读到 s = wOp-1 之后再 +2 个元素
+constexpr int64_t TAIL_ELEMS = 64;
+// 910B 单核 UB 大小（字节）。tilingData 里不能带平台信息（UT 的期望串是固定的），
+// 这里按芯片常量估算状态分段上限，宁可保守。
+constexpr uint32_t UB_BYTES_910B = 192U * 1024U;
+// 大块浮点缓冲切成几个槽位：p/q/l2/l3/sh1/sh2/mx/mx2/t1/t2/t3/t4/e1/e2/e3/clp/tgtDiff/tmp
+// 注意：所有向量指令都**不允许 dst 与 src 指向同一块**（ICPU 模式下 HighLevelApiCheck
+// 会直接报 TensorReuseLoopCheck 并中断 kernel），因此每步都换一个槽位。
+constexpr int64_t FLOAT_SLOTS = 18;
+
+__aicore__ inline int64_t AlignUp8(int64_t v)
+{
+    return (v + 7) / 8 * 8;
+}
+
+__aicore__ inline int64_t AlignUp32(int64_t v)
+{
+    return (v + 31) / 32 * 32;
+}
+
+// ---------------------------------------------------------------------------
+// 流水线同步小工具（与官方 ctc_loss_v3 kernel 一致的写法）
+// ---------------------------------------------------------------------------
+__aicore__ inline void SyncSToV()
+{
+    event_t id = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));
+    SetFlag<HardEvent::S_V>(id);
+    WaitFlag<HardEvent::S_V>(id);
+}
+
+__aicore__ inline void SyncVToS()
+{
+    event_t id = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));
+    SetFlag<HardEvent::V_S>(id);
+    WaitFlag<HardEvent::V_S>(id);
+}
+
+__aicore__ inline void SyncMTE2ToV()
+{
+    event_t id = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+    SetFlag<HardEvent::MTE2_V>(id);
+    WaitFlag<HardEvent::MTE2_V>(id);
+}
+
+__aicore__ inline void SyncVToMTE3()
+{
+    event_t id = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
+    SetFlag<HardEvent::V_MTE3>(id);
+    WaitFlag<HardEvent::V_MTE3>(id);
+}
+
+__aicore__ inline void SyncMTE3ToV()
+{
+    event_t id = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_V));
+    SetFlag<HardEvent::MTE3_V>(id);
+    WaitFlag<HardEvent::MTE3_V>(id);
+}
+
+__aicore__ inline void SyncSToMTE3()
+{
+    event_t id = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_MTE3));
+    SetFlag<HardEvent::S_MTE3>(id);
+    WaitFlag<HardEvent::S_MTE3>(id);
+}
+
+__aicore__ inline void SyncVToV()
+{
+    event_t id = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_V));
+    SetFlag<HardEvent::V_V>(id);
+    WaitFlag<HardEvent::V_V>(id);
+}
+
+__aicore__ inline void SyncMTE3ToMTE2()
+{
+    event_t id = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE3_MTE2));
+    SetFlag<HardEvent::MTE3_MTE2>(id);
+    WaitFlag<HardEvent::MTE3_MTE2>(id);
+}
+
+// ---------------------------------------------------------------------------
+// UB 缓冲视图
+// ---------------------------------------------------------------------------
+struct CtcLossV2Bufs {
+    LocalTensor<float> p;    // 上一行状态（含 -inf 前缀）
+    LocalTensor<float> q;    // 当前行状态
+    LocalTensor<float> l2;   // 上一行状态左移 1 个元素（= prev[s-1]，位模式搬运）
+    LocalTensor<float> l3;   // 上一行状态左移 2 个元素（= prev[s-2]）
+    LocalTensor<float> sh1;  // 移位中转：按 32 位加掩码（负残差仍为负）
+    LocalTensor<float> sh2;  // 移位中转：低 33 位清零后的位模式
+    LocalTensor<float> mx;   // max(l2, l3)
+    LocalTensor<float> mx2;  // max(prev, mx)
+    LocalTensor<float> t1;
+    LocalTensor<float> t2;
+    LocalTensor<float> t3;
+    LocalTensor<float> t4;
+    LocalTensor<float> e1;
+    LocalTensor<float> e2;
+    LocalTensor<float> e3;
+    LocalTensor<float> clp;
+    LocalTensor<float> tmp;  // loss 尾部的 exp/log 标量中转
+    LocalTensor<float> lpRow;  // 第 t 行 log_probs（float）
+    LocalTensor<half> lpRowH;  // half 输入时的中转（也用于 half 输出的 4B 写入中转）
+    LocalTensor<uint32_t> iota;    // 位模式 0x3E800000|i：第 0 位 = 奇偶
+    LocalTensor<uint32_t> oddMask; // iota 左移 31 位后的奇偶选择张量
+    LocalTensor<float> iotaVal;    // 同一块 buffer 的 float 视图（窗口比较用）
+    LocalTensor<uint8_t> maskA;
+    LocalTensor<uint8_t> maskB;
+    LocalTensor<float> tgtDiff;  // 标签变化标志（1.0 / 0.0），行内复用
+    LocalTensor<int32_t> incS;
+    LocalTensor<int32_t> incE;
+};
+
+template <typename T>
+class CtcLossV2 {
+public:
+    __aicore__ inline CtcLossV2(){};
+
+    __aicore__ inline void Init(GM_ADDR log_probs, GM_ADDR targets, GM_ADDR input_lengths, GM_ADDR target_lengths,
+        GM_ADDR neg_log_likelihood, GM_ADDR log_alpha, const CtcLossV2TilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline void DoSample(int64_t n);
+    __aicore__ inline void DoBlock(int64_t n, int64_t sBase, int64_t blkLen);
+    __aicore__ inline void LoadLpRow(int64_t t, int64_t n);
+    __aicore__ inline void WriteRow(int64_t n, int64_t t, const LocalTensor<float>& states);
+    __aicore__ inline void WriteRowRange(int64_t n, int64_t t, int64_t sBase, int64_t len,
+        const LocalTensor<float>& states);
+    __aicore__ inline void WriteLoss(int64_t n, float value);
+    __aicore__ inline float ReadLp(int64_t t, int64_t n, int64_t col) const;
+    __aicore__ inline float ReadAlpha(int64_t t, int64_t n, int64_t s) const;
+    __aicore__ inline int64_t ReadTgt(int64_t n, int64_t j) const;
+    __aicore__ inline int64_t ReadInt(const GM_ADDR addr, int64_t idx, bool is64) const;
+
+private:
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> floatBuf;
+    TBuf<TPosition::VECCALC> lpBuf;
+    TBuf<TPosition::VECCALC> iotaBuf;
+    TBuf<TPosition::VECCALC> maskBuf;
+    TBuf<TPosition::VECCALC> incBuf;
+
+    GlobalTensor<T> logProbG;
+    GlobalTensor<T> logAlphaG;
+    GlobalTensor<T> negLogG;
+
+    CtcLossV2Bufs bufs;
+
+    GM_ADDR logProbAddr = nullptr;
+    GM_ADDR targetAddr = nullptr;
+    GM_ADDR inLenAddr = nullptr;
+    GM_ADDR tgtLenAddr = nullptr;
+    GM_ADDR negLogAddr = nullptr;
+    GM_ADDR logAlphaAddr = nullptr;
+
+    int64_t timeSteps = 0;    // T
+    int64_t batchSize = 0;    // N
+    int64_t numClasses = 0;   // C
+    int64_t maxTargetLen = 0; // targets 行长度
+    int64_t blank = 0;
+    int64_t blankCol = 0;     // 兜底后的 blank 列号
+    int64_t zeroInfinity = 0;
+    int64_t blockFactor = 1;
+    int64_t startN = 0;
+    int64_t endN = 0;
+
+    // 三个整数输入各自独立可以是 int32/int64（框架按 dtype 组合分派，不能假设三者一致）
+    bool tgt64 = false;
+    bool inLen64 = false;
+    bool tgtLen64 = false;
+
+    int64_t u = 0;  // 输出状态数 2*maxTargetLen+1
+    int64_t w = 0;  // 缓冲区状态数 max(u, 2)
+    int64_t wOp = 0; // 向量指令宽度（w 向上取整到 64 元素）
+    int64_t maskBytes = 0;
+    int64_t l = 0;  // 状态缓冲区长度（含前缀/尾部预留）
+    int64_t blkLen = 0; // 单次处理的状态分段长度（<= 平台给出的上限）
+    int64_t iotaCap = 0; // iota/inc 等辅助表的元素数上限
+};
+
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::Init(GM_ADDR log_probs, GM_ADDR targets, GM_ADDR input_lengths,
+    GM_ADDR target_lengths, GM_ADDR neg_log_likelihood, GM_ADDR log_alpha, const CtcLossV2TilingData* tilingData)
+{
+    logProbAddr = log_probs;
+    targetAddr = targets;
+    inLenAddr = input_lengths;
+    tgtLenAddr = target_lengths;
+    negLogAddr = neg_log_likelihood;
+    logAlphaAddr = log_alpha;
+
+    timeSteps = tilingData->timestep;
+    batchSize = tilingData->batchSize;
+    numClasses = tilingData->numClasses;
+    maxTargetLen = tilingData->maxTargetLen;
+    blank = tilingData->blank;
+    zeroInfinity = tilingData->zeroInfinity;
+    blockFactor = tilingData->blockFactor;
+    blankCol = (blank >= 0 && blank < numClasses) ? blank : 0;
+    tgt64 = (tilingData->targetDtype64 != 0);
+    inLen64 = (tilingData->inputLenDtype64 != 0);
+    tgtLen64 = (tilingData->targetLenDtype64 != 0);
+
+    // U 依赖 target_lengths 的**数据**（与 golden 的 s_max 一致）。
+    // tiling 阶段拿到的输入指针是设备地址、不能解引用，所以只能由 kernel 自己读：
+    // 按目标序列的维度行宽分配会远超实际需求（长稀疏 targets 直接撑爆 UB）。
+    int64_t maxTl = 0;
+    for (int64_t n = 0; n < batchSize; ++n) {
+        int64_t v = ReadInt(tgtLenAddr, n, tgtLen64);
+        if (v > maxTl) {
+            maxTl = v;
+        }
+    }
+    if (maxTl > maxTargetLen) {
+        maxTl = maxTargetLen;
+    }
+    u = 2 * maxTl + 1;
+    w = (u > 2) ? u : 2;
+    // CompareScalar/Select 要求 count*sizeof(T) 是 256B 的整数倍 ⇒ 向量指令一律按 64 元素对齐的宽度跑
+    wOp = ((w + 63) / 64) * 64;
+
+    // lp 行缓冲：float 视图要能当 Gather 的 src（宽度按 wOp），half 视图要能当 Cast 的中转（宽度按 wOp）
+    const int64_t classes = (numClasses > 0) ? numClasses : 1;
+    const int64_t lpElems = (wOp > classes) ? wOp : classes;
+    const int64_t lpBytes = AlignUp32(lpElems * static_cast<int64_t>(sizeof(float)));
+    const int64_t lpHBytes = AlignUp32(lpElems * static_cast<int64_t>(sizeof(half)));
+    // CompareScalar 的 dst 是逐 lane 一个 uint8，count=wOp ⇒ 至少要 wOp 字节（按 32B 对齐）。
+    // 旧写法 AlignUp32((wOp/64)*8) 只有 8 字节/64 lane，会让 maskB 与 maskA 重叠并越界读。
+    maskBytes = AlignUp32(AlignUp8(wOp));
+
+    // 实际可用 UB = 平台总量 - 固定开销；段长必须由它反算（不能只按名字常量估，否则大 S 直接越界）。
+    {
+        const int64_t fixedSlots = (SENT_ELEMS + TAIL_ELEMS) * FLOAT_SLOTS * static_cast<int64_t>(sizeof(float));
+        const int64_t auxBytes = 3 * wOp * static_cast<int64_t>(sizeof(uint32_t)) +
+            2 * wOp * static_cast<int64_t>(sizeof(int32_t)) + 2 * maskBytes + lpBytes + lpHBytes;
+        int64_t avail = static_cast<int64_t>(UB_BYTES_910B) - fixedSlots - auxBytes - 32 * 1024;
+        const int64_t perStateAll = FLOAT_SLOTS * static_cast<int64_t>(sizeof(float)) +
+            3 * static_cast<int64_t>(sizeof(uint32_t)) + 2 * static_cast<int64_t>(sizeof(int32_t));
+        int64_t cap = (avail > perStateAll) ? (avail / perStateAll) : 0;
+        cap &= ~static_cast<int64_t>(63);
+        if (cap < 64) {
+            cap = 64;
+        }
+        const int64_t whole = ((w + 63) / 64) * 64;
+        blkLen = (whole <= cap) ? whole : cap;
+    }
+    iotaCap = blkLen;
+
+    // 状态缓冲按段宽分配（不是整行 wOp）：wOp 很大时必须分段，否则 floatBuf 会直接超出 UB。
+    // 段内所有向量指令的 count 都是 bLen，所以只要 l >= bLen + 哨兵/尾巴即可。
+    l = AlignUp8(SENT_ELEMS + blkLen + TAIL_ELEMS);
+
+    pipe.InitBuffer(floatBuf, static_cast<int32_t>(FLOAT_SLOTS * l * static_cast<int64_t>(sizeof(float))));
+    pipe.InitBuffer(lpBuf, static_cast<int32_t>(lpBytes + lpHBytes));
+    // iotaBuf 切成三段：iotaVal | iota | oddMask，每段宽度取 wOp 与 blkLen 的较大者
+    const int64_t auxCap = (wOp > blkLen) ? wOp : blkLen;
+    pipe.InitBuffer(iotaBuf, static_cast<int32_t>(3 * auxCap * static_cast<int64_t>(sizeof(uint32_t))));
+    pipe.InitBuffer(maskBuf, static_cast<int32_t>(2 * maskBytes));
+    pipe.InitBuffer(incBuf, static_cast<int32_t>(2 * auxCap * static_cast<int64_t>(sizeof(int32_t))));
+
+    LocalTensor<float> all = floatBuf.Get<float>();
+    bufs.p = all[0 * l];
+    bufs.q = all[1 * l];
+    bufs.l2 = all[2 * l];
+    bufs.l3 = all[3 * l];
+    bufs.sh1 = all[4 * l];
+    bufs.sh2 = all[5 * l];
+    bufs.mx = all[6 * l];
+    bufs.mx2 = all[7 * l];
+    bufs.t1 = all[8 * l];
+    bufs.t2 = all[9 * l];
+    bufs.t3 = all[10 * l];
+    bufs.t4 = all[11 * l];
+    bufs.e1 = all[12 * l];
+    bufs.e2 = all[13 * l];
+    bufs.e3 = all[14 * l];
+    bufs.clp = all[15 * l];
+    bufs.tgtDiff = all[16 * l];
+    bufs.tmp = all[17 * l];
+
+    LocalTensor<float> lpAll = lpBuf.Get<float>();
+    bufs.lpRow = lpAll;
+    bufs.lpRowH = lpBuf.Get<half>()[lpBytes / static_cast<int64_t>(sizeof(half))];
+
+    bufs.iotaVal = iotaBuf.Get<float>();                       // 段0：float 下标
+    bufs.iota = iotaBuf.Get<uint32_t>()[auxCap];               // 段1：位模式 0x3F800000|i
+    bufs.oddMask = iotaBuf.Get<uint32_t>()[2 * auxCap];        // 段2：奇偶选择张量
+
+    LocalTensor<uint8_t> maskAll = maskBuf.Get<uint8_t>();
+    bufs.maskA = maskAll[0];
+    bufs.maskB = maskAll[maskBytes];
+
+    LocalTensor<int32_t> incAll = incBuf.Get<int32_t>();
+    bufs.incS = incAll[0];
+    bufs.incE = incAll[auxCap];
+
+    logProbG.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(logProbAddr), timeSteps * batchSize * classes);
+    logAlphaG.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(logAlphaAddr), batchSize * timeSteps * u);
+    negLogG.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(negLogAddr), batchSize);
+
+    const int64_t blockId = static_cast<int64_t>(GetBlockIdx());
+    startN = blockId * blockFactor;
+    endN = startN + blockFactor;
+    if (endN > batchSize) {
+        endN = batchSize;
+    }
+
+    // ---------------- 下标表预计算（与样本无关，一次性做好） ----------------
+    // iotaVal[i] = i（float 精确整数）：窗口边界比较 ComparingScalar 直接用整数，不能带 ±0.5 偏移。
+    // iota[i] = 0x3F800000 | i：第 0 位携带 i 的奇偶性（浮点比较要把 1.0f 的尾数位写满，见下）。
+    // oddMask[i] = iota[i] << 31：奇数元素得 0x80000000，作为 Select 的逐位选择张量。
+    // 注意三段必须各自独立存放：曾把 iotaVal 与 iota 叠在同一块 buffer 上，写位模式会把 float 视图污染成 0.0039。
+    const int32_t iotaW = static_cast<int32_t>(auxCap);
+    for (int32_t i = 0; i < iotaW; ++i) {
+        bufs.iotaVal.SetValue(i, static_cast<float>(i));
+        bufs.iota.SetValue(static_cast<int32_t>(i), static_cast<uint32_t>(i));
+    }
+    SyncSToV();
+    ShiftLeft(bufs.oddMask, bufs.iota, static_cast<uint32_t>(31), iotaW);
+    SyncVToS();
+}
+
+template <typename T>
+__aicore__ inline float CtcLossV2<T>::ReadLp(int64_t t, int64_t n, int64_t col) const
+{
+    __gm__ T* lp = reinterpret_cast<__gm__ T*>(logProbAddr);
+    return static_cast<float>(lp[(t * batchSize + n) * numClasses + col]);
+}
+
+template <typename T>
+__aicore__ inline float CtcLossV2<T>::ReadAlpha(int64_t t, int64_t n, int64_t s) const
+{
+    // 回读已经写出的 log_alpha 行：分段推进时段首依赖的前一行状态落在上一段里。
+    __gm__ T* la = reinterpret_cast<__gm__ T*>(logAlphaAddr);
+    return static_cast<float>(la[(n * timeSteps + t) * u + s]);
+}
+
+template <typename T>
+__aicore__ inline int64_t CtcLossV2<T>::ReadInt(const GM_ADDR addr, int64_t idx, bool is64) const
+{
+    // targets / input_lengths / target_lengths 的整数输入：按 tiling 记录的各自 dtype 读取。
+    if (is64) {
+        return static_cast<int64_t>(reinterpret_cast<__gm__ const int64_t*>(addr)[idx]);
+    }
+    return static_cast<int64_t>(reinterpret_cast<__gm__ const int32_t*>(addr)[idx]);
+}
+
+template <typename T>
+__aicore__ inline int64_t CtcLossV2<T>::ReadTgt(int64_t n, int64_t j) const
+{
+    if (maxTargetLen <= 0 || j < 0) {
+        return -1;
+    }
+    if (j >= maxTargetLen) {
+        j = maxTargetLen - 1;
+    }
+    return ReadInt(targetAddr, n * maxTargetLen + j, tgt64);
+}
+
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::LoadLpRow(int64_t t, int64_t n)
+{
+    const int64_t offset = (t * batchSize + n) * numClasses;
+    if constexpr (sizeof(T) == sizeof(float)) {
+        DataCopyExtParams params(1, static_cast<uint32_t>(numClasses * static_cast<int64_t>(sizeof(float))), 0, 0, 0);
+        DataCopyPadExtParams<float> padParams(false, 0, 0, 0.0f);
+        DataCopyPad(bufs.lpRow, logProbG[offset], params, padParams);
+    } else {
+        DataCopyExtParams params(1, static_cast<uint32_t>(numClasses * static_cast<int64_t>(sizeof(half))), 0, 0, 0);
+        DataCopyPadExtParams<half> padParams(false, 0, 0, static_cast<half>(0));
+        DataCopyPad(bufs.lpRowH, logProbG[offset], params, padParams);
+    }
+}
+
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::WriteRow(int64_t n, int64_t t, const LocalTensor<float>& states)
+{
+    const int64_t offset = (n * timeSteps + t) * u;
+    if constexpr (sizeof(T) == sizeof(float)) {
+        DataCopyExtParams params(1, static_cast<uint32_t>(u * static_cast<int64_t>(sizeof(float))), 0, 0, 0);
+        DataCopyPad(logAlphaG[offset], states, params);
+    } else {
+        // half 输出：先 Cast 到 half 中转缓冲再写（Cast 的 count 按 32B 对齐到 wOp）
+        Cast(bufs.lpRowH, states, RoundMode::CAST_RINT, static_cast<int32_t>(wOp));
+        SyncVToMTE3();
+        DataCopyExtParams params(1, static_cast<uint32_t>(u * static_cast<int64_t>(sizeof(half))), 0, 0, 0);
+        DataCopyPad(logAlphaG[offset], bufs.lpRowH, params);
+    }
+}
+
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::WriteRowRange(int64_t n, int64_t t, int64_t sBase, int64_t len,
+    const LocalTensor<float>& states)
+{
+    if (len <= 0) {
+        return;
+    }
+    const int64_t offset = (n * timeSteps + t) * u + sBase;
+    if constexpr (sizeof(T) == sizeof(float)) {
+        DataCopyExtParams params(1, static_cast<uint32_t>(len * static_cast<int64_t>(sizeof(float))), 0, 0, 0);
+        DataCopyPad(logAlphaG[offset], states, params);
+    } else {
+        Cast(bufs.lpRowH, states, RoundMode::CAST_RINT, static_cast<int32_t>(len));
+        SyncVToMTE3();
+        DataCopyExtParams params(1, static_cast<uint32_t>(len * static_cast<int64_t>(sizeof(half))), 0, 0, 0);
+        DataCopyPad(logAlphaG[offset], bufs.lpRowH, params);
+    }
+}
+
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::WriteLoss(int64_t n, float value)
+{
+    if constexpr (sizeof(T) == sizeof(float)) {
+        bufs.tmp.SetValue(0, value);
+        SyncSToMTE3();
+        DataCopyExtParams params(1, static_cast<uint32_t>(sizeof(float)), 0, 0, 0);
+        DataCopyPad(negLogG[n], bufs.tmp, params);
+    } else {
+        bufs.lpRowH.SetValue(0, static_cast<half>(value));
+        SyncSToMTE3();
+        DataCopyExtParams params(1, static_cast<uint32_t>(sizeof(half)), 0, 0, 0);
+        DataCopyPad(negLogG[n], bufs.lpRowH, params);
+    }
+}
+
+
+
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::DoSample(int64_t n)
+{
+    const int64_t t_i = ReadInt(inLenAddr, n, inLen64);
+    const int64_t s_i = ReadInt(tgtLenAddr, n, tgtLen64);
+
+    // golden：t_i < s_i 时不写 log_alpha，loss = inf / 0
+    if (t_i < s_i) {
+        WriteLoss(n, (zeroInfinity != 0) ? 0.0f : INFINITY);
+        return;
+    }
+
+    // 一次能把全部状态放进 UB ⇒ 单段跑完
+    if (blkLen >= wOp) {
+        DoBlock(n, 0, wOp);
+        return;
+    }
+    // 状态数超出 UB 上限：按 blkLen 逐段推进。
+    // 段间依赖只向后看 2 个状态（l2=s-1、l3=s-2），所以每段开头从 GM 的上一行回读 2 个状态即可，
+    // 不需要把整行跨段留在 UB 里。
+    for (int64_t sBase = 0; sBase < wOp; sBase += blkLen) {
+        DoBlock(n, sBase, blkLen);
+    }
+}
+
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::DoBlock(int64_t n, int64_t sBase, int64_t bLen)
+{
+    const int64_t t_i = ReadInt(inLenAddr, n, inLen64);
+    const int64_t s_i = ReadInt(tgtLenAddr, n, tgtLen64);
+    // 段长必须 64 对齐（向量指令要求 count*sizeof(T) 为 256B 倍数）；最后一段补齐到 wOp 尾部
+    if (sBase + bLen > wOp) {
+        bLen = wOp - sBase;
+    }
+
+    // ---------------- 标量预计算：count_trace -> s_inc / e_inc ----------------
+    LocalTensor<int32_t> incS = bufs.incS;
+    LocalTensor<int32_t> incE = bufs.incE;
+    for (int64_t i = 0; i < wOp; ++i) {
+        incS.SetValue(static_cast<int32_t>(i), 0);
+        incE.SetValue(static_cast<int32_t>(i), 0);
+    }
+    const int64_t sTrace = (s_i > maxTargetLen) ? maxTargetLen : s_i;
+    int64_t repeats = 0;
+    int64_t idxCounter = 1;
+    incS.SetValue(0, 1);
+    for (int64_t k = 1; k < sTrace; ++k) {
+        if (idxCounter + 1 >= w) {
+            break;
+        }
+        const int64_t left = ReadTgt(n, k - 1);
+        const int64_t right = ReadTgt(n, k);
+        if (left == right) {
+            incS.SetValue(static_cast<int32_t>(idxCounter), 1);
+            incE.SetValue(static_cast<int32_t>(idxCounter - 1), 1);
+            incS.SetValue(static_cast<int32_t>(idxCounter + 1), 1);
+            incE.SetValue(static_cast<int32_t>(idxCounter), 1);
+            idxCounter += 2;
+            ++repeats;
+        } else {
+            incS.SetValue(static_cast<int32_t>(idxCounter), 2);
+            incE.SetValue(static_cast<int32_t>(idxCounter - 1), 2);
+            idxCounter += 1;
+        }
+    }
+    incE.SetValue(static_cast<int32_t>(idxCounter - 1), 1);
+    SyncSToV();
+
+    // ---------------- tgtDiff：哪些状态允许走 s-2 跳跃 ----------------
+    // golden: 仅当 s 为奇数、s != 1、且 tgt[s//2] != tgt[s//2 - 1] 时 l3 = dst[s-2]。
+    // 其余位置 l3 必须是 -inf，否则会多算一条不存在的转移。
+    for (int64_t j = 0; j < wOp; ++j) {
+        float allow = 0.0f;
+        if ((j % 2) == 1 && j >= 3 && j < w) {
+            const int64_t cur = ReadTgt(n, j / 2);
+            const int64_t prevTgt = ReadTgt(n, j / 2 - 1);
+            allow = (cur != prevTgt) ? 1.0f : 0.0f;
+        }
+        bufs.tgtDiff.SetValue(static_cast<int32_t>(j), allow);
+    }
+    SyncSToV();
+
+    // ---------------- 第 0 行（不走递推） ----------------
+    // 分段模式下本段只负责 [sBase, sBase+bLen) 这些状态，bLen 按 64 对齐。
+    const int32_t bI32 = static_cast<int32_t>(bLen);
+    Duplicate(bufs.p, -INFINITY, static_cast<int32_t>(l));
+    Duplicate(bufs.q, -INFINITY, static_cast<int32_t>(l));
+    SyncVToS();
+
+    if (sBase == 0) {
+        const int64_t firstTgt = ReadTgt(n, 0);
+        const float lp0Blank = ReadLp(0, n, blankCol);
+        const float lp0Tgt = (firstTgt >= 0 && firstTgt < numClasses) ? ReadLp(0, n, firstTgt) : lp0Blank;
+        bufs.p.SetValue(static_cast<int32_t>(SENT_ELEMS), lp0Blank);
+        if (w > 1) {
+            bufs.p.SetValue(static_cast<int32_t>(SENT_ELEMS + 1), lp0Tgt);
+        }
+        SyncSToV();
+    }
+
+    LocalTensor<float> finalStates = bufs.p[SENT_ELEMS];
+    if (t_i >= 1) {
+        const int64_t wlen = ((sBase + bLen) > w) ? (w - sBase) : bLen;
+        if (wlen > 0) {
+            WriteRowRange(n, 0, sBase, wlen, finalStates);
+            SyncMTE3ToV();
+        }
+    }
+
+    // ---------------- 第 t 行递推 ----------------
+    int64_t start = (repeats < t_i - s_i) ? 0 : 1;
+    int64_t end = 2;
+    for (int64_t t = 1; t < t_i; ++t) {
+        LocalTensor<float> prevBuf = ((t & 1) != 0) ? bufs.p : bufs.q;
+        LocalTensor<float> curBuf = ((t & 1) != 0) ? bufs.q : bufs.p;
+        LocalTensor<float> prevStates = prevBuf[SENT_ELEMS];
+
+        const int64_t remain = s_i + repeats - t_i + t;
+        if (remain >= 0 && remain < w) {
+            start += static_cast<int64_t>(incS.GetValue(static_cast<int32_t>(remain)));
+        }
+        if (t <= s_i + repeats && (t - 1) < w) {
+            end += static_cast<int64_t>(incE.GetValue(static_cast<int32_t>(t - 1)));
+        }
+        int64_t winStart = (start < 0) ? 0 : start;
+        int64_t winEnd = (end > w) ? w : end;
+        if (winStart > w) {
+            winStart = w;
+        }
+        if (winEnd < 0) {
+            winEnd = 0;
+        }
+
+        // 段内本地窗口：全局 [winStart, winEnd) 与本段 [sBase, sBase+bLen) 取交集再平移。
+        // 段外状态一律 -inf，前一行的窗口若越过本段边界，那些状态本段本来就不负责。
+        int64_t lo = (winStart > sBase) ? winStart : sBase;
+        int64_t hi = (winEnd < (sBase + bLen)) ? winEnd : (sBase + bLen);
+        if (hi > w) {
+            hi = w;
+        }
+        if (lo < sBase) {
+            lo = sBase;
+        }
+        const int64_t locStart = lo - sBase;
+        const int64_t locEnd = (hi > lo) ? (hi - sBase) : 0;
+
+        SyncMTE3ToMTE2();
+        LoadLpRow(t, n);
+        if constexpr (sizeof(T) != sizeof(float)) {
+            SyncMTE2ToV();
+            Cast(bufs.lpRow, bufs.lpRowH, RoundMode::CAST_NONE, static_cast<int32_t>(AlignUp8(numClasses)));
+        }
+
+        // 上一行状态由上一轮向量指令写入，现在要用标量 GetValue 读 ⇒ 必须 V->S 同步。
+        SyncVToS();
+        // 段首两个状态的来源在本段之外（sBase-1 / sBase-2），必须从 GM 的上一行回读，
+        // 否则整段的递推在段边界处断链（表现为 loss=inf）。
+        float edge1 = -INFINITY;
+        float edge2 = -INFINITY;
+        if (sBase > 0) {
+            SyncMTE3ToMTE2();
+            edge1 = ReadAlpha(t - 1, n, sBase - 1);
+            if (sBase >= 2) {
+                edge2 = ReadAlpha(t - 1, n, sBase - 2);
+            }
+        }
+        bufs.l2.SetValue(0, -INFINITY);
+        bufs.l3.SetValue(0, -INFINITY);
+        bufs.l3.SetValue(1, -INFINITY);
+        for (int32_t i = 1; i < bI32; ++i) {
+            bufs.l2.SetValue(i, prevStates.GetValue(i - 1));
+        }
+        for (int32_t i = 2; i < bI32; ++i) {
+            bufs.l3.SetValue(i, prevStates.GetValue(i - 2));
+        }
+        if (sBase > 0) {
+            bufs.l2.SetValue(0, edge1);
+            bufs.l3.SetValue(1, edge2);
+        }
+
+        CompareScalar(bufs.maskA, bufs.tgtDiff, 0.5f, CMPMODE::GT, static_cast<uint32_t>(wOp));
+        Select(bufs.t4, bufs.maskA, bufs.l3, -INFINITY, SELMODE::VSEL_TENSOR_SCALAR_MODE,
+            static_cast<uint32_t>(wOp));
+
+        const float blankLp = bufs.lpRow.GetValue(static_cast<int32_t>(blankCol));
+        for (int32_t i = 0; i < bI32; ++i) {
+            if ((i % 2) == 0) {
+                bufs.clp.SetValue(i, blankLp);
+            } else {
+                const int64_t tk = ReadTgt(n, i / 2);
+                const int32_t ci = (tk >= 0 && tk < numClasses) ? static_cast<int32_t>(tk) : static_cast<int32_t>(blankCol);
+                bufs.clp.SetValue(i, bufs.lpRow.GetValue(ci));
+            }
+        }
+        SyncSToV();
+        Max(bufs.mx, bufs.l2, bufs.t4, bI32);
+        Max(bufs.mx2, prevStates, bufs.mx, bI32);
+        Sub(bufs.t1, prevStates, bufs.mx2, bI32);
+        Sub(bufs.t2, bufs.l2, bufs.mx2, bI32);
+        Sub(bufs.t3, bufs.t4, bufs.mx2, bI32);
+        Exp(bufs.e1, bufs.t1, bI32);
+        Exp(bufs.e2, bufs.t2, bI32);
+        Exp(bufs.e3, bufs.t3, bI32);
+        Add(bufs.t1, bufs.e1, bufs.e2, bI32);
+        Add(bufs.t2, bufs.t1, bufs.e3, bI32);
+        Log(bufs.t3, bufs.t2, bI32);
+        Add(bufs.t2, bufs.t3, bufs.mx2, bI32);
+        Add(bufs.t1, bufs.t2, bufs.clp, bI32);
+
+        LocalTensor<float> curStates = curBuf[SENT_ELEMS];
+        CompareScalar(bufs.maskA, bufs.iotaVal, static_cast<float>(winStart), CMPMODE::GE,
+            static_cast<uint32_t>(wOp));
+        CompareScalar(bufs.maskB, bufs.iotaVal, static_cast<float>(winEnd), CMPMODE::LT,
+            static_cast<uint32_t>(wOp));
+        Select(bufs.t3, bufs.maskA, bufs.t1, -INFINITY, SELMODE::VSEL_TENSOR_SCALAR_MODE,
+            static_cast<uint32_t>(wOp));
+        Select(curStates, bufs.maskB, bufs.t3, -INFINITY, SELMODE::VSEL_TENSOR_SCALAR_MODE,
+            static_cast<uint32_t>(wOp));
+        SyncVToMTE3();
+        WriteRow(n, t, curStates);
+        finalStates = curStates;
+    }
+
+    // ---------------- 尾部 loss ----------------
+    // loss 只取最终状态 s=2*s_i / 2*s_i-1；分段时只有包含它的那段负责写（否则多段重复写会互相覆盖）。
+    if (sBase > 2 * s_i) {
+        return;
+    }
+    SyncVToS();
+    const int64_t aIdx = 2 * s_i - sBase;
+    const float a = finalStates.GetValue(static_cast<int32_t>(aIdx));
+    const float b = ((s_i > 0) && (aIdx > 0)) ? finalStates.GetValue(static_cast<int32_t>(aIdx - 1)) : -INFINITY;
+
+    float mx = 0.0f;
+    float u0 = 0.0f;
+    float u1 = 0.0f;
+    if (a > b) {
+        mx = a;
+        u0 = 0.0f;
+        u1 = b - a;
+    } else if (a == -INFINITY && b == -INFINITY) {
+        mx = 0.0f;
+        u0 = a;
+        u1 = b;
+    } else {
+        mx = b;
+        u0 = a - b;
+        u1 = 0.0f;
+    }
+    bufs.tmp.SetValue(0, u0);
+    bufs.tmp.SetValue(1, u1);
+    for (int32_t i = 2; i < 8; ++i) {
+        bufs.tmp.SetValue(i, -INFINITY);
+    }
+    SyncSToV();
+    Exp(bufs.e1, bufs.tmp, 8);
+    SyncVToS();
+    const float e0 = bufs.e1.GetValue(0);
+    const float e1v = bufs.e1.GetValue(1);
+    bufs.tmp.SetValue(0, e0 + e1v);
+    for (int32_t i = 1; i < 8; ++i) {
+        bufs.tmp.SetValue(i, 1.0f);
+    }
+    SyncSToV();
+    Log(bufs.e2, bufs.tmp, 8);
+    SyncVToS();
+    const float val = -bufs.e2.GetValue(0) - mx;
+
+    const bool isNan = !(val <= 3.4e38f) && !(val > 3.4e38f);
+    float result = val;
+    if (!((val < INFINITY) || (zeroInfinity == 0) || isNan)) {
+        result = 0.0f;
+    }
+    WriteLoss(n, result);
+}
+
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::Process()
+{
+    if (startN >= batchSize) {
+        return;
+    }
+    for (int64_t n = startN; n < endN; ++n) {
+        DoSample(n);
+    }
+}
+
+} // namespace NsCtcLossV2
+#endif // CTCLOSSV2_H

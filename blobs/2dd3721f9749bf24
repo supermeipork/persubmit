@@ -1,0 +1,29 @@
+/*!
+ * \file ctc_loss_v2_tiling_data.h
+ * \brief CtcLossV2 tiling data
+ *
+ * The layout mirrors the 910B TBE implementation:
+ *   - log_alpha is a [N, T, 2 * max(target_lengths) + 1] float32 tensor.
+ *   - A sample block is placed at n * T * align8(2 * maxTargetLength + 1),
+ *     while the rows inside the block advance by alphaLen elements.
+ */
+
+#ifndef _CTCLOSSV2_TILING_DATA_H_
+#define _CTCLOSSV2_TILING_DATA_H_
+
+struct CtcLossV2TilingData {
+    int64_t batchSize = 0;          // N
+    int64_t timeSteps = 0;          // T
+    int64_t symbolSet = 0;          // C
+    int64_t maxTargetLength = 0;    // max(target_lengths)
+    int64_t targetsWidth = 0;       // physical row width of targets
+    int64_t targetsDim = 0;         // 1 or 2
+    int64_t blank = 0;
+    int64_t zeroInfinity = 0;       // bool
+    int64_t alphaLen = 0;           // 2 * maxTargetLength + 1
+    int64_t usedCoreNum = 1;
+    int64_t useDirect = 0; // N==1: TBE-like direct-copy narrow-window path
+    int64_t useDirectVec = 0; // direct + vectorized row compute (T>=12)
+};
+
+#endif // _CTCLOSSV2_TILING_DATA_H_

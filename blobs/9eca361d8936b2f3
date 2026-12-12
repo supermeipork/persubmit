@@ -1,0 +1,248 @@
+/*!
+ * \file concat_d.h
+ * \brief ConcatD kernel - minimal-size pure data movement.
+ *
+ * Concat performs no arithmetic, and at the sizes this operator is measured at
+ * it never becomes bandwidth-bound either. Profiling on this board shows the
+ * task dominated by fixed launch cost, which tracks the amount of code the
+ * kernel executes rather than the bytes it moves:
+ *
+ *     empty kernel 3.54us  +tiling 3.66us  +buffer 4.12us  +minimal DMA 5.06us
+ *
+ * So the implementation is small and flat: two paths (contiguous output, or
+ * row-strided). The contiguous path moves each input run in tile-sized 1D
+ * chunks; the row-strided path moves each input's full rows as 2D pad pairs
+ * (one MTE2 in, one MTE3 out per tile of rows), falling back to per-row
+ * copies only on the boundary rows a byte split cuts in half. No dispatch
+ * tree, no per-shape specialisation.
+ *
+ * Byte-transparent: data moves as raw bytes and concatenation is bit-identical
+ * under reinterpretation, so one binary serves every dtype.
+ */
+
+#ifndef CONCATD_H
+#define CONCATD_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "interface/kernel_operator_list_tensor_intf.h"
+#include "concat_d_tiling_data.h"
+
+namespace NsConcatD {
+
+using namespace AscendC;
+
+class ConcatD {
+public:
+    __aicore__ inline ConcatD() {}
+
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR y, const ConcatDTilingData* t)
+    {
+        x_ = x;
+        out_ = y;
+        t_ = t;
+        in_.Init(reinterpret_cast<__gm__ void*>(x));
+        // [P3] two bare UB halves, manual double buffering (no TQue, no InitBuffer).
+        ubHalf_ = t->tile;
+    }
+
+    __aicore__ inline void Process()
+    {
+        const int64_t nb = static_cast<int64_t>(GetBlockNum());
+        const int64_t bi = static_cast<int64_t>(GetBlockIdx());
+        const int64_t total = t_->total;
+        // Equal split of the output. Two divisions per block, no more.
+        const int64_t b = total * bi / nb;
+        const int64_t e = total * (bi + 1) / nb;
+        if (b >= e) {
+            return;
+        }
+        const int64_t outRow = t_->outRow;
+        if (outRow == total) {
+            // Contiguous output: each input is one run, back to back.
+            int64_t base = 0;
+            for (int32_t i = 0; i < t_->num; ++i) {
+                const int64_t len = t_->rows[i];
+                const int64_t lo = b > base ? b : base;
+                const int64_t hi = (base + len) < e ? (base + len) : e;
+                if (lo < hi) {
+                    Copy(in_.GetDataPtr<uint8_t>(static_cast<uint32_t>(i)) + (lo - base), out_ + lo, hi - lo);
+                }
+                base += len;
+                if (base >= e) {
+                    break;
+                }
+            }
+            return;
+        }
+        // Row-strided: the byte split may cut the first/last row in half;
+        // those fall back to per-row copies.  Every full row in between is
+        // moved as one 2D pad pair per input per tile: MTE2 packs the rows
+        // into roundUp32(run) UB slots (srcStride=0, input rows are back to
+        // back) and MTE3 scatters them with a byte-granular dstStride.  The
+        // stride units were arbitrated on this board — GM side bytes, UB side
+        // 32B blocks, slot pitch roundUp32(blockLen), no blockLen alignment —
+        // see report/pad_granularity.md.  This turns outer x N x 2 commands
+        // into ~2N per tile.
+        const int64_t r0 = b / outRow;
+        const int64_t r1 = (e - 1) / outRow + 1;
+        const int64_t f0 = (b % outRow) != 0 ? r0 + 1 : r0;
+        const int64_t f1 = (e % outRow) != 0 ? r1 - 1 : r1;
+        for (int64_t r = r0; r < f0; ++r) {
+            CopyRow(r, b, e);
+        }
+        for (int64_t r = f1 > f0 ? f1 : f0; r < r1; ++r) {
+            CopyRow(r, b, e);
+        }
+        if (f0 < f1) {
+            const int64_t tile = t_->tile;
+            int64_t off = 0;
+            for (int32_t i = 0; i < t_->num; ++i) {
+                const int64_t run = t_->rows[i];
+                if (run > 0) {
+                    __gm__ uint8_t* src = in_.GetDataPtr<uint8_t>(static_cast<uint32_t>(i));
+                    if (run <= tile) {
+                        BatchRows(src, out_ + off, f0, f1 - f0, run, outRow, tile);
+                    } else {
+                        // Row wider than UB: chunk it per row as before.
+                        for (int64_t r = f0; r < f1; ++r) {
+                            Copy(src + r * run, out_ + r * outRow + off, run);
+                        }
+                    }
+                }
+                off += run;
+            }
+        }
+    }
+
+private:
+    __aicore__ inline void CopyRow(int64_t r, int64_t b, int64_t e)
+    {
+        const int64_t rowB = r * t_->outRow;
+        const int64_t rowE = rowB + t_->outRow;
+        const int64_t lo = b > rowB ? b : rowB;
+        const int64_t hi = rowE < e ? rowE : e;
+        int64_t base = rowB;
+        for (int32_t i = 0; i < t_->num && base < hi; ++i) {
+            const int64_t stop = base + t_->rows[i];
+            const int64_t a = lo > base ? lo : base;
+            const int64_t z = stop < hi ? stop : hi;
+            if (a < z) {
+                Copy(in_.GetDataPtr<uint8_t>(static_cast<uint32_t>(i)) + (r * t_->rows[i] + (a - base)),
+                     out_ + a, z - a);
+            }
+            base = stop;
+        }
+    }
+
+    //! Move rowsTotal full rows of one input as 2D pad pairs: each pair
+    //! covers up to tile/roundUp32(run) rows, the UB capacity.
+    __aicore__ inline void BatchRows(__gm__ uint8_t* src, __gm__ uint8_t* dst, int64_t rStart,
+                                     int64_t rowsTotal, int64_t run, int64_t outRow, int64_t tile)
+    {
+        const int64_t slot = (run + 31) & ~static_cast<int64_t>(31);
+        const int64_t maxRows = tile / slot;
+        const int64_t rEnd = rStart + rowsTotal;
+        for (int64_t r = rStart; r < rEnd; r += maxRows) {
+            const int64_t rr = (rEnd - r) < maxRows ? (rEnd - r) : maxRows;
+            GlobalTensor<uint8_t> s;
+            GlobalTensor<uint8_t> d;
+            s.SetGlobalBuffer(src + r * run, rr * run);
+            d.SetGlobalBuffer(dst + r * outRow, (rr - 1) * outRow + run + 1);
+            LocalTensor<uint8_t> u(TPosition::VECCALC, 0U, static_cast<uint32_t>(ubHalf_));
+            const DataCopyExtParams in{static_cast<uint16_t>(rr), static_cast<uint32_t>(run), 0U, 0U, 0U};
+            const DataCopyPadExtParams<uint8_t> np{false, 0U, 0U, 0U};
+            SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
+            WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
+            DataCopyPad(u, s, in, np);
+            SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            const DataCopyExtParams out{static_cast<uint16_t>(rr), static_cast<uint32_t>(run), 0U,
+                                        static_cast<uint32_t>(outRow - run), 0U};
+            DataCopyPad(d, u, out);
+        }
+    }
+    __aicore__ inline void Copy(__gm__ uint8_t* src, __gm__ uint8_t* dst, int64_t n)
+    {
+        const int64_t tile = t_->tile;
+        const DataCopyPadExtParams<uint8_t> np{false, 0U, 0U, 0U};
+        // [P3] issue tile i+1 into the other half before storing tile i
+        int64_t iTile = 0;
+        int64_t offPrev = -1;
+        int64_t mPrev = 0;
+        for (int64_t off = 0; off < n; off += tile) {
+            const int64_t m = (n - off) < tile ? (n - off) : tile;
+            const int64_t idx = iTile & 1;
+            const uint32_t base = idx ? static_cast<uint32_t>(ubHalf_) : 0U;
+            if (iTile >= 2) {
+                if (idx) {
+                    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
+                } else {
+                    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
+                }
+            }
+            LocalTensor<uint8_t> u(TPosition::VECCALC, base, static_cast<uint32_t>(m));
+            GlobalTensor<uint8_t> s;
+            s.SetGlobalBuffer(src + off, m + 1);
+            const DataCopyExtParams cp{1U, static_cast<uint32_t>(m), 0U, 0U, 0U};
+            DataCopyPad(u, s, cp, np);
+            if (idx) {
+                SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID1);
+            } else {
+                SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            }
+            if (offPrev >= 0) {
+                const int64_t pIdx = (iTile - 1) & 1;
+                const uint32_t pBase = pIdx ? static_cast<uint32_t>(ubHalf_) : 0U;
+                if (pIdx) {
+                    WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID1);
+                } else {
+                    WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+                }
+                LocalTensor<uint8_t> pu(TPosition::VECCALC, pBase, static_cast<uint32_t>(mPrev));
+                GlobalTensor<uint8_t> d;
+                d.SetGlobalBuffer(dst + offPrev, mPrev + 1);
+                const DataCopyExtParams cq{1U, static_cast<uint32_t>(mPrev), 0U, 0U, 0U};
+                DataCopyPad(d, pu, cq);
+                if (pIdx) {
+                    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
+                } else {
+                    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
+                }
+            }
+            offPrev = off;
+            mPrev = m;
+            ++iTile;
+        }
+        if (offPrev >= 0) {
+            const int64_t pIdx = (iTile - 1) & 1;
+            const uint32_t pBase = pIdx ? static_cast<uint32_t>(ubHalf_) : 0U;
+            if (pIdx) {
+                WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID1);
+            } else {
+                WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+            }
+            LocalTensor<uint8_t> pu(TPosition::VECCALC, pBase, static_cast<uint32_t>(mPrev));
+            GlobalTensor<uint8_t> d;
+            d.SetGlobalBuffer(dst + offPrev, mPrev + 1);
+            const DataCopyExtParams cq{1U, static_cast<uint32_t>(mPrev), 0U, 0U, 0U};
+            DataCopyPad(d, pu, cq);
+            if (pIdx) {
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID3);
+            } else {
+                SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
+            }
+        }
+    }
+
+    TPipe pipe_;
+    TQueBind<QuePosition::VECIN, QuePosition::VECOUT, 2> q_;
+    int64_t ubHalf_ = 0;
+    ListTensorDesc in_;
+    GM_ADDR out_ = nullptr;
+    GM_ADDR x_ = nullptr;
+    const ConcatDTilingData* t_ = nullptr;
+};
+
+}  // namespace NsConcatD
+#endif  // CONCATD_H

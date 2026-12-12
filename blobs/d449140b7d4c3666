@@ -1,0 +1,79 @@
+/*!
+ * \file quant_update_scatter_def.cpp
+ * \brief QuantUpdateScatter 算子定义
+ *
+ * DataType 列表是「按位置配对」的并列选项，不是笛卡尔积：
+ *   第 i 个位置 = 一组完整 dtype 组合，各组之间互不影响。
+ *
+ * kernel 侧只有两个模板实例（见 quant_update_scatter.cpp 的 tilingKey 分派）：
+ *   MODE_0 = updates float16  -> QuantUpdateScatter<half, float, int32_t>
+ *   MODE_1 = updates bf16     -> QuantUpdateScatter<bf16,  bf16,  bf16>
+ * 其中 quant_scales / quant_zero_points 的 dtype 由 updates 的 dtype 决定（同一模式内固定）。
+ *
+ * ⚠ 实测结论（勿轻易扩表）：曾把 indices 拆成 int32/int64 四种排列（共 4 组），
+ * 原本 Pass 的测试点 1 立刻回退成 WA 50.00%。说明多出来的组合会改变 L0 侧的
+ * 匹配/实例化行为，而不是"多声明无害"。故此处严格保持内置算子的两组：
+ *   0: updates fp16 + scales fp32 + zp int32 + indices int32
+ *   1: updates bf16 + scales bf16 + zp bf16   + indices int64
+ */
+#include "register/op_def_registry.h"
+
+namespace ops {
+class QuantUpdateScatter : public OpDef {
+public:
+    explicit QuantUpdateScatter(const char* name) : OpDef(name)
+    {
+        this->Input("var")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_INT8, ge::DT_INT8})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        this->Input("indices")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_INT32, ge::DT_INT64})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        this->Input("updates")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT16, ge::DT_BF16})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        this->Input("quant_scales")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT, ge::DT_BF16})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        this->Input("quant_zero_points")
+            .ParamType(OPTIONAL)
+            .DataType({ge::DT_INT32, ge::DT_BF16})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        this->Output("var_out")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_INT8, ge::DT_INT8})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        this->Attr("reduce")
+            .String();
+        // 默认值与参考实现（samples/reference.py 的 axis=-2 / quant_axis=-1）保持一致：
+        // 属性缺省时不能落回 0/1，否则与 golden 的语义对不上（0 在参考实现里本就不合法）。
+        this->Attr("axis")
+            .AttrType(OPTIONAL)
+            .Int(-2);
+        this->Attr("quant_axis")
+            .AttrType(OPTIONAL)
+            .Int(-1);
+        this->Attr("reciprocal_scale")
+            .AttrType(OPTIONAL)
+            .Bool(0);
+        this->AICore().AddConfig("ascend910b");
+    }
+};
+OP_ADD(QuantUpdateScatter);
+} // namespace ops

@@ -1,0 +1,29 @@
+/*!
+ * \file multilabel_margin_loss_tiling_data.h
+ * \brief tiling data struct
+ *
+ * 设计说明（第一性原理）：
+ *   MultilabelMarginLoss 的每一行彼此独立，天然按行切核；行内沿类别维做
+ *   向量化。这里只下发“形状 + 切分方式”，不下发任何逐元素决策，保证
+ *   Kernel 侧循环边界全部来自常量级 tiling 字段。
+ */
+
+#ifndef _MULTILABELMARGINLOSS_TILING_DATA_H_
+#define _MULTILABELMARGINLOSS_TILING_DATA_H_
+
+struct MultilabelMarginLossTilingData {
+    int64_t n = 0;            // batch 行数
+    int64_t c = 0;            // 类别数（x 最后一维，也是 is_target 最后一维）
+    int64_t k = 0;            // target 每行宽度
+    int64_t usedCores = 1;    // 实际参与计算的 AIV 核数（<= 物理 AIV 数）
+    int64_t targetChunk = 1;  // target 每次搬入 UB 的元素数
+    int64_t segC = 0;         // 行内类别维分块大小；整行驻留时等于 c
+    int64_t segCount = 1;     // ceil(c / segC)
+    int64_t reduction = 1;    // 0=none, 1=mean, 2=sum
+    int64_t wholeRow = 1;     // 1: 整行 x 常驻 UB；0: 按 segC 分块流式处理
+    int64_t yBatch = 1;       // reduction=none 时每批回写的行数
+    int64_t reserved0 = 0;    // 预留，保证结构体 8 字节对齐扩展
+    int64_t reserved1 = 0;
+};
+
+#endif // _MULTILABELMARGINLOSS_TILING_DATA_H_

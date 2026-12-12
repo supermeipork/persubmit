@@ -1,0 +1,92 @@
+/*!
+ * \file pad_v3_grad_infershape.cpp
+ * \brief PadV3Grad 形状推导实现
+ *
+ * PadV3Grad 的输出 shape 由 paddings 的**值**决定：
+ *   y.shape[d] = x.shape[d] - front[d] - back[d]
+ * 所以必须：
+ *   1) OpDef 里给 paddings 标 ValueErrorDepend（见 pad_v3_grad_def.cpp），
+ *      框架才会在 shape 推导时把 paddings 的数据准备好；
+ *   2) 这里读 paddings 的值算 y.shape。
+ * 模板默认的 stub（直接把 x 的 shape 抄给 y）会让 aclnn 第一段接口
+ * aclnnPadV3GradGetWorkspaceSize 的参数校验直接返回 161002
+ * （ACLNN_ERR_PARAM_INVALID：out 的 shape 与推导结果不一致）。
+ */
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+
+using namespace ge;
+
+namespace ops {
+
+static int64_t ReadPad(const gert::Tensor* padTensor, bool is64, int64_t idx, int64_t numVals)
+{
+    if (idx < 0 || idx >= numVals) {
+        return 0;
+    }
+    if (is64) {
+        const int64_t* p = padTensor->GetData<int64_t>();
+        return (p == nullptr) ? 0 : p[idx];
+    }
+    const int32_t* p = padTensor->GetData<int32_t>();
+    return (p == nullptr) ? 0 : static_cast<int64_t>(p[idx]);
+}
+
+static ge::graphStatus InferShapePadV3Grad(gert::InferShapeContext* context)
+{
+    const gert::Shape* xShape = context->GetInputShape(0);
+    gert::Shape* yShape = context->GetOutputShape(0);
+    if (xShape == nullptr || yShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    // 缺省：输出与输入同 shape（读不到 paddings 时至少不崩）
+    *yShape = *xShape;
+
+    const gert::Tensor* padTensor = context->GetInputTensor(1);
+    if (padTensor == nullptr) {
+        return ge::GRAPH_SUCCESS;
+    }
+    size_t nd = xShape->GetDimNum();
+    int64_t numVals = static_cast<int64_t>(padTensor->GetShapeSize());
+    bool is64 = (padTensor->GetDataType() == ge::DT_INT64);
+    if (numVals <= 0) {
+        return ge::GRAPH_SUCCESS;
+    }
+    // 只有声明过 ValueDepend 的输入，GetData 才拿得到真实地址；拿不到就退化成同 shape
+    bool hasData = is64 ? (padTensor->GetData<int64_t>() != nullptr)
+                        : (padTensor->GetData<int32_t>() != nullptr);
+    if (!hasData) {
+        return ge::GRAPH_SUCCESS;
+    }
+
+    bool contig = true;
+    auto attrs = context->GetAttrs();
+    if (attrs != nullptr && attrs->GetAttrNum() > 1) {
+        const bool* contigPtr = attrs->GetAttrPointer<bool>(1);
+        if (contigPtr != nullptr) {
+            contig = *contigPtr;
+        }
+    }
+
+    for (size_t d = 0; d < nd; ++d) {
+        int64_t xd = xShape->GetDim(d);
+        if (xd < 0) {
+            continue;                                   // 未知维：原样保留
+        }
+        int64_t iF = contig ? static_cast<int64_t>(2 * d) : static_cast<int64_t>(d);
+        int64_t iB = contig ? static_cast<int64_t>(2 * d + 1) : static_cast<int64_t>(nd + d);
+        int64_t f = ReadPad(padTensor, is64, iF, numVals);
+        int64_t b = ReadPad(padTensor, is64, iB, numVals);
+        int64_t v = xd - f - b;
+        if (v < 0) {
+            v = 0;
+        }
+        yShape->SetDim(d, v);
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(PadV3Grad).InferShape(InferShapePadV3Grad);
+
+} // namespace ops

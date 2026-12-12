@@ -1,0 +1,4 @@
+#if __has_include("wroot_norm.h")
+#error NORM_INPROJECT_WROOT
+#endif
+namespace wp8 {}

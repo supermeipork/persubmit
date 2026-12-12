@@ -1,0 +1,42 @@
+/*!
+ * \file concat_d.cpp
+ * \brief ConcatD kernel entry.
+ *
+ * One instantiation, no template dispatch: the kernel is byte-transparent, so
+ * dtype does not select code. A single binary keeps the instruction footprint
+ * minimal, and cold-start cost on this operator tracks instruction footprint.
+ *
+ * H63(R2): 裸 GM 标量读替代 GET_TILING_DATA_WITH_STRUCT — 宏的 288B 全量拷贝中
+ * rows[64] 绝大多数为 0（输入数 ≤ 测点典型 2-8），只读前 4 字段 + num 个 rows 项。
+ *
+ * H71: 小 shape 的耗时是「冷 HBM 依赖链」，每一跳约 600ns。入口处 tiling 标量
+ * 与 inputValues 的头字（u64 ptrOffset）互不依赖，一次成批发出，让两跳重叠成
+ * 一跳；指针表本身依赖头字，留到 kernel 内部第二批并发读（见 concat_d.h）。
+ */
+
+#include "concat_d.h"
+
+extern "C" __global__ __aicore__ void concat_d(GM_ADDR inputValues, GM_ADDR outputData, GM_ADDR workspace,
+                                               GM_ADDR tiling)
+{
+    REGISTER_TILING_DEFAULT(ConcatDTilingData);
+    // 批 1（全部无依赖，成批发出）: 描述符头字 ∥ tiling 标量
+    // 标量读 offset 契约: total@0 outRow@8 tile@16 num@24 rows@32+4i（host static_assert 锁定）
+    __gm__ uint8_t* tp = (__gm__ uint8_t*)tiling;
+    const uint64_t descWord = *reinterpret_cast<const __gm__ uint64_t*>(inputValues);
+    ConcatDTilingData tilingData;
+    tilingData.total = *(__gm__ int64_t*)(tp + 0);
+    tilingData.outRow = *(__gm__ int64_t*)(tp + 8);
+    tilingData.tile = *(__gm__ int64_t*)(tp + 16);
+    tilingData.num = *(__gm__ int32_t*)(tp + 24);
+    tilingData.pad = 0;
+    const int32_t n = tilingData.num > 0 ? (tilingData.num < CONCATD_MAX_INPUTS ? tilingData.num : CONCATD_MAX_INPUTS) : 0;
+    for (int32_t i = 0; i < n; ++i) {
+        tilingData.rows[i] = *(__gm__ int32_t*)(tp + 32 + i * 4);
+    }
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    (void)workspace;
+    NsConcatD::ConcatD op;
+    op.Init(inputValues, outputData, &tilingData, descWord);
+    op.Process();
+}

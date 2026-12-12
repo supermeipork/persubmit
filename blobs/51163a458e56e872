@@ -1,0 +1,1741 @@
+/*!
+ * \file multilabel_margin_loss.h
+ * \brief MultilabelMarginLoss 算子 kernel 类定义
+ *
+ * ---------------------------------------------------------------------------
+ * 第一性原理设计
+ * ---------------------------------------------------------------------------
+ * 1) 语义（与 910B 内置 TBE / samples/reference.py 严格一致）
+ *    对第 i 行：
+ *      end   = target[i] 中第一个 <0 的下标（没有则 K）
+ *      cnt[c] = target[i][0:end] 中取值等于 c 且 0<=c<C 的出现次数
+ *      is_target[i,:] = cnt            （注意：是“次数”，不是 0/1）
+ *      loss_i = 1/C * sum_{l: cnt[l]>0} cnt[l]
+ *                     * sum_{j: cnt[j]==0} max(0, 1 + x[j] - x[l])
+ *    等价写法（本 kernel 采用）：
+ *      loss_i = 1/C * sum_{k: 0<=target[i][k]<C 且在前缀内}
+ *                     sum_{j: cnt[j]==0} max(0, 1 + x[j] - x[target[i][k]])
+ *    即直接按 target 前缀的每个位置展开，重复标签天然获得 cnt 权重，省掉了
+ *    “去重 + 权重数组”的额外数据通路。
+ *
+ * 2) 分支消除
+ *    朴素实现会在内层写 if (cnt[j]==0)。这里在搬入 x 后，把目标类位置写成
+ *    哨兵 -3e38；于是 relu(1 + x_j - x_t) 对目标类恒为 0，内层只剩
+ *    Adds / Relu / Add 三条无分支向量指令。标量只负责一次 O(K) 的地址计算。
+ *
+ * 3) 访存
+ *    x 行常驻 UB（wholeRow=1）时，内层只做 UB->UB 的向量读写，没有任何
+ *    gather。只有 C 大到放不下时才退化为按 segC 分段流式搬入（wholeRow=0），
+ *    该路径走两遍分段：第一遍在 UB 内收集 x[target[k]]，第二遍计算，避免
+ *    GLOBAL 标量随机读。仅作为极端 Shape 的正确性兜底。
+ *
+ * 4) 流水线
+ *    x / target 均为 2 级 TQue，行 r 计算时预取行 r+1；计数结果写入
+ *    VECOUT 队列，MTE3 与后续 Vector 计算重叠。
+ *
+ * 5) 规约
+ *    mean/sum：每个核用 Kahan 补偿求和累计本核行 loss，写入 workspace，
+ *    软件全核屏障后由 0 号核按固定顺序二次求和，保证确定性。
+ * ---------------------------------------------------------------------------
+ */
+
+#ifndef MULTILABELMARGINLOSS_H
+#define MULTILABELMARGINLOSS_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "multilabel_margin_loss_tiling_data.h"
+#include "multilabel_margin_loss_tiling_key.h"
+
+namespace NsMultilabelMarginLoss {
+
+using namespace AscendC;
+
+constexpr int32_t BUFFER_NUM = 2;
+constexpr int64_t BUF_ALIGN = 512;
+__aicore__ inline int64_t AlignUpBuf(int64_t v) { return (v + BUF_ALIGN - 1) / BUF_ALIGN * BUF_ALIGN; }
+constexpr int32_t WS_QUEUE_LEN = 64;          // 单卡 AIV 核数上限
+constexpr float NEG_SENTINEL = -3.0e38f;      // 目标类屏蔽哨兵（有限值）
+
+__aicore__ inline int64_t AlignUp32(int64_t v)
+{
+    if (v <= 0) {
+        return 32;  // InitBuffer 不接受 0 字节
+    }
+    return (v + 31) & (~static_cast<int64_t>(31));
+}
+
+template <typename T>
+class MultilabelMarginLoss {
+public:
+    __aicore__ inline MultilabelMarginLoss(){};
+
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR target, GM_ADDR y, GM_ADDR is_target,
+                                GM_ADDR workspace, const MultilabelMarginLossTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline void CopyInXRow(int64_t row);
+    __aicore__ inline void CountTarget(int64_t row, LocalTensor<int32_t> cntLocal, int64_t& nPos,
+                                       int64_t& distinct);
+    __aicore__ inline void CopyOutCounts(int64_t row, LocalTensor<int32_t> cntLocal);
+    __aicore__ inline float AccumulateSegment(LocalTensor<float> xWork,
+                                              LocalTensor<float> xT,
+                                              LocalTensor<int32_t> idx,
+                                              int64_t nPos, int64_t off, int64_t len);
+    __aicore__ inline void ComputeWholeRow(int64_t nPos, LocalTensor<int32_t> idx,
+                                           LocalTensor<float> xT,
+                                           LocalTensor<T> xLocal, float& loss);
+    __aicore__ inline void ComputeFast(int64_t distinct, LocalTensor<int32_t> cntLocal,
+                                       LocalTensor<T> xLocal, float& loss);
+    __aicore__ inline void ComputeScalar(int64_t distinct, LocalTensor<int32_t> cntLocal,
+                                         LocalTensor<T> xLocal, float& loss);
+    __aicore__ inline void ComputeShort(int64_t nPos, LocalTensor<int32_t> idx,
+                                        LocalTensor<float> xT, LocalTensor<T> xLocal, float& loss);
+    __aicore__ inline void ProcessTiny();
+    __aicore__ inline void ProcessScalarBatch();   // [v510] mode-4 标量多核
+    __aicore__ inline void ProcessFastBatch();
+    __aicore__ inline void CountTargetUB(LocalTensor<int32_t> tRow, LocalTensor<int32_t> cnt,
+                                         int64_t& nPos, int64_t& distinct,
+                                         int64_t scanLen, bool& needMore);
+    __aicore__ inline void ComputeShortCore(LocalTensor<float> xWork, int64_t nPos,
+                                            LocalTensor<int32_t> idx, LocalTensor<float> xT, float& loss);
+    __aicore__ inline void ComputeFastCore(LocalTensor<float> xWork, LocalTensor<int32_t> cntLocal,
+                                           int64_t distinct, float& loss);
+    // [v7m2] 净室重写：c<=64 时用一次差矩阵 + 一次按行归约取代逐 target 标量 RMW
+    __aicore__ inline void CountTargetMat(LocalTensor<int32_t> tRow, LocalTensor<int32_t> cnt,
+                                          int64_t& nPos, bool& allTarget, bool& needScalar);
+    __aicore__ inline void ComputeFastFull(LocalTensor<float> xWork, LocalTensor<int32_t> cntLocal,
+                                           float& loss);
+    __aicore__ inline void ComputeSegmentedRow(int64_t row, int64_t nPos,
+                                               LocalTensor<int32_t> idx,
+                                               LocalTensor<float> xT, float& loss);
+    __aicore__ inline void FlushY();
+    __aicore__ inline void StoreY(float loss, int64_t row);
+    __aicore__ inline void KahanAdd(float v);
+    __aicore__ inline void Finalize();
+
+private:
+    TPipe pipe;
+    TQue<QuePosition::VECIN, BUFFER_NUM> inputQueueX;
+    TQue<QuePosition::VECIN, BUFFER_NUM> inputQueueT;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outputQueueCnt;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outputQueueY;
+    TQue<QuePosition::VECIN, 1> wsQueue;
+
+    TBuf<TPosition::VECCALC> xF32Buf;
+    TBuf<TPosition::VECCALC> accBuf;
+    TBuf<TPosition::VECCALC> dBuf;
+    TBuf<TPosition::VECCALC> xTBuf;
+    TBuf<TPosition::VECCALC> idxBuf;
+    TBuf<TPosition::VECCALC> yF32Buf;
+    TBuf<TPosition::VECCALC> redBuf;
+    TBuf<TPosition::VECCALC> wsStageBuf;
+    TBuf<TPosition::VECCALC> syncBuf;
+    // fast path buffers
+    TBuf<TPosition::VECCALC> xOtherBuf;
+    TBuf<TPosition::VECCALC> dIdxBuf;
+    TBuf<TPosition::VECCALC> offBuf;
+    TBuf<TPosition::VECCALC> wFBuf;
+    TBuf<TPosition::VECCALC> tileBuf;
+    TBuf<TPosition::VECCALC> bias8Buf;
+    TBuf<TPosition::VECCALC> smallBuf;
+    TBuf<TPosition::VECCALC> biasMatBuf;   // [v393] bias 矩阵
+    TBuf<TPosition::VECCALC> accTBuf;      // [v393] 64x64 累加器
+    // [v161] tiny 直连 UB buffer：绕开 TQue 的 EnQue/DeQue，并砍掉 mode-3 的冗余分配
+    TBuf<TPosition::VECCALC> itTBuf;
+    TBuf<TPosition::VECCALC> yTBuf;
+    TBuf<TPosition::VECCALC> yOutTBuf;
+    TBuf<TPosition::VECCALC> xAllTBuf;
+    TBuf<TPosition::VECCALC> xCastTBuf;
+
+    GlobalTensor<T> xGm;
+    GlobalTensor<int32_t> targetGm;
+    GlobalTensor<T> yGm;
+    GlobalTensor<int32_t> isTargetGm;
+    GlobalTensor<float> wsGm;
+    GlobalTensor<int32_t> syncGm;
+
+    int64_t n_ = 0;
+    int64_t c_ = 0;
+    int64_t k_ = 0;
+    int64_t usedCores_ = 1;
+    int64_t targetChunk_ = 1;
+    int64_t segC_ = 1;
+    int64_t segCount_ = 1;
+    int64_t reduction_ = 1;
+    int64_t wholeRow_ = 1;
+    int64_t yBatch_ = 1;
+    int64_t fastMode_ = 0;
+    int64_t alignC_ = 0;
+    int64_t alignUpK_ = 0;
+    int64_t rowChunk_ = 1;
+    int64_t matPath_ = 0;     // [v7m2] 1 = 走计数矩阵净室路径
+    float invcTiny_ = 0.0f;   // [v159] mode-3: 1/c 由 host 以 Q31 定点下发（省掉 device 端浮点除法）
+    int64_t rowStart_ = 0;
+    int64_t rowEnd_ = 0;
+    int64_t yCount_ = 0;
+    int64_t yFlushStart_ = 0;
+    int32_t blockIdx_ = 0;
+
+    float coreSum_ = 0.0f;
+    float coreComp_ = 0.0f;
+};
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::Init(GM_ADDR x, GM_ADDR target, GM_ADDR y,
+                                                     GM_ADDR is_target, GM_ADDR workspace,
+                                                     const MultilabelMarginLossTilingData* tilingData)
+{
+    // [v95] tiny 快路只读 1 个 int64（reserved 打包 n/c/k/fastMode/reduction）
+    const uint64_t packedMeta = static_cast<uint64_t>(tilingData->reserved);
+    fastMode_ = static_cast<int64_t>((packedMeta >> 48) & 0xFFULL);
+    if ((fastMode_ == 3) || (fastMode_ == 4)) {   // [v510] mode-4 复用同一套打包字段
+        n_ = static_cast<int64_t>(packedMeta & 0xFFFFULL);
+        c_ = static_cast<int64_t>((packedMeta >> 16) & 0xFFFFULL);
+        k_ = static_cast<int64_t>((packedMeta >> 32) & 0x3FFFULL);
+        reduction_ = static_cast<int64_t>((packedMeta >> 56) & 0xFFULL);
+        usedCores_ = static_cast<int64_t>(tilingData->usedCores);   // [v109] r==0 时 host 会开多核
+        if (usedCores_ < 1) {
+            usedCores_ = 1;
+        }
+        targetChunk_ = tilingData->targetChunk;   // [v159] mode-3 下这里是 Q31 的 1/c
+        invcTiny_ = static_cast<float>(targetChunk_) * 4.656612873077393e-10f;
+        segC_ = 1;
+        segCount_ = 1;
+        wholeRow_ = 0;
+        yBatch_ = 1;
+        alignC_ = 0;
+        alignUpK_ = 0;
+        rowChunk_ = 1;
+    } else {
+        n_ = tilingData->n;
+        c_ = tilingData->c;
+        k_ = tilingData->k;
+        usedCores_ = tilingData->usedCores;
+        targetChunk_ = tilingData->targetChunk;
+        segC_ = tilingData->segC;
+        segCount_ = tilingData->segCount;
+        reduction_ = tilingData->reduction;
+        wholeRow_ = tilingData->wholeRow;
+        yBatch_ = tilingData->yBatch;
+        alignC_ = tilingData->alignC;
+        alignUpK_ = tilingData->alignUpK;
+        rowChunk_ = tilingData->rowChunk;
+    }
+
+    if (usedCores_ < 1) {
+        usedCores_ = 1;
+    }
+    if (targetChunk_ < 1) {
+        targetChunk_ = 1;
+    }
+    if (segC_ < 1) {
+        segC_ = 1;
+    }
+    if (segCount_ < 1) {
+        segCount_ = 1;
+    }
+    if (yBatch_ < 1) {
+        yBatch_ = 1;
+    }
+    if (alignC_ < c_) {
+        alignC_ = ((c_ + 63) / 64) * 64;
+    }
+    if (alignUpK_ < k_) {
+        alignUpK_ = ((k_ + 63) / 64) * 64;
+    }
+    // [v7m2] 计数矩阵门槛：c<=64 一屏装下、x 行恰 64 lane（alignC==64）、k<=64 一次整搬
+    // [v7m3] 放宽到 k<=1024：k>64 由 CountTargetMat 按 64 lane 分屏；c 必须是 8 的倍数，
+    // 否则 Cast(cnt, ...) 写 itAll 第 i 行的起始偏移 i*c_*4 不是 32B 对齐（v653 的 507035）
+    matPath_ = ((fastMode_ == 1) && (c_ > 0) && (c_ <= 64) && ((c_ & 7) == 0) && (alignC_ == 64) &&
+                (alignUpK_ >= 64) && (k_ >= 64) && (k_ <= 1024)) ? 1 : 0;
+
+    blockIdx_ = static_cast<int32_t>(GetBlockIdx());
+    // 均衡按行切分：前若干核多一行，避免 ceil 切分的尾部空转
+    rowStart_ = static_cast<int64_t>(blockIdx_) * n_ / usedCores_;
+    rowEnd_ = (static_cast<int64_t>(blockIdx_) + 1) * n_ / usedCores_;
+    yFlushStart_ = rowStart_;
+
+    xGm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(x));
+    targetGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(target));
+    yGm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(y));
+    isTargetGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(is_target));
+    // kernel 侧拿到的 workspace 已由框架跳过系统保留区，直接使用即可。
+    // 布局：[0, usedCores*32) 为软件屏障区；之后是每核一个 float 的 partial。
+    if ((fastMode_ != 3) && (workspace != nullptr)) {   // [v94] tiny 单核不走 Finalize
+        syncGm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(workspace),
+                               static_cast<uint64_t>(usedCores_ * 8));
+        wsGm.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(workspace + usedCores_ * 32));
+    }
+
+    const int64_t outBytes = c_ * 4;
+    const int64_t tBytes = targetChunk_ * 4;
+    const int64_t yb = yBatch_;
+
+    if (fastMode_ != 3) {   // [v95] tiny 单核不用软件屏障/归约缓冲，省 3 次 InitBuffer
+        pipe.InitBuffer(wsQueue, 1, AlignUpBuf(WS_QUEUE_LEN * 8));   // [v149] 每核 32B
+        pipe.InitBuffer(redBuf, AlignUpBuf(32));
+        pipe.InitBuffer(syncBuf, AlignUpBuf(WS_QUEUE_LEN * 32));
+    }
+    pipe.InitBuffer(wsStageBuf, AlignUpBuf(32));
+
+    if (fastMode_ == 1) {
+        const int64_t rc = (rowChunk_ > 0) ? rowChunk_ : 1;
+        pipe.InitBuffer(inputQueueX, BUFFER_NUM, AlignUp32(rc * alignC_ * static_cast<int64_t>(sizeof(T))));
+        pipe.InitBuffer(inputQueueT, BUFFER_NUM, AlignUp32(rc * alignUpK_ * 4));
+        pipe.InitBuffer(outputQueueCnt, BUFFER_NUM, AlignUp32(rc * c_ * 4));
+        pipe.InitBuffer(outputQueueY, BUFFER_NUM, AlignUp32(yb * static_cast<int64_t>(sizeof(T))));
+        pipe.InitBuffer(yF32Buf, AlignUp32(yb * 4));
+        if constexpr (sizeof(T) == 2) {
+            pipe.InitBuffer(xF32Buf, AlignUp32(rc * alignC_ * 4));
+        }
+        pipe.InitBuffer(xTBuf, AlignUp32(alignUpK_ * 4));
+        pipe.InitBuffer(dIdxBuf, AlignUp32(k_ * 4));
+        if (c_ <= 2048) {
+            pipe.InitBuffer(offBuf, AlignUp32(k_ * 4));
+            pipe.InitBuffer(wFBuf, AlignUp32(alignUpK_ * 4));
+        }
+        pipe.InitBuffer(idxBuf, AlignUp32(k_ * 4));      // 复用为 wInt
+        pipe.InitBuffer(xOtherBuf, AlignUp32(alignC_ * 4));
+        const int64_t tileElems = (alignC_ > 4096) ? alignC_ : 4096;
+        pipe.InitBuffer(tileBuf, AlignUp32(tileElems * 4));
+        pipe.InitBuffer(bias8Buf, AlignUp32(512 * 4));
+        pipe.InitBuffer(smallBuf, AlignUp32(256 * 4));
+        if (matPath_ != 0) {   // [v7m3] 计数矩阵的 biasN
+            const int64_t cAlM = ((c_ + 7) / 8) * 8;
+            pipe.InitBuffer(biasMatBuf, AlignUp32(cAlM * 64 * 4));
+        }
+        if ((c_ > 64) && (c_ <= 2048)) {
+            pipe.InitBuffer(biasMatBuf, AlignUp32(64 * 64 * 4));
+            pipe.InitBuffer(accTBuf, AlignUp32(64 * 64 * 4));
+        }
+    } else if (fastMode_ == 4) {
+        // [v510] mode-4：只留整批 is_target 与 y 的裸 TBuf（无队列/无屏障）
+        const int64_t rowsMax = rowEnd_ - rowStart_;
+        const int64_t nc4 = (rowsMax > 0) ? (rowsMax * c_) : c_;
+        const int64_t nb4 = (rowsMax > 0) ? rowsMax : 1;
+        pipe.InitBuffer(itTBuf, AlignUpBuf(nc4 * 4));
+        pipe.InitBuffer(yTBuf, AlignUpBuf(nb4 * 4));
+        if constexpr (sizeof(T) == 2) {   // [v521] 2 字节 mode-4 出口/bf16 预载
+            pipe.InitBuffer(yOutTBuf, AlignUpBuf(nb4 * 2));
+            if constexpr (IsSameType<T, bfloat16_t>::value) {
+                pipe.InitBuffer(xAllTBuf, AlignUpBuf(nc4 * 2));
+                pipe.InitBuffer(xCastTBuf, AlignUpBuf(nc4 * 4));
+            }
+        }
+    } else if (fastMode_ == 3) {
+        // [v161] tiny 直连 UB：3 个 TQue + 2 个无用 TBuf -> 2~5 个裸 TBuf；DMA 前只需 1 对 pipe 事件
+        const int64_t nc = (n_ > 0) ? (n_ * c_) : 1;
+        const int64_t nb = (n_ > 0) ? n_ : 1;
+        pipe.InitBuffer(itTBuf, AlignUpBuf(nc * 4));
+        pipe.InitBuffer(yTBuf, AlignUpBuf(nb * 4));
+        if constexpr (sizeof(T) == 2) {
+            pipe.InitBuffer(yOutTBuf, AlignUpBuf(nb * 2));
+            if constexpr (IsSameType<T, bfloat16_t>::value) {   // bf16 标量读 GM 会错，仍走 DMA+Cast
+                pipe.InitBuffer(xAllTBuf, AlignUpBuf(nc * 2));
+                pipe.InitBuffer(xCastTBuf, AlignUpBuf(nc * 4));
+            }
+        }
+    } else {
+        pipe.InitBuffer(inputQueueT, BUFFER_NUM, AlignUpBuf(tBytes));
+        pipe.InitBuffer(outputQueueCnt, BUFFER_NUM, AlignUpBuf(outBytes));
+        pipe.InitBuffer(outputQueueY, BUFFER_NUM, AlignUpBuf(yb * static_cast<int64_t>(sizeof(T))));
+        pipe.InitBuffer(yF32Buf, AlignUpBuf(yb * 4));
+        const int64_t xBytes = segC_ * static_cast<int64_t>(sizeof(T));
+        const int64_t fBytes = segC_ * 4;
+        pipe.InitBuffer(inputQueueX, BUFFER_NUM, AlignUpBuf(xBytes));
+        pipe.InitBuffer(xF32Buf, AlignUpBuf(fBytes));
+        pipe.InitBuffer(accBuf, AlignUpBuf(fBytes));
+        pipe.InitBuffer(dBuf, AlignUpBuf(fBytes));
+        pipe.InitBuffer(xTBuf, AlignUpBuf(alignUpK_ * 4));
+        pipe.InitBuffer(idxBuf, AlignUpBuf(k_ * 4));
+    }
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::CopyInXRow(int64_t row)
+{
+    LocalTensor<T> xLocal = inputQueueX.AllocTensor<T>();
+    DataCopyExtParams copyParams{1, static_cast<uint32_t>(c_ * static_cast<int64_t>(sizeof(T))), 0, 0, 0};
+    DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+    DataCopyPad(xLocal, xGm[row * c_], copyParams, padParams);
+    inputQueueX.EnQue(xLocal);
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::CountTarget(int64_t row, LocalTensor<int32_t> cnt,
+                                                    int64_t& nPos, int64_t& distinct)
+{
+    (void)row;
+    (void)cnt;
+    (void)nPos;
+    (void)distinct;
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::CopyOutCounts(int64_t row,
+                                                              LocalTensor<int32_t> cntLocal)
+{
+    outputQueueCnt.EnQue(cntLocal);
+    LocalTensor<int32_t> out = outputQueueCnt.DeQue<int32_t>();
+    DataCopyExtParams copyParams{1, static_cast<uint32_t>(c_ * 4), 0, 0, 0};
+    DataCopyPad(isTargetGm[row * c_], out, copyParams);
+    outputQueueCnt.FreeTensor(out);
+}
+
+template <typename T>
+__aicore__ inline float MultilabelMarginLoss<T>::AccumulateSegment(LocalTensor<float> xWork,
+                                                                   LocalTensor<float> xT,
+                                                                   LocalTensor<int32_t> idx,
+                                                                   int64_t nPos, int64_t off, int64_t len)
+{
+    LocalTensor<float> acc = accBuf.Get<float>();
+    LocalTensor<float> d = dBuf.Get<float>();
+
+    Duplicate(acc, 0.0f, static_cast<int32_t>(len));
+    PipeBarrier<PIPE_ALL>();
+
+    // 目标类位置写入哨兵：relu(1 + (-3e38) - x_t) == 0，内层无需任何 if
+    for (int64_t p = 0; p < nPos; ++p) {
+        int32_t t = idx.GetValue(p);
+        if ((t >= off) && (t < off + len)) {
+            xWork.SetValue(t - off, NEG_SENTINEL);
+        }
+    }
+    PipeBarrier<PIPE_ALL>();
+
+    for (int64_t p = 0; p < nPos; ++p) {
+        const float xk = xT.GetValue(p);
+        const float bias = 1.0f - xk;
+        Adds(d, xWork, bias, static_cast<int32_t>(len));
+        Relu(d, d, static_cast<int32_t>(len));
+        Add(acc, acc, d, static_cast<int32_t>(len));
+    }
+
+    LocalTensor<float> red = redBuf.Get<float>();
+    ReduceSum<float>(red, acc, d, static_cast<int32_t>(len));
+    PipeBarrier<PIPE_ALL>();
+    return red.GetValue(0);
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::ComputeWholeRow(int64_t nPos,
+                                                                LocalTensor<int32_t> idx,
+                                                                LocalTensor<float> xT,
+                                                                LocalTensor<T> xLocal,
+                                                                float& loss)
+{
+    LocalTensor<float> xWork;
+    if constexpr (sizeof(T) == 4) {
+        xWork = xLocal;
+    } else {
+        xWork = xF32Buf.Get<float>();
+        Cast(xWork, xLocal, RoundMode::CAST_NONE, static_cast<int32_t>(c_));
+    }
+    PipeBarrier<PIPE_ALL>();
+
+    // 先把每个 target 位置的 x 值取到 xT（必须在写哨兵之前，重复标签需要原值）
+    for (int64_t p = 0; p < nPos; ++p) {
+        const int32_t t = idx.GetValue(p);
+        xT.SetValue(p, xWork.GetValue(t));
+    }
+    PipeBarrier<PIPE_ALL>();
+
+    const float rowSum = AccumulateSegment(xWork, xT, idx, nPos, 0, c_);
+    loss = (c_ > 0) ? (rowSum / static_cast<float>(c_)) : 0.0f;
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::ProcessTiny()
+{
+    if (n_ <= 0) {
+        if (reduction_ != 0 && blockIdx_ == 0) {
+            LocalTensor<float> st = wsStageBuf.Get<float>();
+            st.SetValue(0, 0.0f);
+            SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+            if constexpr (sizeof(T) == 4) {
+                DataCopyExtParams cp{1, 4, 0, 0, 0};
+                DataCopyPad(yGm[0], st, cp);
+            } else {
+                LocalTensor<T> yOut = yOutTBuf.Get<T>();
+                Cast(yOut, st, RoundMode::CAST_RINT, 1);
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID1);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID1);
+                DataCopyExtParams cp{1, static_cast<uint32_t>(sizeof(T)), 0, 0, 0};
+                DataCopyPad(yGm[0], yOut, cp);
+            }
+        }
+        return;
+    }
+    // [v109] 本核负责的行区间
+    const int64_t rows = rowEnd_ - rowStart_;
+    if (rows <= 0) {
+        return;
+    }
+    // 1) 整批搬入 x / target：tiny 场景一共只有 2 次 GM->UB
+    // [V25] target: read straight from GM (int32, no conversion needed)
+    LocalTensor<T> xAll;
+    LocalTensor<float> xF;
+    if constexpr (IsSameType<T, bfloat16_t>::value) {
+        xAll = xAllTBuf.Get<T>();
+        DataCopyExtParams xp{1, static_cast<uint32_t>(rows * c_ * static_cast<int64_t>(sizeof(T))), 0, 0, 0};
+        DataCopyPadExtParams<T> xpad{false, 0, 0, 0};
+        DataCopyPad(xAll, xGm[rowStart_ * c_], xp, xpad);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
+        xF = xCastTBuf.Get<float>();
+        Cast(xF, xAll, RoundMode::CAST_NONE, static_cast<int32_t>(rows * c_));
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+    }
+
+    // 2) 逐行标量计算，is_target 攒在整批 UB 中
+    const float invc = invcTiny_;   // [v159] host 预计算（Q31 定点），省掉 device 端 1/c_ 浮点除法
+    LocalTensor<int32_t> itAll = itTBuf.Get<int32_t>();
+    LocalTensor<float> yF = yTBuf.Get<float>();
+    // [v157] 去掉 itAll 预清零与两次 V_S 同步（冷启动实测省 4.5%）；行内对每类都写一次（写出的内容与预清零+条件写完全一致）
+    for (int64_t ii = 0; ii < rows; ++ii) {
+        const int64_t i = rowStart_ + ii;
+        // [v104] 行内 op 数已实测≈时间，逐条压缩：
+        //   - 不数 distinct（分区得到的 d2 就是 distinct）
+        //   - NaN 用 sx 累加后判 sx!=sx（16×(cmp+or) -> 16×add）
+        //   - 内层 if (d>0) s+=d（比 (d>0)?d:0 少一条 sel）
+        //   - is_target 写进分区循环（省一轮 16 次 cv 重载）
+        const int32_t cj = static_cast<int32_t>(c_);
+        const int32_t kj = static_cast<int32_t>(k_);
+        const uint32_t xbase = static_cast<uint32_t>(i * c_);
+        const uint32_t tbase = static_cast<uint32_t>(i * k_);
+        const uint32_t ibase = static_cast<uint32_t>(ii * c_);
+        int32_t cv[16];
+        float xv[16];
+        float sx = 0.0f;
+#pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            cv[j] = 0;
+        }
+        // [v555] 无分支扫描：t<0 / tEnded / t<c / covered 四个数据相关分支全部换成 select
+        const int32_t nmin0 = (kj < cj) ? kj : cj;
+        int32_t covered = 0;
+        int32_t ended = 0;
+        for (int32_t p = 0; p < nmin0; ++p) {
+            const int32_t t = targetGm.GetValue(tbase + static_cast<uint32_t>(p));
+            float vx = 0.0f;
+            if constexpr (!IsSameType<T, bfloat16_t>::value) {
+                vx = static_cast<float>(xGm.GetValue(xbase + static_cast<uint32_t>(p)));
+            } else {
+                vx = xF.GetValue(ibase + static_cast<uint32_t>(p));
+            }
+            xv[p] = vx;
+            sx += vx;
+            const int32_t inRange = (static_cast<uint32_t>(t) < static_cast<uint32_t>(cj)) ? 1 : 0;
+            const int32_t hit = (1 - ended) & inRange;
+            const int32_t tc = inRange ? t : 0;
+            const int32_t before = cv[tc];
+            cv[tc] = before + hit;
+            covered += (before == 0) ? hit : 0;
+            ended = ended | ((t < 0) ? 1 : 0);
+        }
+        for (int32_t j = nmin0; j < cj; ++j) {
+            float vx = 0.0f;
+            if constexpr (!IsSameType<T, bfloat16_t>::value) {
+                vx = static_cast<float>(xGm.GetValue(xbase + static_cast<uint32_t>(j)));
+            } else {
+                vx = xF.GetValue(ibase + static_cast<uint32_t>(j));
+            }
+            xv[j] = vx;
+            sx += vx;
+        }
+        if ((k_ > c_) && (covered == cj)) {
+            // 全类覆盖：非目标集合为空 => loss 恒 0（NaN 仍需传播）
+            float loss0 = 0.0f;
+            if (sx != sx) {
+                loss0 = __builtin_nanf("");
+            }
+            const int32_t cfull = static_cast<int32_t>(c_);
+            const uint32_t rowBase = static_cast<uint32_t>(ii * c_);
+            for (int32_t jf = 0; jf < cfull; ++jf) {
+                itAll.SetValue(rowBase + static_cast<uint32_t>(jf), cv[jf]);
+            }
+            if (reduction_ == 0) {
+                yF.SetValue(static_cast<uint32_t>(ii), loss0);
+            } else {
+                coreSum_ += loss0;
+            }
+            continue;
+        }
+
+        // [v555] 无分支分区：两类写入都执行，只让下标寄存器条件前进
+        float xtL[16];
+        float wtL[16];
+        float nzX[20];
+        int32_t d2 = 0;
+        int32_t m = 0;
+        for (int32_t j = 0; j < cj; ++j) {
+            const float vx = xv[j];
+            const int32_t wj = cv[j];
+            itAll.SetValue(ibase + static_cast<uint32_t>(j), wj);
+            const int32_t isT = (wj > 0) ? 1 : 0;
+            xtL[d2] = vx;
+            wtL[d2] = static_cast<float>(wj);
+            nzX[m] = 1.0f + vx;
+            d2 = d2 + isT;
+            m = m + 1 - isT;
+        }
+        // [v555] 哨兵补齐：无条件写三个 -3e38，再按 4 向上取整（无分支）
+        nzX[m] = -3.0e38f;
+        nzX[m + 1] = -3.0e38f;
+        nzX[m + 2] = -3.0e38f;
+        const int32_t mm = (m + 3) & ~3;
+        float rowTotal = 0.0f;
+        for (int32_t q = 0; q < d2; ++q) {
+            const float xt = xtL[q];
+            float s = 0.0f;
+            for (int32_t jj = 0; jj < mm; jj += 4) {
+                const float d0 = nzX[jj] - xt;
+                s += (d0 > 0.0f) ? d0 : 0.0f;
+                const float d1 = nzX[jj + 1] - xt;
+                s += (d1 > 0.0f) ? d1 : 0.0f;
+                const float d2v = nzX[jj + 2] - xt;
+                s += (d2v > 0.0f) ? d2v : 0.0f;
+                const float d3 = nzX[jj + 3] - xt;
+                s += (d3 > 0.0f) ? d3 : 0.0f;
+            }
+            rowTotal += wtL[q] * s;
+        }
+        float loss = rowTotal * invc;
+        if ((sx != sx) && (d2 > 0)) {
+            // 与 np.maximum(0, NaN)=NaN 对齐：行内任意 NaN 使该行 loss 为 NaN
+            loss = __builtin_nanf("");
+        }
+        if (reduction_ == 0) {
+            yF.SetValue(static_cast<uint32_t>(ii), loss);
+        } else {
+            coreSum_ += loss;
+        }
+    }
+    // [v161] 一次 S->MTE3 事件覆盖 is_target 与 y 两条出向 DMA（标量写 UB 已完成）
+    SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+
+    // 3) 整批写出 is_target
+    DataCopyExtParams ip{1, static_cast<uint32_t>(rows * c_ * 4), 0, 0, 0};
+    DataCopyPad(isTargetGm[rowStart_ * c_], itAll, ip);
+
+    // 4) 写出 y
+    if (reduction_ == 0) {
+        if constexpr (sizeof(T) == 4) {
+            // fp32：yF 已是目标 dtype，直接 DMA（省一条 Adds + 一次 V->MTE3 事件 + 2 次队列事件）
+            DataCopyExtParams yp{1, static_cast<uint32_t>(rows * static_cast<int64_t>(sizeof(T))), 0, 0, 0};
+            DataCopyPad(yGm[rowStart_], yF, yp);
+        } else {
+            LocalTensor<T> yOut = yOutTBuf.Get<T>();
+            Cast(yOut, yF, RoundMode::CAST_RINT, static_cast<int32_t>(rows));
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID1);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID1);
+            DataCopyExtParams yp{1, static_cast<uint32_t>(rows * static_cast<int64_t>(sizeof(T))), 0, 0, 0};
+            DataCopyPad(yGm[rowStart_], yOut, yp);
+        }
+    } else {
+        float val = coreSum_;
+        if ((reduction_ == 1) && (n_ > 0)) {
+            val = val / static_cast<float>(n_);
+        }
+        LocalTensor<float> st = wsStageBuf.Get<float>();
+        st.SetValue(0, val);
+        SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        if constexpr (sizeof(T) == 4) {
+            DataCopyExtParams cp{1, 4, 0, 0, 0};
+            DataCopyPad(yGm[0], st, cp);
+        } else {
+            LocalTensor<T> yOut = yOutTBuf.Get<T>();
+            Cast(yOut, st, RoundMode::CAST_RINT, 1);
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID1);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID1);
+            DataCopyExtParams cp{1, static_cast<uint32_t>(sizeof(T)), 0, 0, 0};
+            DataCopyPad(yGm[0], yOut, cp);
+        }
+    }
+}
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::ProcessScalarBatch()
+{
+    // [v510] mode-4：逐行标量行体（与 tiny 同构）+ 按行切多核。
+    //   动机：mode-1 每行要付 Q 队列 4 次 EnQue/DeQue + 4 个 pipe 屏障 + Gather + 64-lane tile，
+    //   实测 ~3.4µs/行固定开销；tiny 的裸标量行体只要 ~1.2µs/行。
+    const int64_t rows = rowEnd_ - rowStart_;
+    if (rows <= 0) {
+        return;
+    }
+    LocalTensor<T> xAll;
+    LocalTensor<float> xF;
+    if constexpr (IsSameType<T, bfloat16_t>::value) {
+        xAll = xAllTBuf.Get<T>();
+        DataCopyExtParams xp{1, static_cast<uint32_t>(rows * c_ * static_cast<int64_t>(sizeof(T))), 0, 0, 0};
+        DataCopyPadExtParams<T> xpad{false, 0, 0, 0};
+        DataCopyPad(xAll, xGm[rowStart_ * c_], xp, xpad);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
+        xF = xCastTBuf.Get<float>();
+        Cast(xF, xAll, RoundMode::CAST_NONE, static_cast<int32_t>(rows * c_));
+        SetFlag<HardEvent::V_S>(EVENT_ID0);
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+    }
+
+    const float invc = invcTiny_;
+    LocalTensor<int32_t> itAll = itTBuf.Get<int32_t>();
+    LocalTensor<float> yF = yTBuf.Get<float>();
+    for (int64_t ii = 0; ii < rows; ++ii) {
+        const int64_t i = rowStart_ + ii;
+        const int32_t cj = static_cast<int32_t>(c_);
+        const int32_t kj = static_cast<int32_t>(k_);
+        const uint32_t xbase = static_cast<uint32_t>(i * c_);
+        const uint32_t tbase = static_cast<uint32_t>(i * k_);
+        const uint32_t ibase = static_cast<uint32_t>(ii * c_);
+        int32_t cv[40];
+        float xv[40];
+        float sx = 0.0f;
+        for (int32_t j = 0; j < cj; ++j) {
+            cv[j] = 0;
+        }
+        // [v471 修法] target 扫满 kj（k>c 时也不漏），x 只读前 cj 个
+        int32_t covered = 0;
+        int32_t tEnded = 0;
+        for (int32_t p = 0; p < kj; ++p) {
+            const int32_t t = targetGm.GetValue(tbase + static_cast<uint32_t>(p));
+            if (p < cj) {
+                float vx = 0.0f;
+                if constexpr (!IsSameType<T, bfloat16_t>::value) {
+                    vx = static_cast<float>(xGm.GetValue(xbase + static_cast<uint32_t>(p)));
+                } else {
+                    vx = xF.GetValue(ibase + static_cast<uint32_t>(p));
+                }
+                xv[p] = vx;
+                sx += vx;
+            }
+            if (t < 0) {
+                tEnded = 1;
+            }
+            if ((tEnded == 0) && (static_cast<uint32_t>(t) < static_cast<uint32_t>(cj))) {
+                if (++cv[t] == 1) {
+                    ++covered;
+                }
+            }
+        }
+        const int32_t nmin0 = (kj < cj) ? kj : cj;
+        for (int32_t j = nmin0; j < cj; ++j) {
+            float vx = 0.0f;
+            if constexpr (!IsSameType<T, bfloat16_t>::value) {
+                vx = static_cast<float>(xGm.GetValue(xbase + static_cast<uint32_t>(j)));
+            } else {
+                vx = xF.GetValue(ibase + static_cast<uint32_t>(j));
+            }
+            xv[j] = vx;
+            sx += vx;
+        }
+        if (covered == cj) {
+            // 非目标集合为空 => loss 恒 0（NaN 仍传播）
+            float loss0 = 0.0f;
+            if (sx != sx) {
+                loss0 = __builtin_nanf("");
+            }
+            for (int32_t jf = 0; jf < cj; ++jf) {
+                itAll.SetValue(ibase + static_cast<uint32_t>(jf), cv[jf]);
+            }
+            if (reduction_ == 0) {
+                yF.SetValue(static_cast<uint32_t>(ii), loss0);
+            } else {
+                coreSum_ += loss0;
+            }
+            continue;
+        }
+        float xtL[40];
+        float wtL[40];
+        float nzX[40];
+        int32_t d2 = 0;
+        int32_t m = 0;
+        for (int32_t j = 0; j < cj; ++j) {
+            const float vx = xv[j];
+            const int32_t wj = cv[j];
+            itAll.SetValue(ibase + static_cast<uint32_t>(j), wj);
+            if (wj > 0) {
+                xtL[d2] = vx;
+                wtL[d2] = static_cast<float>(wj);
+                ++d2;
+            } else {
+                nzX[m] = 1.0f + vx;
+                ++m;
+            }
+        }
+        int32_t mm = m;
+        if ((mm & 3) != 0) {
+            nzX[mm] = -3.0e38f;
+            ++mm;
+            if ((mm & 3) != 0) {
+                nzX[mm] = -3.0e38f;
+                ++mm;
+                if ((mm & 3) != 0) {
+                    nzX[mm] = -3.0e38f;
+                    ++mm;
+                }
+            }
+        }
+        float rowTotal = 0.0f;
+        for (int32_t q = 0; q < d2; ++q) {
+            const float xt = xtL[q];
+            float s = 0.0f;
+            for (int32_t jj = 0; jj < mm; jj += 4) {
+                const float d0 = nzX[jj] - xt;
+                s += (d0 > 0.0f) ? d0 : 0.0f;
+                const float d1 = nzX[jj + 1] - xt;
+                s += (d1 > 0.0f) ? d1 : 0.0f;
+                const float d2v = nzX[jj + 2] - xt;
+                s += (d2v > 0.0f) ? d2v : 0.0f;
+                const float d3 = nzX[jj + 3] - xt;
+                s += (d3 > 0.0f) ? d3 : 0.0f;
+            }
+            rowTotal += wtL[q] * s;
+        }
+        float loss = rowTotal * invc;
+        if ((sx != sx) && (d2 > 0)) {
+            loss = __builtin_nanf("");
+        }
+        if (reduction_ == 0) {
+            yF.SetValue(static_cast<uint32_t>(ii), loss);
+        } else {
+            coreSum_ += loss;
+        }
+    }
+    SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    DataCopyExtParams ip{1, static_cast<uint32_t>(rows * c_ * 4), 0, 0, 0};
+    DataCopyPad(isTargetGm[rowStart_ * c_], itAll, ip);
+    if (reduction_ == 0) {
+        if constexpr (sizeof(T) == 4) {
+            DataCopyExtParams yp{1, static_cast<uint32_t>(rows * static_cast<int64_t>(sizeof(T))), 0, 0, 0};
+            DataCopyPad(yGm[rowStart_], yF, yp);
+        } else {
+            LocalTensor<T> yOut = yOutTBuf.Get<T>();
+            Cast(yOut, yF, RoundMode::CAST_RINT, static_cast<int32_t>(rows));
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID3);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID3);
+            DataCopyExtParams yp{1, static_cast<uint32_t>(rows * static_cast<int64_t>(sizeof(T))), 0, 0, 0};
+            DataCopyPad(yGm[rowStart_], yOut, yp);
+        }
+    }
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::CountTargetUB(LocalTensor<int32_t> tRow,
+                                                              LocalTensor<int32_t> cnt,
+                                                              int64_t& nPos, int64_t& distinct,
+                                                              int64_t scanLen, bool& needMore)
+{
+    LocalTensor<int32_t> idx = idxBuf.Get<int32_t>();
+    LocalTensor<int32_t> dIdx = dIdxBuf.Get<int32_t>();
+    nPos = 0;
+    distinct = 0;
+    needMore = false;
+    bool ended = false;
+    for (int64_t p = 0; p < scanLen; ++p) {
+        const int32_t t = tRow.GetValue(static_cast<uint32_t>(p));
+        if (t < 0) {
+            ended = true;
+            break;
+        }
+        if (t < static_cast<int32_t>(c_)) {
+            const int32_t v = cnt.GetValue(t);
+            cnt.SetValue(t, v + 1);
+            if (v == 0) {
+                dIdx.SetValue(static_cast<uint32_t>(distinct), t);
+                ++distinct;
+            }
+            if (nPos < 4) {   // [v582] idx 只有 nPos<=4 的短路径读，省 1 次 UB 写/target
+                idx.SetValue(static_cast<uint32_t>(nPos), t);
+            }
+            ++nPos;
+        }
+    }
+    // 只搬了前 64 个，且没有遇到 -1：该行前缀更长，回退到 GM 分块计数
+    if ((!ended) && (scanLen < k_)) {
+        needMore = true;
+    }
+    // [v382] 只写标量（cnt/dIdx/idx），后面的向量 Gather 才是消费者 => 用 S->V 代替全屏障
+    SetFlag<HardEvent::S_V>(EVENT_ID5);
+    WaitFlag<HardEvent::S_V>(EVENT_ID5);
+}
+
+// ============================================================================
+// [v7m2] 净室重写：计数段
+//   原实现逐 target 标量 GetValue + cnt[t] 读改写（~50ns/target，h01 = 2.8us/行）
+//   新实现：c_ 条 Adds 建 (t_j - class) 差矩阵 -> Abs -> Mins(1) -> 一次
+//   WholeReduceSum(repeat=c_)，cnt = k_ - rowSum；全程只 1 次 V_S。
+//   终止符 (-1) 与脏尾：比较出位掩码，与 nPos 共用同一次 V_S 读标量；
+//   检出脏尾才回退旧标量路（正确性兜底，性能上永不触发）。
+// ============================================================================
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::CountTargetMat(LocalTensor<int32_t> tRow,
+                                                              LocalTensor<int32_t> cnt,
+                                                              int64_t& nPos, bool& allTarget,
+                                                              bool& needScalar)
+{
+    nPos = 0;
+    allTarget = false;
+    needScalar = false;   // [v7m3] 见 -1 即停由 end 掩码精确处理，脏尾不再回退标量
+
+    LocalTensor<float> tF = xTBuf.Get<float>();       // 64 lane 的 t（f32，整数精确）
+    LocalTensor<float> mat = tileBuf.Get<float>();    // cAl x 64 差矩阵
+    LocalTensor<float> cf = bias8Buf.Get<float>();    // 本屏每类计数
+    LocalTensor<float> acc = xOtherBuf.Get<float>();  // [v7m3] 跨屏累加计数（c_ 个）
+    LocalTensor<float> small = smallBuf.Get<float>();
+    LocalTensor<float> nv = small[192];
+    LocalTensor<float> nv2 = small[200];
+    LocalTensor<uint8_t> mskBits = small.ReinterpretCast<uint8_t>()[832];
+    LocalTensor<uint32_t> mskWord = small.ReinterpretCast<uint32_t>()[208];
+    LocalTensor<float> biasN = biasMatBuf.Get<float>();
+
+    const int64_t cAl = ((c_ + 7) / 8) * 8;
+    const int32_t cAlLanes = static_cast<int32_t>(cAl * 64);
+    bool started = false;
+    int64_t chunk = 0;
+    while (chunk < k_) {
+        int64_t lanes = k_ - chunk;
+        if (lanes > 64) {
+            lanes = 64;
+        }
+        Cast(tF, tRow[static_cast<uint32_t>(chunk)], RoundMode::CAST_NONE, static_cast<int32_t>(lanes));
+        // [v7m8] 尾屏把 lanes..63 填非负哨兵 1.0f，然后统一按 64 lane 比较：
+        //   lanes<64 时 Compares 只置 lanes 位，掩码按 64 lane 读回会得 0，
+        //   导致 end 保持 lanes、把 -1 之后的合法值也计入（只有 midneg 行暴露）。
+        {
+            // [v7m10a] 起点拉到 32B(8 元素)对齐：k%64 in 1..7 时 lanes<8，否则 507035
+            const int32_t st8 = (static_cast<int32_t>(lanes) + 7) & ~7;
+            if (st8 < 64) {
+                Duplicate(tF[static_cast<uint32_t>(st8)], 1.0f, static_cast<int32_t>(64 - st8));
+            }
+            for (int32_t q = static_cast<int32_t>(lanes); q < st8 && q < 64; ++q) {
+                tF.SetValue(static_cast<uint32_t>(q), 1.0f);
+            }
+        }
+        Compares(mskBits, tF, 0.0f, CMPMODE::LT, static_cast<uint32_t>(64));
+        SetFlag<HardEvent::V_S>(EVENT_ID5);
+        WaitFlag<HardEvent::V_S>(EVENT_ID5);
+        int64_t end = lanes;
+        const uint32_t lo = static_cast<uint32_t>(mskWord.GetValue(0));
+        const uint32_t hi = static_cast<uint32_t>(mskWord.GetValue(1));
+        if (lo != 0U) {
+            int64_t e0 = 0;
+            while (((lo >> e0) & 1U) == 0U) {
+                ++e0;
+            }
+            end = e0;
+        } else if (hi != 0U) {
+            int64_t e1 = 32;
+            while (((hi >> (e1 - 32)) & 1U) == 0U) {
+                ++e1;
+            }
+            end = e1;
+        }
+        if (end > 0) {
+            Add(mat, tF, biasN, static_cast<uint64_t>(lanes), static_cast<uint8_t>(cAl),
+                BinaryRepeatParams(1, 1, 1, 8, 0, 8));
+            Abs(mat, mat, cAlLanes);
+            Mins(mat, mat, 1.0f, cAlLanes);
+            WholeReduceSum(cf, mat, static_cast<uint64_t>(end), static_cast<int32_t>(cAl), 1, 1, 8);
+            Muls(cf, cf, -1.0f, static_cast<int32_t>(c_));
+            Adds(cf, cf, static_cast<float>(end), static_cast<int32_t>(c_));
+            if (started) {
+                Add(acc, acc, cf, static_cast<int32_t>(c_));
+            } else {
+                Muls(acc, cf, 1.0f, static_cast<int32_t>(c_));
+                started = true;
+            }
+        }
+        chunk += lanes;
+        if (end < lanes) {
+            break;   // 本屏出现 -1 终止符
+        }
+    }
+    if (!started) {
+        Duplicate(acc, 0.0f, static_cast<int32_t>(c_));
+    }
+    WholeReduceSum(nv, acc, static_cast<uint64_t>(c_), 1, 1, 1, 8);
+    Muls(mat, acc, -1.0f, static_cast<int32_t>(c_));
+    Adds(mat, mat, 1.0f, static_cast<int32_t>(c_));
+    Relu(mat, mat, static_cast<int32_t>(c_));
+    WholeReduceSum(nv2, mat, static_cast<uint64_t>(c_), 1, 1, 1, 8);
+    SetFlag<HardEvent::V_S>(EVENT_ID5);
+    WaitFlag<HardEvent::V_S>(EVENT_ID5);
+    nPos = static_cast<int64_t>(nv.GetValue(0) + 0.5f);
+    allTarget = (nv2.GetValue(0) < 0.5f);
+    Cast(cnt, acc, RoundMode::CAST_RINT, static_cast<int32_t>(c_));
+}
+
+// [v7m2] 全类版外积：行 = 全部 c_ 个类（不再需要 dIdx 压实），权重 = cnt（0 权重类贡献 0）
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::ComputeFastFull(LocalTensor<float> xWork,
+                                                               LocalTensor<int32_t> cntLocal,
+                                                               float& loss)
+{
+    LocalTensor<float> small = smallBuf.Get<float>();
+    LocalTensor<float> biasVec = small[0];
+    LocalTensor<float> rowSums = small[64];
+    LocalTensor<float> scalar = small[192];
+    LocalTensor<float> bias8 = bias8Buf.Get<float>();
+    LocalTensor<float> tile = tileBuf.Get<float>();
+    LocalTensor<float> msk = xOtherBuf.Get<float>();
+
+    // bias[l] = 1 - x_l 必须在打哨兵之前取
+    Muls(biasVec, xWork, -1.0f, static_cast<int32_t>(c_));
+    Adds(biasVec, biasVec, 1.0f, static_cast<int32_t>(c_));
+    // 目标类打哨兵（用全长 cnt 做掩码，无标量循环）
+    Cast(msk, cntLocal, RoundMode::CAST_NONE, static_cast<int32_t>(c_));
+    Mins(msk, msk, 1.0f, static_cast<int32_t>(c_));
+    Muls(msk, msk, NEG_SENTINEL, static_cast<int32_t>(c_));
+    Add(xWork, xWork, msk, static_cast<int32_t>(c_));
+
+    const int64_t cAl = ((c_ + 7) / 8) * 8;
+    if (cAl < alignC_) {
+        Duplicate(xWork[static_cast<uint32_t>(cAl)], NEG_SENTINEL, static_cast<int32_t>(alignC_ - cAl));
+    }
+    if (cAl > c_) {   // [c_, cAl) 不足一个 32B 对齐块，只能标量补哨兵
+        for (int64_t j = c_; j < cAl; ++j) {
+            xWork.SetValue(static_cast<uint32_t>(j), NEG_SENTINEL);
+        }
+        SetFlag<HardEvent::S_V>(EVENT_ID1);
+        WaitFlag<HardEvent::S_V>(EVENT_ID1);
+    }
+
+    const int64_t groups = (c_ + 7) / 8;
+    for (int64_t g = 0; g < groups; ++g) {
+        Brcb(bias8[static_cast<uint32_t>(g * 64)],
+             biasVec[static_cast<uint32_t>(g * 8)], 1, BrcbRepeatParams(1, 8));
+    }
+    const uint8_t rep = static_cast<uint8_t>(c_);
+    Brcb(tile, bias8, rep, BrcbRepeatParams(1, 8));
+    Add(tile, tile, xWork, static_cast<uint64_t>(64), rep, BinaryRepeatParams(1, 1, 1, 8, 8, 0));
+    Relu(tile, tile, static_cast<int32_t>(c_ * 64));
+    WholeReduceSum(rowSums, tile, 64, static_cast<int32_t>(c_), 1, 1, 8);
+    Cast(msk, cntLocal, RoundMode::CAST_NONE, static_cast<int32_t>(c_));
+    Mul(rowSums, rowSums, msk, static_cast<int32_t>(c_));
+    WholeReduceSum(scalar, rowSums, static_cast<uint64_t>(c_), 1, 1, 1, 8);
+    SetFlag<HardEvent::V_S>(EVENT_ID2);
+    WaitFlag<HardEvent::V_S>(EVENT_ID2);
+    const float rowSum = scalar.GetValue(0);
+    loss = (c_ > 0) ? (rowSum / static_cast<float>(c_)) : 0.0f;
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::ProcessFastBatch()
+{
+    const int64_t rc = (rowChunk_ > 0) ? rowChunk_ : 1;
+    LocalTensor<int32_t> idx = idxBuf.Get<int32_t>();
+    LocalTensor<float> xT = xTBuf.Get<float>();
+    if (matPath_ != 0) {
+        // [v7m3] 行不变的距离偏置矩阵 biasN[j][p] = -j（一次构造，全 kernel 复用）
+        LocalTensor<float> biasN = biasMatBuf.Get<float>();
+        const int64_t cAlB = ((c_ + 7) / 8) * 8;
+        for (int64_t j = 0; j < cAlB; ++j) {
+            Duplicate(biasN[static_cast<uint32_t>(j * 64)], -static_cast<float>(j),
+                      static_cast<int32_t>(64));
+        }
+        SetFlag<HardEvent::V_S>(EVENT_ID3);
+        WaitFlag<HardEvent::V_S>(EVENT_ID3);
+    }
+    for (int64_t g = rowStart_; g < rowEnd_; g += rc) {
+        const int64_t rows = (rowEnd_ - g > rc) ? rc : (rowEnd_ - g);
+
+        LocalTensor<T> xAll = inputQueueX.AllocTensor<T>();
+        for (int64_t i = 0; i < rows; ++i) {
+            DataCopyExtParams xp{1, static_cast<uint32_t>(c_ * static_cast<int64_t>(sizeof(T))), 0, 0, 0};
+            DataCopyPadExtParams<T> xpad{false, 0, 0, 0};
+            DataCopyPad(xAll[static_cast<uint32_t>(i * alignC_)], xGm[(g + i) * c_], xp, xpad);
+        }
+        inputQueueX.EnQue(xAll);
+        xAll = inputQueueX.DeQue<T>();
+
+        // 短前缀主场景只搬前 64 个 target；遇到 -1 即停，超长行回退到 GM 分块
+        // 只有 c 是 64 的倍数时，行切片地址才 32B 对齐，CountTarget 的向量清零才安全；
+        // 否则整行搬入，走 CountTargetUB（纯标量）避免对齐异常。
+        const int64_t tCopyLen = (k_ > 0) ? k_ : 0;   // [v419] 整行搬入，不再回退 CountTarget
+        LocalTensor<int32_t> tAll = inputQueueT.AllocTensor<int32_t>();
+        if (tCopyLen > 0) {
+            DataCopyExtParams tp{1, static_cast<uint32_t>(tCopyLen * 4), 0, 0, 0};
+            DataCopyPadExtParams<int32_t> tpad{false, 0, 0, 0};
+            for (int64_t i = 0; i < rows; ++i) {
+                DataCopyPad(tAll[static_cast<uint32_t>(i * alignUpK_)], targetGm[(g + i) * k_], tp, tpad);
+            }
+        }
+        inputQueueT.EnQue(tAll);
+        tAll = inputQueueT.DeQue<int32_t>();
+        // [v7m10b] 整块一趟扫描：只要出现 t>=c_（越界值）矩阵路就会读穿 biasN/mat，整块回退旧路
+        bool matSafe = (matPath_ != 0);
+        if (matSafe) {
+            LocalTensor<float> tAcc = offBuf.Get<float>();       // 64-lane 累加器（offBuf 此刻空闲）
+            LocalTensor<float> tScn = wFBuf.Get<float>();        // 64-lane 扫描缓冲（wFBuf 此刻空闲）
+            LocalTensor<float> tMax = smallBuf.Get<float>()[216];  // 1 元素归约结果
+            LocalTensor<float> tWk = smallBuf.Get<float>()[224];   // 归约 work
+            Duplicate(tAcc, -3.0e38f, static_cast<int32_t>(64));
+            for (int64_t si = 0; si < rows; ++si) {
+                LocalTensor<int32_t> tRowS = tAll[static_cast<uint32_t>(si * alignUpK_)];
+                for (int64_t so = 0; so < tCopyLen; so += 64) {
+                    const int32_t ln = static_cast<int32_t>(
+                        ((tCopyLen - so) < 64) ? (tCopyLen - so) : 64);
+                    if (ln < 64) {
+                        // 尾块：把 [ln,64) 的残值填 -1，否则上一行残留的垃圾值会误判「越界」而整块回退
+                        const int32_t st8 = (ln + 7) & ~7;
+                        if (st8 < 64) {
+                            Duplicate(tRowS[static_cast<uint32_t>(so + st8)], -1,
+                                      static_cast<int32_t>(64 - st8));
+                        }
+                        for (int32_t q = ln; q < st8 && q < 64; ++q) {
+                            tRowS.SetValue(static_cast<uint32_t>(so + q), -1);
+                        }
+                    }
+                    Cast(tScn, tRowS[static_cast<uint32_t>(so)], RoundMode::CAST_NONE,
+                         static_cast<int32_t>(64));
+                    Max(tAcc, tAcc, tScn, static_cast<int32_t>(64), 1,
+                        BinaryRepeatParams(1, 1, 1, 8, 8, 8));
+                }
+            }
+            ReduceMax(tMax, tAcc, tWk, static_cast<int32_t>(64), false);
+            SetFlag<HardEvent::V_S>(EVENT_ID7);
+            WaitFlag<HardEvent::V_S>(EVENT_ID7);
+            if (tMax.GetValue(0) >= static_cast<float>(c_)) {
+                matSafe = false;
+            }
+        }
+        if (!matSafe) {
+            PRINTF("[v7m10] fallback hit\n");
+        }
+
+
+        LocalTensor<float> xFAll;
+        if constexpr (sizeof(T) == 4) {
+            xFAll = xAll;
+        } else {
+            xFAll = xF32Buf.Get<float>();
+            Cast(xFAll, xAll, RoundMode::CAST_NONE, static_cast<int32_t>(rows * alignC_));
+        }
+
+        LocalTensor<int32_t> itAll = outputQueueCnt.AllocTensor<int32_t>();
+        Duplicate(itAll, static_cast<int32_t>(0), static_cast<int32_t>(rows * c_));
+        SetFlag<HardEvent::V_S>(EVENT_ID6);   // [v382] 向量清零 -> 标量计数读
+        WaitFlag<HardEvent::V_S>(EVENT_ID6);
+
+        for (int64_t i = 0; i < rows; ++i) {
+            LocalTensor<int32_t> cnt = itAll[static_cast<uint32_t>(i * c_)];
+            LocalTensor<int32_t> tRow = tAll[static_cast<uint32_t>(i * alignUpK_)];
+            int64_t nPos = 0;
+            int64_t distinct = 0;
+            bool needMore = false;
+            if (matSafe) {   // [v7m10b] 整块判定安全才走矩阵路 计数矩阵净室路径
+                bool allTarget = false;
+                bool needScalar = false;
+                float lossM = 0.0f;
+                CountTargetMat(tRow, cnt, nPos, allTarget, needScalar);
+                if (needScalar || ((nPos > 0) && (nPos <= 4))) {
+                    // 脏尾兜底 / 短路径需要 idx：清零后走旧标量路（性能上不触发）
+                    Duplicate(cnt, static_cast<int32_t>(0), static_cast<int32_t>(c_));
+                    SetFlag<HardEvent::V_S>(EVENT_ID6);
+                    WaitFlag<HardEvent::V_S>(EVENT_ID6);
+                    CountTargetUB(tRow, cnt, nPos, distinct, tCopyLen, needMore);
+                    allTarget = (distinct >= c_);
+                }
+                if ((nPos > 0) && (!allTarget)) {
+                    LocalTensor<float> xRow = xFAll[static_cast<uint32_t>(i * alignC_)];
+                    if (nPos <= 4) {
+                        ComputeShortCore(xRow, nPos, idx, xT, lossM);
+                    } else {
+                        ComputeFastFull(xRow, cnt, lossM);
+                    }
+                }
+                StoreY(lossM, g + i);
+                continue;
+            }
+            CountTargetUB(tRow, cnt, nPos, distinct,
+                          tCopyLen, needMore);
+            float loss = 0.0f;
+            const bool allTarget = (distinct >= c_);
+            if ((nPos > 0) && (!allTarget)) {
+                LocalTensor<float> xRow = xFAll[static_cast<uint32_t>(i * alignC_)];
+                if (nPos <= 4) {
+                    ComputeShortCore(xRow, nPos, idx, xT, loss);
+                } else {
+                    ComputeFastCore(xRow, cnt, distinct, loss);
+                }
+            }
+            StoreY(loss, g + i);
+        }
+
+        if (matPath_ != 0) {   // [v7m2] cnt 由向量 Cast 写入，出向 DMA 前要压一次 V->MTE3
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID7);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID7);
+        }
+        SetFlag<HardEvent::S_MTE3>(EVENT_ID7);   // [v382] 标量计数写 -> MTE3 出向
+        WaitFlag<HardEvent::S_MTE3>(EVENT_ID7);
+        outputQueueCnt.EnQue(itAll);
+        LocalTensor<int32_t> itOut = outputQueueCnt.DeQue<int32_t>();
+        DataCopyExtParams ip{1, static_cast<uint32_t>(rows * c_ * 4), 0, 0, 0};
+        DataCopyPad(isTargetGm[g * c_], itOut, ip);
+        outputQueueCnt.FreeTensor(itOut);
+
+        inputQueueX.FreeTensor(xAll);
+        inputQueueT.FreeTensor(tAll);
+    }
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::ComputeShort(int64_t nPos,
+                                                             LocalTensor<int32_t> idx,
+                                                             LocalTensor<float> xT,
+                                                             LocalTensor<T> xLocal,
+                                                             float& loss)
+{
+    LocalTensor<float> xWork;
+    if constexpr (sizeof(T) == 4) {
+        xWork = xLocal;
+    } else {
+        xWork = xF32Buf.Get<float>();
+        Cast(xWork, xLocal, RoundMode::CAST_NONE, static_cast<int32_t>(c_));
+    }
+    PipeBarrier<PIPE_ALL>();
+    ComputeShortCore(xWork, nPos, idx, xT, loss);
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::ComputeShortCore(LocalTensor<float> xWork, int64_t nPos,
+                                                                 LocalTensor<int32_t> idx,
+                                                                 LocalTensor<float> xT, float& loss)
+{
+    for (int64_t p = 0; p < nPos; ++p) {
+        xT.SetValue(static_cast<uint32_t>(p), xWork.GetValue(static_cast<uint32_t>(idx.GetValue(p))));
+    }
+    for (int64_t p = 0; p < nPos; ++p) {
+        xWork.SetValue(static_cast<uint32_t>(idx.GetValue(p)), NEG_SENTINEL);
+    }
+    SetFlag<HardEvent::S_V>(EVENT_ID3);       // [v374] S -> V
+    WaitFlag<HardEvent::S_V>(EVENT_ID3);
+
+    LocalTensor<float> d = xOtherBuf.Get<float>();
+    LocalTensor<float> red = redBuf.Get<float>();
+    if (nPos == 1) {
+        const int32_t t0 = idx.GetValue(0);
+        const float xk = xT.GetValue(0);  // 必须在写哨兵之前读取
+        xWork.SetValue(static_cast<uint32_t>(t0), NEG_SENTINEL);
+        SetFlag<HardEvent::S_V>(EVENT_ID3);   // [v374] S -> V
+        WaitFlag<HardEvent::S_V>(EVENT_ID3);
+        LocalTensor<float> work = tileBuf.Get<float>();
+        Adds(d, xWork, 1.0f - xk, static_cast<int32_t>(c_));
+        Relu(d, d, static_cast<int32_t>(c_));
+        ReduceSum<float>(red, d, work, static_cast<int32_t>(c_));
+        SetFlag<HardEvent::V_S>(EVENT_ID4);   // [v374] V -> S
+        WaitFlag<HardEvent::V_S>(EVENT_ID4);
+        const float rowSum = red.GetValue(0);
+        loss = (c_ > 0) ? (rowSum / static_cast<float>(c_)) : 0.0f;
+        return;
+    }
+    LocalTensor<float> acc = tileBuf.Get<float>();
+    Duplicate(acc, 0.0f, static_cast<int32_t>(c_));
+    for (int64_t p = 0; p < nPos; ++p) {
+        const float bias = 1.0f - xT.GetValue(static_cast<uint32_t>(p));
+        Adds(d, xWork, bias, static_cast<int32_t>(c_));
+        Relu(d, d, static_cast<int32_t>(c_));
+        Add(acc, acc, d, static_cast<int32_t>(c_));
+    }
+    ReduceSum<float>(red, acc, d, static_cast<int32_t>(c_));
+    SetFlag<HardEvent::V_S>(EVENT_ID4);      // [v374] V -> S
+    WaitFlag<HardEvent::V_S>(EVENT_ID4);
+    const float rowSum = red.GetValue(0);
+    loss = (c_ > 0) ? (rowSum / static_cast<float>(c_)) : 0.0f;
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::ComputeScalar(int64_t distinct,
+                                                              LocalTensor<int32_t> cntLocal,
+                                                              LocalTensor<T> xLocal,
+                                                              float& loss)
+{
+    // C 很小：零向量 API，纯标量完成，避免每次调用的固定延迟
+    LocalTensor<float> xWork;
+    if constexpr (sizeof(T) == 4) {
+        xWork = xLocal;
+    } else {
+        xWork = xF32Buf.Get<float>();
+        Cast(xWork, xLocal, RoundMode::CAST_NONE, static_cast<int32_t>(c_));
+    }
+    PipeBarrier<PIPE_ALL>();
+
+    LocalTensor<int32_t> dIdx = dIdxBuf.Get<int32_t>();
+    float total = 0.0f;
+    for (int64_t p = 0; p < distinct; ++p) {
+        const int32_t t = dIdx.GetValue(static_cast<uint32_t>(p));
+        const float xt = xWork.GetValue(static_cast<uint32_t>(t));
+        const float w = static_cast<float>(cntLocal.GetValue(t));
+        float s = 0.0f;
+        for (int64_t j = 0; j < c_; ++j) {
+            if (cntLocal.GetValue(static_cast<uint32_t>(j)) == 0) {
+                const float d = 1.0f + xWork.GetValue(static_cast<uint32_t>(j)) - xt;
+                if (d > 0.0f) {
+                    s += d;
+                }
+            }
+        }
+        total += w * s;
+    }
+    loss = (c_ > 0) ? (total / static_cast<float>(c_)) : 0.0f;
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::ComputeFast(int64_t distinct,
+                                                            LocalTensor<int32_t> cntLocal,
+                                                            LocalTensor<T> xLocal,
+                                                            float& loss)
+{
+    LocalTensor<float> xWork;
+    if constexpr (sizeof(T) == 4) {
+        xWork = xLocal;
+    } else {
+        xWork = xF32Buf.Get<float>();
+        Cast(xWork, xLocal, RoundMode::CAST_NONE, static_cast<int32_t>(c_));
+    }
+    PipeBarrier<PIPE_ALL>();
+    ComputeFastCore(xWork, cntLocal, distinct, loss);
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::ComputeFastCore(LocalTensor<float> xWork,
+                                                                LocalTensor<int32_t> cntLocal,
+                                                                int64_t distinct, float& loss)
+{
+    // ---- 1) 去重 target：xT[p]=x[t_p]，wF[p]=cnt[t_p] ----
+    LocalTensor<int32_t> dIdx = dIdxBuf.Get<int32_t>();
+    LocalTensor<float> xT = xTBuf.Get<float>();
+    const uint32_t m = static_cast<uint32_t>(distinct);
+    // vGather 的 offset 单位是“字节”，dIdx 存的是元素下标，先乘 sizeof(float)
+    LocalTensor<int32_t> wInt = idxBuf.Get<int32_t>();
+    if (c_ <= 2048) {
+        LocalTensor<int32_t> off = offBuf.Get<int32_t>();
+        Muls(off, dIdx, static_cast<int32_t>(sizeof(float)), static_cast<int32_t>(m));
+        Gather(xT, xWork, off.ReinterpretCast<uint32_t>(), 0, m);
+        Gather(wInt, cntLocal, off.ReinterpretCast<uint32_t>(), 0, m);
+        SetFlag<HardEvent::V_S>(EVENT_ID0);   // [v374] V -> S
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        // [v575] 用全长计数向量做掩码，取代 m 次标量 UB 写（m 可达 c_-1，标量写 ~10ns/个）
+        {
+            LocalTensor<float> msk = xOtherBuf.Get<float>();
+            Cast(msk, cntLocal, RoundMode::CAST_NONE, static_cast<int32_t>(c_));
+            Mins(msk, msk, 1.0f, static_cast<int32_t>(c_));
+            Muls(msk, msk, NEG_SENTINEL, static_cast<int32_t>(c_));
+            Add(xWork, xWork, msk, static_cast<int32_t>(c_));
+        }
+    } else {
+        // 大 C 省掉 off 缓冲：dIdx 原地变字节偏移
+        Muls(dIdx, dIdx, static_cast<int32_t>(sizeof(float)), static_cast<int32_t>(m));
+        Gather(xT, xWork, dIdx.ReinterpretCast<uint32_t>(), 0, m);
+        Gather(wInt, cntLocal, dIdx.ReinterpretCast<uint32_t>(), 0, m);
+        SetFlag<HardEvent::V_S>(EVENT_ID0);   // [v374] V -> S
+        WaitFlag<HardEvent::V_S>(EVENT_ID0);
+        for (uint32_t p = 0; p < m; ++p) {
+            xWork.SetValue(static_cast<uint32_t>(dIdx.GetValue(p) >> 2), NEG_SENTINEL);
+        }
+    }
+    SetFlag<HardEvent::S_V>(EVENT_ID1);       // [v374] S -> V
+    WaitFlag<HardEvent::S_V>(EVENT_ID1);
+
+    // ---- 2) 重前缀且 C<=2048 才做 O(C) 压缩；大 C 用全 C + 独立 wF 省 UB ----
+    // [V54] no scalar compaction: always use the full-class vector path
+    const bool useCompact = false;
+    LocalTensor<float> classVec = xWork;
+    int64_t classLen = alignC_;
+    LocalTensor<float> wF = useCompact ? wFBuf.Get<float>() : xOtherBuf.Get<float>();
+    Cast(wF, wInt, RoundMode::CAST_NONE, static_cast<int32_t>(m));
+    if (useCompact) {
+        PipeBarrier<PIPE_ALL>();  // V -> S：下面的标量压缩要读 xWork
+        LocalTensor<float> xOther = xOtherBuf.Get<float>();
+        int64_t q = 0;
+        for (int64_t j = 0; j < c_; ++j) {
+            if (cntLocal.GetValue(j) == 0) {
+                xOther.SetValue(static_cast<uint32_t>(q), xWork.GetValue(static_cast<uint32_t>(j)));
+                ++q;
+            }
+        }
+        classLen = ((q + 63) / 64) * 64;
+        for (int64_t j = q; j < classLen; ++j) {
+            xOther.SetValue(static_cast<uint32_t>(j), NEG_SENTINEL);
+        }
+        classVec = xOther;
+    } else {
+        // 尾部补齐用标量写：c_ 不是 32B 对齐，向量 Duplicate 的起始地址会非法
+        const int64_t cAl = ((c_ + 7) / 8) * 8;
+        if (cAl < alignC_) {
+            Duplicate(xWork[cAl], NEG_SENTINEL, static_cast<int32_t>(alignC_ - cAl));
+        }
+        for (int64_t j = c_; j < cAl; ++j) {
+            xWork.SetValue(static_cast<uint32_t>(j), NEG_SENTINEL);
+        }
+    }
+    SetFlag<HardEvent::S_V>(EVENT_ID1);       // [v374] S -> V（尾部哨兵为标量写）
+    WaitFlag<HardEvent::S_V>(EVENT_ID1);
+
+    // ---- 4) 64 target x 64 class 批量外积 + relu + 行归约 ----
+    LocalTensor<float> small = smallBuf.Get<float>();
+    LocalTensor<float> biasVec = small[0];
+    LocalTensor<float> rowSums = small[64];
+    LocalTensor<float> totalVec = small[128];
+    LocalTensor<float> scalar = small[192];
+    LocalTensor<float> bias8 = bias8Buf.Get<float>();
+    LocalTensor<float> tile = tileBuf.Get<float>();
+
+    Duplicate(totalVec, 0.0f, 64);
+    const bool fastTiles = ((c_ > 64) && (c_ <= 2048));
+    const int64_t tiles = (distinct + 63) / 64;
+    for (int64_t t = 0; t < tiles; ++t) {
+        const int64_t base = t * 64;
+        const int64_t tileN = (distinct - base > 64) ? 64 : (distinct - base);
+        const uint8_t rep = static_cast<uint8_t>(tileN);
+
+        // bias[p] = 1 - x[t_p]
+        Muls(biasVec, xT[static_cast<uint32_t>(base)], -1.0f, 64);
+        Adds(biasVec, biasVec, 1.0f, 64);
+        // bias8 的每个 8 元素组 = 同一个 bias 重复 8 次
+        const int64_t groups = (tileN + 7) / 8;
+        for (int64_t g = 0; g < groups; ++g) {
+            Brcb(bias8[static_cast<uint32_t>(g * 64)],
+                 biasVec[static_cast<uint32_t>(g * 8)], 1, BrcbRepeatParams(1, 8));
+        }
+        if (fastTiles) {
+            // [v393c] bias 矩阵每 target tile 只建一次；逐 class 累加进 64x64 累加器，最后只归约一次
+            LocalTensor<float> biasMat = biasMatBuf.Get<float>();
+            LocalTensor<float> accT = accTBuf.Get<float>();
+            Brcb(biasMat, bias8, rep, BrcbRepeatParams(1, 8));
+            Duplicate(accT, 0.0f, static_cast<int32_t>(tileN * 64));
+            for (int64_t j0 = 0; j0 < classLen; j0 += 64) {
+                AddRelu(tile, biasMat, classVec[static_cast<uint32_t>(j0)], static_cast<uint64_t>(64), rep,
+                        BinaryRepeatParams(1, 1, 1, 8, 8, 0));
+                Add(accT, accT, tile, static_cast<int32_t>(tileN * 64));
+            }
+            WholeReduceSum(rowSums, accT, 64, static_cast<int32_t>(tileN), 1, 1, 8);
+            Mul(rowSums, rowSums, wF[static_cast<uint32_t>(base)], static_cast<int32_t>(tileN));
+            Add(totalVec, totalVec, rowSums, static_cast<int32_t>(tileN));
+        } else {
+            for (int64_t j0 = 0; j0 < classLen; j0 += 64) {
+                // 每个 class block 重建 bias 矩阵（Add 是原地累加，不能复用上一次的结果）
+                Brcb(tile, bias8, rep, BrcbRepeatParams(1, 8));
+                // dst[p][j] = bias[p] + xOther[j0+j]（src1 以 repStride=0 广播）
+                Add(tile, tile, classVec[static_cast<uint32_t>(j0)], static_cast<uint64_t>(64), rep,
+                    BinaryRepeatParams(1, 1, 1, 8, 8, 0));
+                Relu(tile, tile, static_cast<int32_t>(tileN * 64));
+                WholeReduceSum(rowSums, tile, 64, static_cast<int32_t>(tileN), 1, 1, 8);
+                Mul(rowSums, rowSums, wF[static_cast<uint32_t>(base)], static_cast<int32_t>(tileN));
+                Add(totalVec, totalVec, rowSums, static_cast<int32_t>(tileN));
+            }
+        }
+    }
+
+    WholeReduceSum(scalar, totalVec, 64, 1, 1, 1, 8);
+    SetFlag<HardEvent::V_S>(EVENT_ID2);       // [v374] V -> S
+    WaitFlag<HardEvent::V_S>(EVENT_ID2);
+    const float rowSum = scalar.GetValue(0);
+    loss = (c_ > 0) ? (rowSum / static_cast<float>(c_)) : 0.0f;
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::ComputeSegmentedRow(int64_t row, int64_t nPos,
+                                                                    LocalTensor<int32_t> idx,
+                                                                    LocalTensor<float> xT,
+                                                                    float& loss)
+{
+    // 极端 Shape 兜底：x 行放不进 UB。
+    // Pass 1：分段搬入，把每个 target 位置的 x 值收进 xT（UB 内标量取数）；
+    // Pass 2：再分段搬入并计算。多一次 x 的 DMA，换取零 GLOBAL 标量读。
+    for (int64_t s = 0; s < segCount_; ++s) {
+        const int64_t off = s * segC_;
+        int64_t len = c_ - off;
+        if (len > segC_) {
+            len = segC_;
+        }
+        if (len <= 0) {
+            break;
+        }
+        LocalTensor<T> xLocal = inputQueueX.AllocTensor<T>();
+        DataCopyExtParams copyParams{1, static_cast<uint32_t>(len * static_cast<int64_t>(sizeof(T))), 0, 0, 0};
+        DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+        DataCopyPad(xLocal, xGm[row * c_ + off], copyParams, padParams);
+        inputQueueX.EnQue(xLocal);
+        xLocal = inputQueueX.DeQue<T>();
+
+        LocalTensor<float> xWork;
+        if constexpr (sizeof(T) == 4) {
+            xWork = xLocal;
+        } else {
+            xWork = xF32Buf.Get<float>();
+            Cast(xWork, xLocal, RoundMode::CAST_NONE, static_cast<int32_t>(len));
+        }
+        PipeBarrier<PIPE_ALL>();
+
+        for (int64_t p = 0; p < nPos; ++p) {
+            const int32_t t = idx.GetValue(p);
+            if ((t >= off) && (t < off + len)) {
+                xT.SetValue(p, xWork.GetValue(t - off));
+            }
+        }
+        inputQueueX.FreeTensor(xLocal);
+    }
+    PipeBarrier<PIPE_ALL>();
+
+    float total = 0.0f;
+    for (int64_t s = 0; s < segCount_; ++s) {
+        const int64_t off = s * segC_;
+        int64_t len = c_ - off;
+        if (len > segC_) {
+            len = segC_;
+        }
+        if (len <= 0) {
+            break;
+        }
+
+        LocalTensor<T> xLocal = inputQueueX.AllocTensor<T>();
+        DataCopyExtParams copyParams{1, static_cast<uint32_t>(len * static_cast<int64_t>(sizeof(T))), 0, 0, 0};
+        DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+        DataCopyPad(xLocal, xGm[row * c_ + off], copyParams, padParams);
+        inputQueueX.EnQue(xLocal);
+        xLocal = inputQueueX.DeQue<T>();
+
+        LocalTensor<float> xWork;
+        if constexpr (sizeof(T) == 4) {
+            xWork = xLocal;
+        } else {
+            xWork = xF32Buf.Get<float>();
+            Cast(xWork, xLocal, RoundMode::CAST_NONE, static_cast<int32_t>(len));
+        }
+        PipeBarrier<PIPE_ALL>();
+
+        total += AccumulateSegment(xWork, xT, idx, nPos, off, len);
+        inputQueueX.FreeTensor(xLocal);
+    }
+    loss = (c_ > 0) ? (total / static_cast<float>(c_)) : 0.0f;
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::KahanAdd(float v)
+{
+    constexpr float kFiniteMax = 3.402823466e+38f;
+    const bool vFinite = (v <= kFiniteMax) && (v >= -kFiniteMax);
+    const bool sFinite = (coreSum_ <= kFiniteMax) && (coreSum_ >= -kFiniteMax);
+    if ((!vFinite) || (!sFinite)) {
+        // Inf/NaN 场景下 Kahan 补偿会变成 NaN，退化为普通累加以保持 IEEE 语义
+        coreSum_ = coreSum_ + v;
+        coreComp_ = 0.0f;
+        return;
+    }
+    const float y = v - coreComp_;
+    const float t = coreSum_ + y;
+    coreComp_ = (t - coreSum_) - y;
+    coreSum_ = t;
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::StoreY(float loss, int64_t row)
+{
+    if (reduction_ != 0) {
+        KahanAdd(loss);
+        return;
+    }
+    LocalTensor<float> yf = yF32Buf.Get<float>();
+    yf.SetValue(yCount_, loss);
+    ++yCount_;
+    if ((yCount_ >= yBatch_) || (row + 1 >= rowEnd_)) {
+        FlushY();
+    }
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::FlushY()
+{
+    if (yCount_ <= 0) {
+        return;
+    }
+    LocalTensor<float> yf = yF32Buf.Get<float>();
+    PipeBarrier<PIPE_ALL>();
+
+    LocalTensor<T> yo = outputQueueY.AllocTensor<T>();
+    if constexpr (sizeof(T) == 4) {
+        Adds(yo, yf, 0.0f, static_cast<int32_t>(yCount_));
+    } else {
+        Cast(yo, yf, RoundMode::CAST_RINT, static_cast<int32_t>(yCount_));
+    }
+    PipeBarrier<PIPE_ALL>();
+    outputQueueY.EnQue(yo);
+
+    LocalTensor<T> out = outputQueueY.DeQue<T>();
+    DataCopyExtParams copyParams{1,
+                                 static_cast<uint32_t>(yCount_ * static_cast<int64_t>(sizeof(T))), 0, 0, 0};
+    DataCopyPad(yGm[yFlushStart_], out, copyParams);
+    outputQueueY.FreeTensor(out);
+
+    yFlushStart_ += yCount_;
+    yCount_ = 0;
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::Finalize()
+{
+    if (reduction_ == 0) {
+        FlushY();
+        return;
+    }
+
+    float total = coreSum_;
+    if (usedCores_ > 1) {
+        // [v513] 单次原子 DMA：slot0 = 部分和，slot1 = 完成计数（float 累加 1.0）
+        //   旧协议（v193）要发 2 条原子 DMA（float 和 + int32 计数）+ 2 条复位 DMA；
+        //   合并后只需 1 条原子 + 1 条复位，且复位区间从两处 32B 收成一处。
+        LocalTensor<float> stF = redBuf.Get<float>();           // 32B = 8 floats
+        for (int32_t z = 0; z < 8; ++z) { stF.SetValue(z, 0.0f); }
+        stF.SetValue(0, coreSum_);
+        stF.SetValue(1, 1.0f);
+        PipeBarrier<PIPE_ALL>();
+        SetAtomicAdd<float>();
+        DataCopy(wsGm[0], stF, 8);
+        DisableDmaAtomic();
+        PipeBarrier<PIPE_MTE3>();
+        if (blockIdx_ != 0) {
+            return;
+        }
+        PipeBarrier<PIPE_ALL>();
+        LocalTensor<float> accUb = redBuf.Get<float>();
+        uint64_t guard = 0;
+        float cntVal = 0.0f;
+        while (guard < 5000000ULL) {
+            DataCopy(accUb, wsGm[0], 8);
+            PipeBarrier<PIPE_MTE2>();
+            cntVal = accUb.GetValue(1);
+            if (cntVal >= static_cast<float>(usedCores_)) {
+                break;
+            }
+            ++guard;
+        }
+        total = accUb.GetValue(0);
+        // 复位（本协议前提：workspace 初值为 0）
+        for (int32_t z = 0; z < 8; ++z) { accUb.SetValue(z, 0.0f); }
+        PipeBarrier<PIPE_ALL>();
+        DataCopy(wsGm[0], accUb, 8);
+        PipeBarrier<PIPE_MTE3>();
+    }
+
+    if (blockIdx_ == 0) {
+        if ((reduction_ == 1) && (n_ > 0)) {
+            total = total / static_cast<float>(n_);
+        }
+        LocalTensor<float> st = wsStageBuf.Get<float>();
+        st.SetValue(0, total);
+        SetFlag<HardEvent::S_MTE3>(EVENT_ID1);
+        WaitFlag<HardEvent::S_MTE3>(EVENT_ID1);
+
+        if constexpr (sizeof(T) == 4) {
+            DataCopyExtParams cp{1, 4, 0, 0, 0};
+            DataCopyPad(yGm[0], st, cp);
+        } else {
+            if (fastMode_ >= 3) {   // [v521] mode-3/4 只有裸 yOutTBuf
+                LocalTensor<T> yo = yOutTBuf.Get<T>();
+                Cast(yo, st, RoundMode::CAST_RINT, 1);
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID1);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID1);
+                DataCopyExtParams cp{1, static_cast<uint32_t>(sizeof(T)), 0, 0, 0};
+                DataCopyPad(yGm[0], yo, cp);
+            } else {
+                LocalTensor<T> yo = outputQueueY.AllocTensor<T>();
+                Cast(yo, st, RoundMode::CAST_RINT, 1);
+                SetFlag<HardEvent::V_MTE3>(EVENT_ID1);
+                WaitFlag<HardEvent::V_MTE3>(EVENT_ID1);
+                outputQueueY.EnQue(yo);
+                LocalTensor<T> out = outputQueueY.DeQue<T>();
+                DataCopyExtParams cp{1, static_cast<uint32_t>(sizeof(T)), 0, 0, 0};
+                DataCopyPad(yGm[0], out, cp);
+                outputQueueY.FreeTensor(out);
+            }
+        }
+    }
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::Process()
+{
+    if (fastMode_ == 4) {
+        // [v510] 标量多核快路：每核跑自己的行区间；mean/sum 走 mode-1 的原子归约 Finalize
+        ProcessScalarBatch();
+        if (reduction_ != 0) {
+            Finalize();
+        }
+        return;
+    }
+    if (fastMode_ == 3) {
+        ProcessTiny();
+        return;
+    }
+    if (fastMode_ == 1) {
+        ProcessFastBatch();
+        Finalize();
+        return;
+    }
+    LocalTensor<int32_t> idx = idxBuf.Get<int32_t>();
+    LocalTensor<float> xT = xTBuf.Get<float>();
+
+    if (wholeRow_ != 0) {
+        if (rowStart_ < rowEnd_) {
+            CopyInXRow(rowStart_);
+        }
+    }
+
+    for (int64_t row = rowStart_; row < rowEnd_; ++row) {
+        if ((wholeRow_ != 0) && (row + 1 < rowEnd_)) {
+            CopyInXRow(row + 1);  // 双缓冲：MTE2 预取下一行
+        }
+
+        LocalTensor<int32_t> cntLocal = outputQueueCnt.AllocTensor<int32_t>();
+        int64_t nPos = 0;
+        int64_t distinct = 0;
+        CountTarget(row, cntLocal, nPos, distinct);
+
+        float loss = 0.0f;
+        // distinct == c 表示该行所有类都是目标类，非目标集合为空，loss 恒为 0；
+        // 该快路径同时避免“哨兵 + (-Inf 目标值)”的极端数值组合。
+        const bool allTarget = (distinct >= c_);
+        if (fastMode_ != 0) {
+            // fast path 需要在回写 cnt 之前读取它做非目标类压缩
+            LocalTensor<T> xLocal = inputQueueX.DeQue<T>();
+            if ((nPos > 0) && (!allTarget)) {
+                if (fastMode_ == 3) {
+                    ComputeScalar(distinct, cntLocal, xLocal, loss);
+                } else if (nPos <= 4) {
+                    // 短前缀（榜单主场景）：每 target 仅 3 次全 C 向量调用，零压缩
+                    ComputeShort(nPos, idx, xT, xLocal, loss);
+                } else {
+                    ComputeFast(distinct, cntLocal, xLocal, loss);
+                }
+            }
+            inputQueueX.FreeTensor(xLocal);
+            CopyOutCounts(row, cntLocal);
+        } else {
+            CopyOutCounts(row, cntLocal);  // 计数立即异步回写，与后续计算重叠
+            if (wholeRow_ != 0) {
+                LocalTensor<T> xLocal = inputQueueX.DeQue<T>();
+                if ((nPos > 0) && (!allTarget)) {
+                    ComputeWholeRow(nPos, idx, xT, xLocal, loss);
+                }
+                inputQueueX.FreeTensor(xLocal);
+            } else if ((nPos > 0) && (!allTarget)) {
+                ComputeSegmentedRow(row, nPos, idx, xT, loss);
+            }
+        }
+        StoreY(loss, row);
+    }
+
+    Finalize();
+}
+
+} // namespace NsMultilabelMarginLoss
+#endif // MULTILABELMARGINLOSS_H

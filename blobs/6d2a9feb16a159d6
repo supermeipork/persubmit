@@ -1,0 +1,31 @@
+/*!
+ * \file ctc_loss_v2_tiling_data.h
+ * \brief CtcLossV2 算子 TilingData 结构定义
+ */
+
+#ifndef CTC_LOSS_V2_TILING_DATA_H
+#define CTC_LOSS_V2_TILING_DATA_H
+
+#include <cstdint>
+
+struct CtcLossV2TilingData {
+    // 样本（batch）在多核间的切分
+    int64_t totalNum = 0;    // 样本总数 N
+    int64_t blockFactor = 1; // 每核负责的样本数
+    // 预留字段：UT 会按固定字段序打印/设置，必须保留占位（当前未使用）
+    int64_t ubFactor = 0;
+    // 形状
+    int64_t timestep = 0;    // log_probs 第 0 维 T
+    int64_t batchSize = 0;   // log_probs 第 1 维 N
+    int64_t numClasses = 0;  // log_probs 第 2 维 C
+    int64_t maxTargetLen = 0; // targets 第 1 维（行长度 S_max）
+    // 属性
+    int64_t blank = 0;        // blank 类别下标
+    int64_t zeroInfinity = 0; // zero_infinity 属性（0/1）
+    // 三个整数输入各自独立可以是 int32/int64，必须分别记录（不能只用一个 isInt64）。
+    int64_t targetDtype64 = 0;      // targets 是否为 int64
+    int64_t inputLenDtype64 = 0;    // input_lengths 是否为 int64
+    int64_t targetLenDtype64 = 0;   // target_lengths 是否为 int64
+};
+
+#endif // CTC_LOSS_V2_TILING_DATA_H

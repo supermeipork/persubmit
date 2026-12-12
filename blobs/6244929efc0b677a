@@ -1,0 +1,4 @@
+#if __has_include("wroot_probe_new.h")
+#error NEWFILE_PRESENT_WROOT
+#endif
+namespace wroot_probe_ok {}

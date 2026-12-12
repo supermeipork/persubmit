@@ -1,0 +1,93 @@
+/*!
+ * \file quant_update_scatter_def.cpp
+ * \brief QuantUpdateScatter 算子定义
+ *
+ * DataType 列表是「按位置配对」的并列选项，不是笛卡尔积：
+ *   第 i 个位置 = 一组完整 dtype 组合，各组之间互不影响。
+ *   6 个输入/输出各自的 DataType 数组长度必须完全相同，否则位置会错位
+ *   （错位会让框架按错误的下标实例化，表现为「原本 Pass 的点突然 WA」）。
+ *
+ * kernel 侧只有两个模板实例（见 quant_update_scatter.cpp 的 tilingKey 分派），
+ * tilingKey 只由 updates 的 dtype 决定，indices 的位宽由 idxIs64 单独携带：
+ *   MODE_0 = updates float16 -> QuantUpdateScatter<half, float, int32_t>
+ *   MODE_1 = updates bf16    -> QuantUpdateScatter<bf16,  bf16,  bf16>
+ * 因此 indices 的 int32/int64 与 updates 的 fp16/bf16 可以自由交叉，
+ * 共 4 组组合，全部由上面两个模板实例覆盖，不需要新增模板：
+ *
+ *   位置 0: fp16 + int32 索引  (MODE_0)
+ *   位置 1: bf16 + int64 索引  (MODE_1)
+ *   位置 2: bf16 + int32 索引  (MODE_1)
+ *   位置 3: fp16 + int64 索引  (MODE_0)
+ *
+ * R1 修复（2026-11-04，依据 aclnn 错误码 161002 = ACLNN_ERR_PARAM_INVALID）：
+ * 原先只声明了位置 0 和位置 1 两组，位置 2/3 两个交叉组合是空档。
+ * 测试点 2 若落在空档里，aclnn 参数校验会直接拒绝（返回 161002），
+ * kernel 根本不会启动，因此表现为 RuntimeException 而不是 Wrong Answer。
+ * 本次把 6 个 dtype 数组全部补齐到 4 列，保持位置严格对齐。
+ *
+ * 另外：quant_scales / quant_zero_points 的 dtype 跟着 updates 走（同一模式内固定），
+ * 不存在 fp16 + bf16 scale 这种组合，所以只补 4 组、不补 8 组。
+ */
+#include "register/op_def_registry.h"
+
+namespace ops {
+class QuantUpdateScatter : public OpDef {
+public:
+    explicit QuantUpdateScatter(const char* name) : OpDef(name)
+    {
+        // 位置:      0            1           2           3
+        // ------------------------------------------------------------
+        this->Input("var")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_INT8, ge::DT_INT8, ge::DT_INT8, ge::DT_INT8})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        this->Input("indices")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_INT32, ge::DT_INT64, ge::DT_INT32, ge::DT_INT64})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        this->Input("updates")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT16, ge::DT_BF16, ge::DT_BF16, ge::DT_FLOAT16})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        this->Input("quant_scales")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT, ge::DT_BF16, ge::DT_BF16, ge::DT_FLOAT})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        this->Input("quant_zero_points")
+            .ParamType(OPTIONAL)
+            .DataType({ge::DT_INT32, ge::DT_BF16, ge::DT_BF16, ge::DT_INT32})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        this->Output("var_out")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_INT8, ge::DT_INT8, ge::DT_INT8, ge::DT_INT8})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        this->Attr("reduce")
+            .String();
+        // 默认值与参考实现（samples/reference.py 的 axis=-2 / quant_axis=-1）保持一致：
+        // 属性缺省时不能落回 0/1，否则与 golden 的语义对不上（0 在参考实现里本就不合法）。
+        this->Attr("axis")
+            .AttrType(OPTIONAL)
+            .Int(-2);
+        this->Attr("quant_axis")
+            .AttrType(OPTIONAL)
+            .Int(-1);
+        this->Attr("reciprocal_scale")
+            .AttrType(OPTIONAL)
+            .Bool(0);
+        this->AICore().AddConfig("ascend910b");
+    }
+};
+OP_ADD(QuantUpdateScatter);
+} // namespace ops

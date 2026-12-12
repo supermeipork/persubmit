@@ -1,0 +1,20 @@
+/*!
+ * \file strided_slice_grad_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _STRIDEDSLICEGRAD_TILING_DATA_H_
+#define _STRIDEDSLICEGRAD_TILING_DATA_H_
+
+// 前 3 个字段名字/类型/顺序冻结（UT fixture 按名赋值、host UT 按声明序序列化），新字段只能追加。
+struct StridedSliceGradTilingData {
+    int64_t totalNum = 0;     // 输出元素数（host 侧的推测值，kernel 以 shape 值自算为准）
+    int64_t blockFactor = 1;  // 每个核处理的元素数量
+    int64_t ubFactor = 0;     // 每次 UB 循环处理的元素数量
+    int32_t nd = 1;           // 轴数（= shape 张量长度，host 侧可知）
+    int32_t idxFlags = 0;     // bit i = 1 表示第 i 个索引张量（shape/begin/end/strides）为 int64
+    int32_t beginMask = 0;    // 属性 begin_mask
+    int32_t endMask = 0;      // 属性 end_mask
+    int32_t shrinkMask = 0;   // 属性 shrink_axis_mask
+};
+#endif

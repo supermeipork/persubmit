@@ -1,0 +1,32 @@
+/*!
+ * \file multilabel_margin_loss_tiling_data.h
+ * \brief tiling data struct
+ *
+ * fastMode = 1 时启用“64 target × 64 class”二维 tile 批量化路径：
+ *   - target 去重后每 64 个打包成一次向量外积广播；
+ *   - 非目标类压缩到 xOther，内层长度从 C 降到 q；
+ *   - 每 target 的 3 次标量级 API 调用被摊薄为每 64 target 约 20 次向量调用。
+ */
+
+#ifndef _MULTILABELMARGINLOSS_TILING_DATA_H_
+#define _MULTILABELMARGINLOSS_TILING_DATA_H_
+
+struct MultilabelMarginLossTilingData {
+    int64_t n = 0;            // batch 行数
+    int64_t c = 0;            // 类别数
+    int64_t k = 0;            // target 每行宽度
+    int64_t usedCores = 1;    // 实际参与计算的 AIV 核数
+    int64_t targetChunk = 1;  // target 每次搬入 UB 的元素数
+    int64_t segC = 0;         // 类别维分块大小；整行驻留时等于 c
+    int64_t segCount = 1;     // ceil(c / segC)
+    int64_t reduction = 1;    // 0=none, 1=mean, 2=sum
+    int64_t wholeRow = 1;     // 1: 整行 x 常驻 UB
+    int64_t yBatch = 1;       // reduction=none 时每批回写的行数
+    int64_t fastMode = 0;     // 1: 启用二维 tile 批量化快速路径
+    int64_t alignC = 0;       // ceil(c, 64)
+    int64_t alignUpK = 0;     // ceil(k, 64)，xT/wF 的安全上界
+    int64_t rowChunk = 1;     // fast 路径一次整批处理的行数
+    int64_t reserved = 0;
+};
+
+#endif // _MULTILABELMARGINLOSS_TILING_DATA_H_

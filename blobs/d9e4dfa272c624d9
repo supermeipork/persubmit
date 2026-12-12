@@ -1,0 +1,916 @@
+/*!
+ * \file sync_batch_norm_gather_stats.h
+ * \brief SyncBatchNormGatherStats 算子 kernel 类定义
+ *
+ * 语义复刻自 samples/reference.py（与 910B 内置算子逐 bin 对齐）：
+ *   量化输入 -> fp32 逐步计算 -> fp16 舍入 -> 按声明 dtype 写出。
+ * 严格保持第 0~8 步的顺序与舍入粒度，不做代数合并“优化”。
+ */
+
+#ifndef SYNCBATCHNORMGATHERSTATS_H
+#define SYNCBATCHNORMGATHERSTATS_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "sync_batch_norm_gather_stats_tiling_data.h"
+#include "sync_batch_norm_gather_stats_tiling_key.h"
+
+namespace NsSyncBatchNormGatherStats {
+
+using namespace AscendC;
+
+constexpr int32_t BUFFER_NUM = 1;          // 数据量极小，单缓冲即可
+constexpr int64_t BUFFER_ALIGN_ELEMS = 16; // 缓冲分配按元素对齐，保证字节数为 32B 的整数倍
+
+// UB 预算守卫：口径必须与 host tiling 的 kUbFixedBytesPerElem/安全系数一致
+// 114B/元素 = 4×VECIN(16) + 2×float 输出(8) + 20×fp32(80) + 1×half(2) [+ 2×sizeof(T) 由调用方补]
+constexpr int64_t kUbFixedBytesPerElem = 106;
+constexpr int64_t kUbSafeBytesTotal = 192 * 1024;  // 910B 单核 UB 的保守预算
+constexpr int64_t kUbSafeScaleNum = 8;             // 安全系数 1.6 = 8/5，与 host 同口径
+constexpr int64_t kUbSafeScaleDen = 5;
+constexpr int64_t kMaxCoreNum = 64;
+constexpr int64_t kWorldSizeMax = 64;              // 单机设备数上限（本套用例恒 W=1）
+constexpr int64_t kPairMaxN = 16777215;            // 双浮点链只对 2<=n<=2^24-1 生效
+constexpr int64_t kBfSlots = 26;                   // bufAll_ 槽数（0..19 计算 + 20/21 fp16 暂存 + 22..25 输出暂存）
+constexpr int64_t kBfHalfSlot = 20;                // fp16 暂存起始槽（要 2 槽 = 8*al 字节 >= 4*al half）
+constexpr int64_t kBfOutSlot = 22;                 // 输出 T 段起始槽（2*al 个 T ≤ 2 槽）
+constexpr int64_t kBfOutSlotF = 24;                // 输出 float 段起始槽（2*al 个 float = 2 槽）
+// 注：曾有 `C > kPairMinElems(64)` 的闸门（为了省小 shape 的 1.5us），已删除。
+// 原因：TP6 就是 C=6 且用**非默认 attr**——非默认 momentum 下 new_var 的系数
+// A=mom*n/(n-1) 的 fp32 舍入误差被放大，而 C=6 时错 1 个元素就判 WA
+// （允许错 1e-4*6=0.0006 个）。所以精确链必须对所有 C 生效。
+
+// 用位模式构造 float（aicore 禁止浮点<->无符号整型的 static_cast，union 位读是允许的）
+__aicore__ inline float FloatFromBits(uint32_t bits)
+{
+    union {
+        uint32_t u;
+        float f;
+    } conv;
+    conv.u = bits;
+    return conv.f;
+}
+
+// 标量 Knuth 两和：a 更新为 s=a+b，e 累加精确残差（(s,e) 精确表示 a+b）
+__aicore__ inline void TwoSumAccS(float& a, float& e, float b)
+{
+    float s = a + b;
+    float bb = s - a;
+    float err = (a - (s - bb)) + (b - bb);
+    a = s;
+    e = e + err;
+}
+
+
+template <typename T>
+class SyncBatchNormGatherStats {
+public:
+    __aicore__ inline SyncBatchNormGatherStats(){};
+
+    __aicore__ inline void Init(GM_ADDR total_sum, GM_ADDR total_square_sum, GM_ADDR sample_count,
+                                GM_ADDR mean, GM_ADDR variance, GM_ADDR batch_mean,
+                                GM_ADDR batch_invstd, GM_ADDR new_mean, GM_ADDR new_variance,
+                                const SyncBatchNormGatherStatsTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline int64_t LoadCountSum(GM_ADDR addr, int64_t countIsInt64, int64_t countNum);
+    __aicore__ inline void LoadFour(int64_t off, int64_t cnt, const LocalTensor<float>& dSum,
+                                    const LocalTensor<float>& dSq, const LocalTensor<float>& dMean,
+                                    const LocalTensor<float>& dVar);
+    // 【结构优化】把 4 路搬入单独发出（不等 MTE2），让后续 GM 标量读 / 系数准备与之重叠。
+    __aicore__ inline void IssueFour(int64_t off, int64_t cnt);
+    __aicore__ inline void SplitVk(float x, float& hi, float& lo);
+    __aicore__ inline void PrepPairs(int64_t ni, float momH, float momL);
+    __aicore__ inline void PairMul(const LocalTensor<float>& v, float x1, float x2, float xl,
+                                   const LocalTensor<float>& dstT, const LocalTensor<float>& dstE,
+                                   uint32_t n);
+    __aicore__ inline void FastTwoSumAcc(const LocalTensor<float>& t, const LocalTensor<float>& e,
+                                         const LocalTensor<float>& prod, uint32_t n);
+    __aicore__ inline int64_t NormalizeDtypeCode(int64_t code);
+    template <typename SrcT>
+    __aicore__ inline void LoadQuantizedT(GM_ADDR addr, int64_t numel, int64_t offset, int64_t cnt,
+                                          const LocalTensor<float>& dst,
+                                          TQue<QuePosition::VECIN, BUFFER_NUM>& que);
+    __aicore__ inline void LoadQuantizedByCode(int64_t code, GM_ADDR addr, int64_t numel, int64_t offset,
+                                               int64_t cnt, const LocalTensor<float>& dst,
+                                               TQue<QuePosition::VECIN, BUFFER_NUM>& que);
+    __aicore__ inline void ComputeTile(int64_t off, int64_t cnt, int64_t worldSize, float nf,
+                                       float oneMinusMomentum, float momentum, float eps);
+    __aicore__ inline void StoreTile(int64_t off, int64_t cnt);
+
+    template <typename OutT>
+    __aicore__ inline void CopyOutLocal(GlobalTensor<OutT>& gm, const LocalTensor<OutT>& src,
+                                        int64_t off, int64_t cnt);
+
+private:
+    TPipe pipe;
+
+    // 4 入（T 类型）
+    TQue<QuePosition::VECIN, BUFFER_NUM> queIn_;   // 4 路输入共用，一进一候
+    // 4 出的暂存都在 bufAll_ 里（槽 22 起），不再单独建 VECOUT 队列：
+    // 机架实测每次 pipe.InitBuffer 冷态 ~0.35~0.38µs，平台是单发冷态口径，所以次数直接进分。
+    // 同步用 V→MTE3 / MTE3→V 两对手写旗标（见 ComputeTile 尾部与 StoreTile 尾部）。
+
+    // fp32 计算缓冲
+    // 【结构优化】20 → 22 槽：多出的 20/21 两槽（8*al 字节）兼作 fp16 舍入暂存（4*al half），
+    // 这样 bufHalf_ 不再单独 InitBuffer（少一次 ~0.38µs 的冷态开销）。
+    TBuf<TPosition::VECCALC> bufAll_;
+    __aicore__ inline LocalTensor<float> BF(int64_t k)
+    {
+        return bufAll_.Get<float>()[k * allocElems_];
+    }
+    __aicore__ inline LocalTensor<half> BHF()
+    {
+        return bufAll_.Get<float>()[kBfHalfSlot * allocElems_].ReinterpretCast<half>();
+    }
+    // new_var 精确链的临时缓冲（vh/vl 拆分、精确积、积两和暂存）
+
+    // 4 个输入按各自实际 dtype 读取（GM_ADDR + dtype 码，1=f32/2=f16）；
+    // 输出仍按 key（=input0 dtype）的 T 写出（batch_mean/batch_invstd）+ 恒 float（new_*）
+    GM_ADDR sumAddr_ = nullptr;
+    GM_ADDR sqSumAddr_ = nullptr;
+    GM_ADDR meanAddr_ = nullptr;
+    GM_ADDR varAddr_ = nullptr;
+    int64_t sumCode_ = 1;
+    int64_t sqCode_ = 1;
+    int64_t meanCode_ = 1;
+    int64_t varCode_ = 1;
+    GlobalTensor<T> batchMeanGm_;
+    GlobalTensor<T> batchInvstdGm_;
+    GlobalTensor<float> newMeanGm_;
+    GlobalTensor<float> newVarGm_;
+
+    GM_ADDR sampleCountAddr_ = nullptr;
+    int64_t totalNum_ = 0;
+    int64_t blockFactor_ = 1;
+    int64_t ubFactor_ = 1;
+    int64_t worldSize_ = 1;
+    int64_t countIsInt64_ = 0;
+    int64_t countNum_ = 1;   // Σ sample_count[i] 的元素个数（= 设备维 N）
+    int64_t coreNum_ = 1;
+    int64_t allocElems_ = BUFFER_ALIGN_ELEMS;
+    float momentum_ = 0.0f;
+    float eps_ = 0.0f;
+    float momLo_ = 0.0f;   // golden 的 momentum 是 fp64；momLo_ 是 fp32 attr 相对它的残差修正
+    float oneMinusMom_ = 0.0f;   // golden 的 np.float32(1.0 - mom64)，不能靠 fp32 减法复现
+    // R10 精度对齐：new_var 走双浮点链时使用的 (hi,lo[,qc]) 系数对。
+    // pairMode_==0 表示回退旧 fp32 链（n<2 / 非法计数等，保留 golden 的 inf/nan 语义）。
+    int64_t pairMode_ = 0;
+    float aH1_ = 0.0f, aH2_ = 0.0f, aQc_ = 0.0f;   // A = mom*n/(n-1)
+    float bH1_ = 0.0f, bH2_ = 0.0f, bBl_ = 0.0f;   // B = 1-mom
+    // 【机架消融】0=正常；1=空 body；2=只搬入+量化；3=跳过 new_var 精确链；4=跳过输出 q16；
+    // 5=跳过搬出；6=跳过 PrepPairs。平台环境无 SBN_ABL ⇒ 恒 0。
+    int64_t ablMode_ = 0;
+    int64_t ipreLen_ = 0;   // 【机架消融】ICachePreLoad 预取字节数
+    // 【结构优化】首轮 4 路搬入是否已提前发出（与 GM 标量读 / 系数准备重叠）
+    bool prefetched_ = false;
+};
+
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::Init(
+    GM_ADDR total_sum, GM_ADDR total_square_sum, GM_ADDR sample_count, GM_ADDR mean,
+    GM_ADDR variance, GM_ADDR batch_mean, GM_ADDR batch_invstd, GM_ADDR new_mean,
+    GM_ADDR new_variance, const SyncBatchNormGatherStatsTilingData* tilingData)
+{
+    totalNum_ = tilingData->totalNum;
+    if (totalNum_ <= 0) {
+        return; // 无效 tiling：不分配任何 buffer，也不访问 GM
+    }
+
+    // L1 下界 + L2 上界：blockFactor 必须落在 [1, totalNum]
+    blockFactor_ = tilingData->blockFactor;
+    if (blockFactor_ < 1) {
+        blockFactor_ = totalNum_;
+    }
+    if (blockFactor_ > totalNum_) {
+        blockFactor_ = totalNum_;
+    }
+
+    // UB 容量上界：与 host tiling 同口径（固定 82B/元素 + 2×sizeof(T)，安全系数 5/4）
+    constexpr int64_t perElemBytes = kUbFixedBytesPerElem + static_cast<int64_t>(2 * sizeof(T));
+    constexpr int64_t ubCapacityRaw =
+        (kUbSafeBytesTotal * kUbSafeScaleDen) / (perElemBytes * kUbSafeScaleNum);
+    constexpr int64_t ubCapacity = (ubCapacityRaw / BUFFER_ALIGN_ELEMS) * BUFFER_ALIGN_ELEMS;
+
+    // L1 下界 + L2 上界：ubFactor 必须落在 [1, min(blockFactor, ubCapacity)]
+    ubFactor_ = tilingData->ubFactor;
+    if (ubFactor_ < 1) {
+        ubFactor_ = blockFactor_;
+    }
+    if (ubFactor_ > blockFactor_) {
+        ubFactor_ = blockFactor_;
+    }
+    if (ubFactor_ > ubCapacity) {
+        ubFactor_ = ubCapacity;
+    }
+
+    // 新字段零值/垃圾值守卫
+    worldSize_ = tilingData->worldSize;
+    // W 允许为 0：host 发现 sum/sq 覆盖不了一份 C 时会置 0，此时不读这两路输入。
+    if (worldSize_ < 0 || worldSize_ > kWorldSizeMax) {
+        worldSize_ = 0;
+    }
+    countIsInt64_ = (tilingData->countIsInt64 == 1) ? 1 : 0;
+    countNum_ = tilingData->countNum;
+    if (countNum_ < 1) {
+        countNum_ = 1;
+    }
+    if (countNum_ > kWorldSizeMax) {
+        countNum_ = kWorldSizeMax;
+    }
+
+    // L3 交叉夹紧：核数必须与 blockFactor 自洽，且不得出现无效核
+    coreNum_ = tilingData->coreNum;
+    if (coreNum_ < 1) {
+        coreNum_ = 1;
+    }
+    if (coreNum_ > kMaxCoreNum) {
+        coreNum_ = kMaxCoreNum;
+    }
+    int64_t neededCore = (totalNum_ + blockFactor_ - 1) / blockFactor_;
+    if (neededCore < 1) {
+        neededCore = 1;
+    }
+    if (coreNum_ > neededCore) {
+        coreNum_ = neededCore;
+    }
+    if (coreNum_ * blockFactor_ < totalNum_) {
+        coreNum_ = 1;
+        blockFactor_ = totalNum_;
+    }
+
+    momentum_ = tilingData->momentum;
+    eps_ = tilingData->eps;
+    ablMode_ = tilingData->ablMode;
+    ipreLen_ = tilingData->ipreLen;
+    momLo_ = tilingData->momLo;
+    oneMinusMom_ = tilingData->oneMinusMom;
+    sampleCountAddr_ = sample_count;
+
+    sumAddr_ = total_sum;
+    sqSumAddr_ = total_square_sum;
+    meanAddr_ = mean;
+    varAddr_ = variance;
+    // dtype 码 0（冻结 fixture / 无 desc）→ 回退 tilingKey 位宽，行为与旧版逐指令一致
+    sumCode_ = NormalizeDtypeCode(tilingData->sumDtype);
+    sqCode_ = NormalizeDtypeCode(tilingData->sqDtype);
+    meanCode_ = NormalizeDtypeCode(tilingData->meanDtype);
+    varCode_ = NormalizeDtypeCode(tilingData->varDtype);
+    batchMeanGm_.SetGlobalBuffer((__gm__ T*)batch_mean, totalNum_);
+    batchInvstdGm_.SetGlobalBuffer((__gm__ T*)batch_invstd, totalNum_);
+    newMeanGm_.SetGlobalBuffer((__gm__ float*)new_mean, totalNum_);
+    newVarGm_.SetGlobalBuffer((__gm__ float*)new_variance, totalNum_);
+
+    // 【实验】ICachePreLoad：在 Init 最前面把后面 kernel body 的指令预取进 icache。
+    // 冷启动实测 icache miss 率 19%、scalar/mte2 被放大 ~3x；若预取有效，冷态即可接近热态。
+    if (ipreLen_ > 0) {
+        ICachePreLoad(ipreLen_);
+    }
+
+    // 【机架消融】7 = 连 InitBuffer 都不做（量 Init 的标量成本）
+    if (ablMode_ == 7) {
+        return;
+    }
+
+    int64_t perLoop = ubFactor_;
+    if (perLoop < 1) {
+        perLoop = 1;
+    }
+    int64_t allocElems = ((perLoop + BUFFER_ALIGN_ELEMS - 1) / BUFFER_ALIGN_ELEMS) * BUFFER_ALIGN_ELEMS;
+
+    // 输入队列按最宽 dtype（float=4B）预留：混合 dtype 时窄读可能用 float 路径，槽位必须容得下
+    allocElems_ = allocElems;
+    // 【结构优化】两次 InitBuffer（原 5 次）：输入队列 / 计算+输出缓冲
+    pipe.InitBuffer(queIn_, BUFFER_NUM, 4 * allocElems * static_cast<int64_t>(sizeof(T)));
+    pipe.InitBuffer(bufAll_, kBfSlots * allocElems * sizeof(float));
+}
+
+template <typename T>
+__aicore__ inline int64_t SyncBatchNormGatherStats<T>::LoadCountSum(GM_ADDR addr, int64_t countIsInt64, int64_t countNum)
+{
+    // 官方语义：分母 = Σ sample_count[i]（i = 0..N-1，N = 设备维）。
+    // 只有 1 个元素时（本套可见用例恒 W=1）与"只读 [0]"逐位一致；
+    // W>1 时若仍只读 [0]，batch_mean/batch_var/running_* 会整片错。
+    // int64 输入按小端取低 32 位（n 实际远小于 2^31，高位恒 0）。
+    int64_t total = 0;
+    if (countIsInt64 == 1) {
+        GlobalTensor<int32_t> countGm;
+        countGm.SetGlobalBuffer((__gm__ int32_t*)addr, static_cast<uint64_t>(2 * countNum));
+        for (int64_t i = 0; i < countNum; ++i) {
+            total += static_cast<int64_t>(countGm.GetValue(static_cast<uint32_t>(2 * i)));
+        }
+        return total;
+    }
+    GlobalTensor<int32_t> countGm;
+    countGm.SetGlobalBuffer((__gm__ int32_t*)addr, static_cast<uint64_t>(countNum));
+    for (int64_t i = 0; i < countNum; ++i) {
+        total += static_cast<int64_t>(countGm.GetValue(static_cast<uint32_t>(i)));
+    }
+    return total;
+}
+
+// Veltkamp 拆分（form C）：p=x*C, q=p-x, hi=p-q, lo=x-hi，C=2^12+1。
+// hi/lo 各 ≤12 位有效，hi*hi' 类交叉积在 fp32 下**精确可表示**。
+// 说明：旧版用的是 hi=(x*4097)/4097（除法形式），那个写法会把舍入误差重新引入，
+// 与 pair_v5.py 的 oracle 不一致，已按 form C 改正。
+// 4 路输入一次搬入：4 个 DataCopyPad 连续发出 -> 1 次 EnQue/DeQue -> 4 路量化。
+// 原来 4 次 "搬一次等一次" 串行（机架实测 4 个搬入共 3.4us），合并后只等一次 MTE2。
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::IssueFour(int64_t off, int64_t cnt)
+{
+    const int64_t al = allocElems_;
+
+    LocalTensor<T> in = queIn_.AllocTensor<T>();
+    DataCopyExtParams ep;
+    ep.blockCount = 1;
+    ep.blockLen = static_cast<uint32_t>(cnt * static_cast<int64_t>(sizeof(T)));
+    ep.srcStride = 0;
+    ep.dstStride = 0;
+    ep.rsv = 0;
+    DataCopyPadExtParams<T> pad;
+    pad.isPad = false;
+    pad.leftPadding = 0;
+    pad.rightPadding = 0;
+    pad.paddingValue = 0;
+
+    GlobalTensor<T> gSum;
+    GlobalTensor<T> gSq;
+    GlobalTensor<T> gMean;
+    GlobalTensor<T> gVar;
+    gSum.SetGlobalBuffer((__gm__ T*)sumAddr_, totalNum_);
+    gSq.SetGlobalBuffer((__gm__ T*)sqSumAddr_, totalNum_);
+    gMean.SetGlobalBuffer((__gm__ T*)meanAddr_, totalNum_);
+    gVar.SetGlobalBuffer((__gm__ T*)varAddr_, totalNum_);
+
+    DataCopyPad(in[0 * al], gSum[off], ep, pad);
+    DataCopyPad(in[1 * al], gSq[off], ep, pad);
+    DataCopyPad(in[2 * al], gMean[off], ep, pad);
+    DataCopyPad(in[3 * al], gVar[off], ep, pad);
+    queIn_.EnQue(in);
+    prefetched_ = true;
+}
+
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::LoadFour(
+    int64_t off, int64_t cnt, const LocalTensor<float>& dSum, const LocalTensor<float>& dSq,
+    const LocalTensor<float>& dMean, const LocalTensor<float>& dVar)
+{
+    const int64_t al = allocElems_;
+
+    if (!prefetched_) {
+        IssueFour(off, cnt);
+    }
+    prefetched_ = false;
+    LocalTensor<T> r = queIn_.DeQue<T>();
+
+    LocalTensor<half> halfTmp = BHF();
+    // 4 路在 UB 里本就是连续的（in[0..4*al]、dSum..dVar 也是连续 4 段）
+    // ⇒ 量化只需 1 条 Cast 到 half + 1 条 Cast 回 float（原来是 8 条）。
+    const uint32_t n4 = static_cast<uint32_t>(4 * al);
+    if constexpr (sizeof(T) == sizeof(float)) {
+        Cast(halfTmp, r[0 * al], RoundMode::CAST_RINT, n4);
+        Cast(dSum, halfTmp, RoundMode::CAST_NONE, n4);
+    } else {
+        Cast(dSum, r[0 * al], RoundMode::CAST_NONE, n4);
+    }
+    queIn_.FreeTensor(r);
+}
+
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::SplitVk(float x, float& hi, float& lo)
+{
+    float p = x * 4097.0f;
+    float q = p - x;
+    hi = p - q;
+    lo = x - hi;
+}
+
+// 预计算 A = mom*n/(n-1)、B = 1-mom 的双浮点系数对（纯标量 fp32）。
+// 前提守卫：2 <= n <= 2^24-1（整数域精确可表示，除数 n-1 >= 1，绝无标量除零）。
+// 目标：|A-(hi+lo+qc)| ~ 2^-48 相对、B 对误差自由，使 new_var 的最终一次 fp32 舍入
+// 与 golden（reference.py L79-80 的 fp64 全链单次舍入）bit-match。
+// momH/momL：golden 的 momentum 是 fp64，而 Attr 只给 fp32；momL 是 host 侧用
+// "最短往返十进制" 还原出的残差修正（否则系数误差本身就占满误差预算）。
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::PrepPairs(int64_t ni, float momH, float momL)
+{
+    // B = 1 - (momH + momL)：Knuth 两和误差自由变换 → (bh, bl) 精确表示 1-mom64。
+    float ob = -momH;
+    float bh = 1.0f + ob;
+    float bbTmp = bh - 1.0f;
+    float bl = (1.0f - (bh - bbTmp)) + (ob - bbTmp);
+    bl = bl - momL;
+    SplitVk(bh, bH1_, bH2_);
+    bBl_ = bl;
+
+    // P = n * mom：n 按 (高段, 低 12 位段) 拆、momH 按 Veltkamp 拆 → 四个积全精确；
+    // n*momL 是 2^-24 级微扰，用补偿累加并入残差 Pc。
+    int64_t n2i = ni & 0xFFFL;
+    float n1 = static_cast<float>(static_cast<int32_t>(ni - n2i));
+    float n2 = static_cast<float>(static_cast<int32_t>(n2i));
+    float m1 = 0.0f, m2 = 0.0f;
+    SplitVk(momH, m1, m2);
+    float P = n1 * m1;
+    float Pc = 0.0f;
+    TwoSumAccS(P, Pc, n1 * m2);
+    TwoSumAccS(P, Pc, n2 * m1);
+    TwoSumAccS(P, Pc, n2 * m2);
+    TwoSumAccS(P, Pc, n1 * momL);
+    TwoSumAccS(P, Pc, n2 * momL);
+
+    // Q = P/(n-1)：主除法 + 用精确积回代求残差商 Qc
+    int64_t u = ni - 1;
+    int64_t u2i = u & 0xFFFL;
+    float U1 = static_cast<float>(static_cast<int32_t>(u - u2i));
+    float U2 = static_cast<float>(static_cast<int32_t>(u2i));
+    float fu = static_cast<float>(static_cast<int32_t>(u));
+    float Q = P / fu;
+    float Q1 = 0.0f, Q2 = 0.0f;
+    SplitVk(Q, Q1, Q2);
+    float tProd = Q1 * U1;    // 勿名 T：与模板参数冲突（平台 CE 实证）
+    float Ts = 0.0f;
+    TwoSumAccS(tProd, Ts, Q1 * U2);
+    TwoSumAccS(tProd, Ts, Q2 * U1);
+    TwoSumAccS(tProd, Ts, Q2 * U2);
+    float R = (P - tProd) + (Pc - Ts);
+    float Qc = R / fu;
+    aH1_ = Q1;
+    aH2_ = Q2;
+    aQc_ = Qc;
+}
+
+// fast2sum 补偿累加（5 条指令，原 Knuth two_sum 要 8 条）：
+//   s = t + prod ;  err = prod - (s - t) ;  t = s ;  e += err
+// 要求 |t| >= |prod|。本链里 t 恒为已累加的主项（首个积 vh*x1 最大，其余项仅 2^-12 量级），
+// 顺序天然满足；两和残差仍是精确的。
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::FastTwoSumAcc(const LocalTensor<float>& t,
+                                                                  const LocalTensor<float>& e,
+                                                                  const LocalTensor<float>& prod,
+                                                                  uint32_t n)
+{
+    LocalTensor<float> ss = BF(17);
+    LocalTensor<float> zz = BF(18);
+    LocalTensor<float> ww = BF(19);
+    Add(ss, t, prod, n);        // s = t + prod
+    Sub(zz, ss, t, n);          // s - t
+    Sub(ww, prod, zz, n);       // err = prod - (s - t)（精确）
+    Muls(t, ss, 1.0f, n);       // t = s
+    Add(e, e, ww, n);           // e += err
+}
+
+// 矢量侧 double-float 乘：v*(x1+x2+xl) -> (dstT, dstE)。
+// v 先 Veltkamp 拆成 vh+vl（12+12 位），于是 vh*x1 / vh*x2 / vl*x1 / vl*x2 四个积
+// 在 fp32 下精确；v*xl 是 2^-24 级微扰，只吸收其低 12 位误差。
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::PairMul(const LocalTensor<float>& v, float x1,
+                                                            float x2, float xl,
+                                                            const LocalTensor<float>& dstT,
+                                                            const LocalTensor<float>& dstE, uint32_t n)
+{
+    LocalTensor<float> vh = BF(14);
+    LocalTensor<float> vl = BF(15);
+    LocalTensor<float> pr = BF(16);
+    LocalTensor<float> zz = BF(18);
+
+    Muls(pr, v, 4097.0f, n);    // p  = v*C
+    Sub(zz, pr, v, n);          // q  = p - v
+    Sub(vh, pr, zz, n);         // vh = p - q
+    Sub(vl, v, vh, n);          // vl = v - vh
+
+    Muls(dstT, vh, x1, n);      // 12×12 → 精确
+    Duplicate(dstE, 0.0f, n);
+    Muls(pr, vh, x2, n);
+    FastTwoSumAcc(dstT, dstE, pr, n);
+    Muls(pr, vl, x1, n);
+    FastTwoSumAcc(dstT, dstE, pr, n);
+    // 剩下两个积是 2^-24 量级（vl*x2、v*xl），其舍入误差只有 2^-48，
+    // 不需要两和补偿，直接并进误差累加器即可 —— 省 2 次两和（10 条指令）。
+    // 用 Add 直接加到 dstE：最终 newVar = dstT + dstE，p4/pc 依然被计入。
+    Muls(pr, vl, x2, n);
+    Add(dstE, dstE, pr, n);
+    Muls(pr, v, xl, n);
+    Add(dstE, dstE, pr, n);
+}
+
+template <typename T>
+__aicore__ inline int64_t SyncBatchNormGatherStats<T>::NormalizeDtypeCode(int64_t code)
+{
+    if (code == 2) {
+        return 2;
+    }
+    if (code == 1) {
+        return 1;
+    }
+    // 0/垃圾值：回退到 tilingKey 推出的模板位宽（保持旧行为）
+    return (sizeof(T) == sizeof(float)) ? 1 : 2;
+}
+
+template <typename T>
+template <typename SrcT>
+__aicore__ inline void SyncBatchNormGatherStats<T>::LoadQuantizedT(
+    GM_ADDR addr, int64_t numel, int64_t offset, int64_t cnt, const LocalTensor<float>& dst,
+    TQue<QuePosition::VECIN, BUFFER_NUM>& que)
+{
+    // 第 0 步量化：float32 输入 = Cast fp32->half->fp32（舍入到 fp16 网格，CAST_RINT=numpy float16）；
+    //             float16 输入 = Cast half->fp32（本就在 fp16 网格上，精确加宽）。
+    GlobalTensor<SrcT> gm;
+    gm.SetGlobalBuffer((__gm__ SrcT*)addr, numel);
+
+    uint32_t n = static_cast<uint32_t>(cnt);
+    // GM 边界硬夹紧：numel 推导一旦偏大也不会越界读（越界读会直接触发 ACL 161002）。
+    // 越界部分用 0 填充，数值会错但不中止任务，把 Runtime Error 降级为 Wrong Answer。
+    if (numel <= 0 || offset < 0 || offset >= numel) {
+        Duplicate(dst, 0.0f, n);
+        return;
+    }
+    int64_t safeCnt = cnt;
+    if (offset + safeCnt > numel) {
+        safeCnt = numel - offset;
+    }
+    uint32_t safeN = static_cast<uint32_t>(safeCnt);
+
+    LocalTensor<SrcT> in = que.AllocTensor<SrcT>();
+    DataCopyExtParams extParams;
+    extParams.blockCount = 1;
+    extParams.blockLen = static_cast<uint32_t>(safeCnt * static_cast<int64_t>(sizeof(SrcT)));
+    extParams.srcStride = 0;
+    extParams.dstStride = 0;
+    extParams.rsv = 0;
+    DataCopyPadExtParams<SrcT> padParams;
+    padParams.isPad = false;
+    padParams.leftPadding = 0;
+    padParams.rightPadding = 0;
+    padParams.paddingValue = 0;
+    DataCopyPad(in, gm[offset], extParams, padParams);
+    que.EnQue(in);
+
+    LocalTensor<SrcT> inRead = que.DeQue<SrcT>();
+    if constexpr (sizeof(SrcT) == sizeof(float)) {
+        LocalTensor<half> halfTmp = BHF();
+        Cast(halfTmp, inRead, RoundMode::CAST_RINT, safeN);
+        Cast(dst, halfTmp, RoundMode::CAST_NONE, safeN);
+    } else {
+        Cast(dst, inRead, RoundMode::CAST_NONE, safeN);
+    }
+    if (safeCnt < cnt) {
+        Duplicate(dst[safeN], 0.0f, static_cast<int32_t>(n - safeN));
+    }
+    que.FreeTensor(inRead);
+}
+
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::LoadQuantizedByCode(
+    int64_t code, GM_ADDR addr, int64_t numel, int64_t offset, int64_t cnt,
+    const LocalTensor<float>& dst, TQue<QuePosition::VECIN, BUFFER_NUM>& que)
+{
+    if (code == 2) {
+        LoadQuantizedT<half>(addr, numel, offset, cnt, dst, que);
+    } else {
+        LoadQuantizedT<float>(addr, numel, offset, cnt, dst, que);
+    }
+}
+
+template <typename T>
+template <typename OutT>
+__aicore__ inline void SyncBatchNormGatherStats<T>::CopyOutLocal(GlobalTensor<OutT>& gm,
+                                                                 const LocalTensor<OutT>& src,
+                                                                 int64_t off, int64_t cnt)
+{
+    // GM 写边界硬夹紧：输出长度以 totalNum_ 为准，越界段直接丢弃（不写），
+// 避免任何 shape 推导偏差把 DataCopyPad 写到输出张量之外（同样会触发 ACL 161002）。
+    if (off < 0 || off >= totalNum_) {
+        return;
+    }
+    int64_t safeCnt = cnt;
+    if (off + safeCnt > totalNum_) {
+        safeCnt = totalNum_ - off;
+    }
+    DataCopyExtParams extParams;
+    extParams.blockCount = 1;
+    extParams.blockLen = static_cast<uint32_t>(safeCnt * static_cast<int64_t>(sizeof(OutT)));
+    extParams.srcStride = 0;
+    extParams.dstStride = 0;
+    extParams.rsv = 0;
+    DataCopyPad(gm[off], src, extParams);
+}
+
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::StoreTile(int64_t off, int64_t cnt)
+{
+    LocalTensor<T> tOut = BF(kBfOutSlot).template ReinterpretCast<T>();
+    LocalTensor<float> fOut = BF(kBfOutSlotF);
+    LocalTensor<T> bmOut = tOut[0];
+    LocalTensor<T> biOut = tOut[allocElems_];
+    LocalTensor<float> nmOut = fOut[0];
+    LocalTensor<float> nvOut = fOut[allocElems_];
+
+    if (ablMode_ != 5) {
+        CopyOutLocal(batchMeanGm_, bmOut, off, cnt);
+        CopyOutLocal(batchInvstdGm_, biOut, off, cnt);
+        CopyOutLocal(newMeanGm_, nmOut, off, cnt);
+        CopyOutLocal(newVarGm_, nvOut, off, cnt);
+    }
+
+    // 搬完 → 放行下一轮 V 覆盖同一缓冲（等价于旧 FreeTensor 的 MTE3→V 保护）
+    TEventID evtOutB = pipe.FetchEventID<HardEvent::MTE3_V>();
+    SetFlag<HardEvent::MTE3_V>(evtOutB);
+    WaitFlag<HardEvent::MTE3_V>(evtOutB);
+}
+
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::ComputeTile(int64_t off, int64_t cnt, int64_t worldSize,
+                                                                 float nf, float oneMinusMomentum,
+                                                                 float momentum, float eps)
+{
+    uint32_t n = static_cast<uint32_t>(cnt);
+
+    // ---- 拷入 + 量化（W>1 时跨设备逐通道求和；W=1 时退化为恒等）----
+    // 槽位重排：4 路量化后的输入必须连续（0..3），才能把 8 条 Cast 并成 2 条
+    LocalTensor<float> sumQ = BF(0);
+    LocalTensor<float> sqQ = BF(1);
+    LocalTensor<float> meanQ = BF(2);
+    LocalTensor<float> varQ = BF(3);
+    LocalTensor<float> tmp = BF(4);
+
+    const int64_t sumNumel = totalNum_ * worldSize;
+    if (worldSize == 1) {
+        // 4 路输入：4 个 DataCopyPad 连续发出，只等一次 MTE2（原来要等 4 次）
+        LoadFour(off, cnt, sumQ, sqQ, meanQ, varQ);
+    } else {
+        Duplicate(sumQ, 0.0f, n);
+        Duplicate(sqQ, 0.0f, n);
+        for (int64_t w = 0; w < worldSize; ++w) {
+            LoadQuantizedByCode(sumCode_, sumAddr_, sumNumel, w * totalNum_ + off, cnt, tmp, queIn_);
+            Add(sumQ, sumQ, tmp, n);
+            LoadQuantizedByCode(sqCode_, sqSumAddr_, sumNumel, w * totalNum_ + off, cnt, tmp, queIn_);
+            Add(sqQ, sqQ, tmp, n);
+        }
+        LoadQuantizedByCode(meanCode_, meanAddr_, totalNum_, off, cnt, meanQ, queIn_);
+        LoadQuantizedByCode(varCode_, varAddr_, totalNum_, off, cnt, varQ, queIn_);
+    }
+
+
+    // ---- 第 1~8 步：严格按 reference.py 顺序，逐步 fp32 舍入 ----
+    LocalTensor<float> meanAll = BF(5);
+    LocalTensor<float> sqAll = BF(10);   // 与 invstd 互换：让 (meanAll,invstd) 连续
+    LocalTensor<float> varRes = BF(7);
+    LocalTensor<float> varEps = BF(8);
+    LocalTensor<float> sqrtRes = BF(9);
+    LocalTensor<float> invstd = BF(6);   // 见上（q16 合并 Cast 要求源连续）
+    LocalTensor<float> one = BF(11);
+    LocalTensor<float> newMean = BF(12);
+    LocalTensor<float> newVar = BF(13);
+
+    // 第1/2步 mean_all = sum_q / n、sq_all = sq_q / n（真除法，与 reference.py 一致）
+    // 【机架消融】14/15：换成 Muls，只为量"精确除法例程"的代码体积/延迟；数值故意错误。
+    if (ablMode_ == 14 || ablMode_ == 15) {
+        Muls(meanAll, sumQ, nf, n);
+        Muls(sqAll, sqQ, nf, n);
+    } else {
+        Duplicate(one, nf, n);
+        Div(meanAll, sumQ, one, n);
+        Div(sqAll, sqQ, one, n);
+    }
+    // 第3步 var_res = sq_all - mean_all * mean_all
+    Mul(tmp, meanAll, meanAll, n);
+    Sub(varRes, sqAll, tmp, n);
+    // 第4步 invstd = 1 / sqrt(var_res + eps)（精确 Sqrt + 真除法，eps 按 fp32 参与）
+    // 实测：改成 Rsqrt(vrsqrt 近似) 会让 batch_invstd 有 ~50% 元素落到相邻 fp16 网格
+    // （TP1 直接 50.00% WA），说明 golden 这条链是精确 sqrt，必须 Sqrt + Div。
+    Adds(varEps, varRes, eps, n);
+    if (ablMode_ == 15) {
+        // 【机架消融】15：连 Sqrt 一起去掉（量的只是"内联精确例程"的体积代价）
+        Muls(sqrtRes, varEps, 1.0f, n);
+        Duplicate(one, 1.0f, n);
+        Muls(invstd, sqrtRes, 1.0f, n);
+    } else {
+        Sqrt(sqrtRes, varEps, n);
+        Duplicate(one, 1.0f, n);
+        Div(invstd, one, sqrtRes, n);
+    }
+    // 第6步 new_mean = (1-mom) * mean_q + mom * mean_all（与 golden 逐位同构，不动）
+    Muls(tmp, meanQ, oneMinusMomentum, n);
+    Muls(sqrtRes, meanAll, momentum, n);
+    Add(newMean, tmp, sqrtRes, n);
+
+    // ---- 第5+7步：new_var = A*var_res + B*var_q（A=mom*n/(n-1)，B=1-mom）----
+    // golden（reference.py L79-80）用 fp64 算完整条式子，只在最后舍入一次到 fp32。
+    //
+    // 精度/性能的取舍（本机实测，`nv_error_budget.py` / `verify_pair_port.py`）：
+    //   · 系数用 fp32（A 由 n/(n-1)*mom 三次舍入得到）→ 翻转 56 / 103 万元素（5.4e-5）
+    //   · 系数精确 + 3 次累加舍入              → 翻转 17 / 103 万（1.6e-5）  ← 本实现
+    //   · 系数精确 + 累加补偿到单次舍入（全双浮点）→ 翻转 0，但要多跑 97 条
+    //     依赖向量指令；C=6 时纯指令延迟就 +2.3us（7.0us vs 4.2us 最优）。
+    // 判据是 bad <= 1e-4*C：C=6 时允许 0.0006 个，所以 1.6e-5 的翻转率对应
+    // 单点失败概率 6*1.6e-5 = 1e-4（万分之一），比"系数 fp32"的 3.3e-4 好 3.3 倍，
+    // 而代价只有 5 条指令。故取中间档：**双系数 + 单次累加**。
+    if (ablMode_ == 30) {
+        // 【机架消融】只看 Axpy 是否真融合：输出 e1 = a1*vr - fl(a1*vr)。
+        // 融合 ⇒ e1 普遍非零（= 精确乘积误差）；不融合 ⇒ e1 恒 0。
+        LocalTensor<float> p30 = BF(14);
+        LocalTensor<float> ac30 = BF(15);
+        float a1d = aH1_ + aH2_;
+        Muls(p30, varRes, a1d, n);
+        Muls(ac30, p30, -1.0f, n);
+        Axpy(ac30, varRes, a1d, n);
+        Adds(newVar, ac30, 0.0f, n);
+    } else if (pairMode_ == 1 && (ablMode_ % 10) == 9) {
+        // ===== 实验候选：靠 Axpy 的"融合乘加"把 A*vr 的精确乘积误差 2 条指令拿到 =====
+        // 若 vmla 是单次舍入（真 FMA）：op2/op3 给出精确 TwoProduct，误差 ~2^-45|V|。
+        // 若不是融合：op3 恒为 0（fl(p-p)），退化成"只有 24 位系数"的朴素链 ⇒ 立刻 WA。
+        // 17 条指令，比现行 34 条短一半（机架账面约 -0.24us）。
+        LocalTensor<float> p = BF(14);
+        LocalTensor<float> ee = BF(15);
+        LocalTensor<float> q = BF(16);
+        LocalTensor<float> gg = BF(17);
+        LocalTensor<float> s1 = BF(18);
+        LocalTensor<float> ac = BF(19);
+        // 系数拆成"24 位主项 + 余项"（aH1/aH2 各 12 位，和是精确的 24 位数）
+        float a1 = aH1_ + aH2_;
+        float a2 = aQc_;
+        float b1 = bH1_ + bH2_;
+        float b2 = bBl_;
+        Muls(p, varRes, a1, n);        //  1 p  = fl(a1*vr)
+        Muls(ac, p, -1.0f, n);         //  2 ac = -p
+        Axpy(ac, varRes, a1, n);       //  3 ac = a1*vr - p = e1（精确）
+        Muls(q, varQ, b1, n);          //  4 q  = fl(b1*vq)
+        Muls(ee, q, -1.0f, n);         //  5 ee = -q
+        Axpy(ee, varQ, b1, n);         //  6 ee = b1*vq - q = g1（精确）
+        Add(s1, p, q, n);              //  7 s1 = p + q
+        Sub(tmp, s1, p, n);            //  8 z  = s1 - p
+        Sub(meanQ, q, tmp, n);         //  9 w  = q - z
+        Sub(sumQ, s1, tmp, n);         // 10 z2 = s1 - z
+        Sub(varEps, p, sumQ, n);       // 11 z3 = p - z2
+        Add(sqrtRes, varEps, meanQ, n); // 12 r = z3 + w（p+q 的精确残差）
+        Axpy(sqrtRes, varRes, a2, n);  // 13 r += a2*vr
+        Axpy(sqrtRes, varQ, b2, n);    // 14 r += b2*vq
+        Add(sqrtRes, sqrtRes, ac, n);  // 15 r += e1
+        Add(sqrtRes, sqrtRes, ee, n);  // 16 r += g1
+        Add(newVar, s1, sqrtRes, n);   // 17 newVar = fl(s1 + r) 单次舍入
+    } else if (pairMode_ == 1 && (ablMode_ % 10) != 3) {
+        // A 项：PairMul（Veltkamp 拆分 + 4 次 fast2sum 补偿累加）→ (t1, e1)。
+        // 槽位复用：sqAll/meanQ/sumQ/sqQ/varEps/sqrtRes/tmp/one 在 new_mean 之后都已死；
+        // 必须避开 meanAll —— 它还要在第8步写 batch_mean 输出。
+        PairMul(varRes, aH1_, aH2_, aQc_, sqAll, meanQ, n);   // t1 = sqAll, e1 = meanQ
+        // B 项：var_q 在 fp16 网格上（≤11 位有效），bH1 只有 12 位 ⇒ vq*bH1 在 fp32 下
+        // **精确**，故 B 项不需要拆分 var_q：主项走 sumQ（精确），2^-12 级修正项 q2
+        // 直接并进最终修正量，绕开一次加法舍入。
+        Muls(sumQ, varQ, bH1_, n);                 // q1（精确）
+        Muls(tmp, varQ, bH2_ + bBl_, n);           // q2（2^-12 级）
+        // (sX, err) = t1 + q1：这里 t1 与 q1 谁大不确定，**必须**用无条件 Knuth 两和
+        // （fast2sum 的残差公式只在 |t|>=|q1| 时精确；实测用 fast2sum 会留 1.8e-5 翻转）。
+        // 直接用 sqAll 里的 t1 参与两和，省掉一次 t1 拷贝。
+        Add(one, sqAll, sumQ, n);                  // one = sX
+        Sub(varEps, one, sqAll, n);                // bb = sX - t1
+        Sub(sqQ, one, varEps, n);                  // sX - bb
+        Sub(sqrtRes, sqAll, sqQ, n);               // t1 - (sX - bb)
+        Sub(sqQ, sumQ, varEps, n);                 // q1 - bb
+        Add(sqrtRes, sqrtRes, sqQ, n);             // err（精确残差）
+        // newVar = sX + (err + e1 + q2)，全程只在最后舍入一次
+        Add(sqrtRes, sqrtRes, meanQ, n);
+        Add(sqrtRes, sqrtRes, tmp, n);
+        Add(newVar, one, sqrtRes, n);
+    } else {
+        // 旧 fp32 链（仅 n<2 / 非法计数）：n==1 时 k 显式取 +Inf，保持 golden 的
+        // ±inf/nan 传播（题面坑③，不许 clamp）。
+        LocalTensor<float> kVec = sqAll;   // sqAll 在此分支已死，复用为 k 向量
+        float kf = (nf == 1.0f) ? FloatFromBits(0x7F800000U) : (nf / (nf - 1.0f));
+        Duplicate(kVec, kf, n);
+        Muls(kVec, kVec, momentum, n);
+        Mul(tmp, varRes, kVec, n);
+        Muls(sqrtRes, varQ, oneMinusMomentum, n);
+        Add(newVar, tmp, sqrtRes, n);
+    }
+
+    // ---- 第8步：4 个输出全部先 q16（fp16 舍入），再写声明 dtype ----
+    LocalTensor<half> halfTmp = BHF();
+    // 【结构优化】输出暂存也放进 bufAll_（槽 22 起）：T 段 2*al（占 slot22 起）、
+    // float 段 2*al（slot24 起）。这样全 kernel 只剩 2 次 InitBuffer。
+    // 同步改手写：V→MTE3 一对（写完才能搬出）、MTE3→V 一对（搬完才能被下一轮覆盖）。
+    LocalTensor<T> tOut = BF(kBfOutSlot).template ReinterpretCast<T>();
+    LocalTensor<float> fOut = BF(kBfOutSlotF);
+    LocalTensor<T> bmOut = tOut[0];
+    LocalTensor<T> biOut = tOut[allocElems_];
+    LocalTensor<float> nmOut = fOut[0];
+    LocalTensor<float> nvOut = fOut[allocElems_];
+
+    if (ablMode_ != 4) {
+        // 两对输出各自连续 ⇒ 每对 1 条窄 Cast + 1 条宽 Cast（原 8 条 → 4 条）。
+        // 无效 lane 落在各自切片的 padding 区，(cnt..al) 段不被写出。
+        const uint32_t n2 = static_cast<uint32_t>(2 * allocElems_);
+        if constexpr (sizeof(T) == sizeof(float)) {
+            // fp32 组合：q16（CAST_RINT=最近偶数，与 numpy float16 一致）后 Cast half->float 写 float
+            Cast(halfTmp, meanAll, RoundMode::CAST_RINT, n2);
+            Cast(bmOut, halfTmp, RoundMode::CAST_NONE, n2);
+        } else {
+            // fp16 组合：q16（CAST_RINT）后直接写 half
+            Cast(bmOut, meanAll, RoundMode::CAST_RINT, n2);
+        }
+        Cast(halfTmp, newMean, RoundMode::CAST_RINT, n2);
+        Cast(nmOut, halfTmp, RoundMode::CAST_NONE, n2);
+    }
+
+    // 【机架消融】>=20：跳过 q16，直接把链的原始 fp32 结果写出去（三链对比用）
+    if (ablMode_ >= 20) {
+        Adds(nvOut, newVar, 0.0f, n);
+    }
+
+    // 写完输出缓冲 → 放行 MTE3 搬运（等价于旧 EnQue）
+    TEventID evtOut = pipe.FetchEventID<HardEvent::V_MTE3>();
+    SetFlag<HardEvent::V_MTE3>(evtOut);
+    WaitFlag<HardEvent::V_MTE3>(evtOut);
+
+    StoreTile(off, cnt);
+}
+
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::Process()
+{
+    if (totalNum_ <= 0) {
+        return;
+    }
+
+    // 【机架消融】7 = Init 空转；8 = Init 正常但 Process 立刻返回（量 Process 前半段标量成本）
+    if (ablMode_ == 7 || ablMode_ == 8) {
+        return;
+    }
+
+    int64_t blockIdx = static_cast<int64_t>(GetBlockIdx());
+    // 本核有效性前置判定：必须在任何 GM 访问之前返回
+    if (blockIdx >= coreNum_) {
+        return;
+    }
+    int64_t start = blockIdx * blockFactor_;
+    if (start >= totalNum_) {
+        return;
+    }
+    int64_t blkCnt = totalNum_ - start;
+    if (blkCnt > blockFactor_) {
+        blkCnt = blockFactor_;   // 多核分片：本核只吃自己的那份，防止重复计算尾后数据
+    }
+    if (blkCnt <= 0) {
+        return;
+    }
+
+    // 【结构优化】先把第一批 4 路输入搬入发出去（MTE2 异步，不等结果），
+    // 让紧随其后的 GM 标量读（sample_count）与双浮点系数准备与之重叠。
+    // 首轮 cnt 只取决于 blkCnt/ubFactor_，与 n 无关，所以可以提前。
+    if (worldSize_ == 1 && ablMode_ != 1 && ablMode_ != 2) {
+        int64_t c0 = (blkCnt > ubFactor_) ? ubFactor_ : blkCnt;
+        IssueFour(start, c0);
+    }
+
+    // 【机架消融】11 = 跳过 GM 标量读（用固定 n=100 顶替），只量该读本身的延迟
+    const int64_t ni = (ablMode_ == 11) ? 100
+                                         : LoadCountSum(sampleCountAddr_, countIsInt64_, countNum_);
+    const float nf = static_cast<float>(static_cast<int32_t>(ni));
+    // (1-mom) 必须用 host 按 fp64 算好再舍入的值：golden 是 np.float32(1.0 - mom64)，
+    // 而 fp32 的 `1.0f - momentum` 在 mom>0.5 时会偏（mom=0.999 差 111 ulp）。
+    // mom<=0.5 两者逐位相同，所以默认 attr（0.1）下零行为变化。
+    // 守卫：TilingData 缺省/垃圾值（如冻结 fixture）时回退到 fp32 减法。
+    float oneMinusMomentum = oneMinusMom_;
+    if (!(oneMinusMomentum > 0.0f && oneMinusMomentum <= 1.0f)) {
+        oneMinusMomentum = 1.0f - momentum_;
+    }
+
+    // new_var 双浮点链在计数合法且 n>=2 时**一律启用**（不再按 C 大小设闸门：
+// TP6 就是 C=6 + 非默认 attr，小 C 同样会被 1 ulp 打死，见 kPairMaxN 处注释）。
+    // n<2 走旧链，保留 golden 的 inf/nan 传播（题面坑③：n==1 时 k=inf，不许 clamp）。
+    pairMode_ = (ni >= 2 && ni <= kPairMaxN) ? 1 : 0;
+    if (pairMode_ == 1 && ablMode_ != 6) {
+        PrepPairs(ni, momentum_, momLo_);
+    }
+
+    // 【机架消融】空 body（只保留 Init 与标量前置）
+    if (ablMode_ == 1) {
+        return;
+    }
+    // 【机架消融】只做搬入 + 量化
+    if (ablMode_ == 2) {
+        if (worldSize_ == 1) {
+            int64_t c0 = (blkCnt > ubFactor_) ? ubFactor_ : blkCnt;
+            LoadFour(start, c0, BF(0), BF(1), BF(3), BF(4));
+        }
+        return;
+    }
+
+    // 分轮推进：所有输入输出同步前进，逐轮独立完成全部 4 个输出
+    for (int64_t done = 0; done < blkCnt; done += ubFactor_) {
+        int64_t cnt = blkCnt - done;
+        if (cnt > ubFactor_) {
+            cnt = ubFactor_;
+        }
+        ComputeTile(start + done, cnt, worldSize_, nf, oneMinusMomentum, momentum_, eps_);
+        // 不做整轮全流水 drain：跨轮的三个潜在冲突都已被 TQue 覆盖 ——
+        //   · 轮 r+1 的 Cast/Duplicate 覆写计算缓冲：V 流水同管道、严格按序，不存在；
+        //   · 轮 r+1 的 MTE2 覆写 queIn_：AllocTensor 会等上一轮 FreeTensor 的 MTE2 标志；
+        //   · 轮 r+1 的 V 覆写输出缓冲：4 个输出队列 AllocTensor 会等上一轮 MTE3 标志。
+        // 原来那条整轮 drain 会把流水全部排空，多轮（大 C）下 pipelining 直接作废；
+        // 实测单轮就白花 0.24us，多轮代价按轮数线性放大。
+    }
+}
+
+} // namespace NsSyncBatchNormGatherStats
+#endif // SYNCBATCHNORMGATHERSTATS_H

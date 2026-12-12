@@ -1,0 +1,247 @@
+/*!
+ * \file quant_update_scatter_tiling.cpp
+ * \brief QuantUpdateScatter 算子 Tiling 实现
+ *
+ * 语义与索引模型见 op_kernel/quant_update_scatter_tiling_data.h 头注：
+ *   flat = ((plane * axisLen) + row) * rowWidth + col
+ *   - plane 覆盖 dims[0..axis-1]（含 dim0 的 p，故 p 由 plane / planeRest 反推）
+ *   - row   是第 axis 维下标，散写块从 idx_p 起 K 行
+ *   - col   是 dims[axis+1..n-1] 的扁平下标，也是量化参数的下标（quant_axis 为最后一维时）
+ *
+ * 本算子无跨核依赖：不同 p 落在不同 plane，同一 plane 内每行只被处理一次，
+ * 因此按「输出行」均分给各核即可，workspace 恒为 0。
+ */
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/quant_update_scatter_tiling_data.h"
+#include "../op_kernel/quant_update_scatter_tiling_key.h"
+
+namespace optiling {
+
+using Ops::Base::CeilDiv;
+
+constexpr uint32_t WS_SYS_SIZE = 0U;
+constexpr int64_t UB_VEC_BLOCK_BYTES = 32;    // 向量 / DataCopy 最小对齐粒度
+constexpr int64_t UB_COPY_CHUNK_ELEMS = 8192; // 单次 GM<->UB 拷贝元素数（int8 时 = 字节）
+constexpr int64_t UB_COL_CAP = 2048;          // 向量路径单次列块上限（元素）
+
+static const gert::Shape g_vec_1_shape = {1};
+
+static inline const gert::Shape EnsureNotScalar(const gert::Shape& inShape)
+{
+    if (inShape.GetDimNum() == 0) {
+        return g_vec_1_shape;
+    }
+    return inShape;
+}
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    currentWorkspace[0] = WS_SYS_SIZE; // 本算子无跨核规约、无核间依赖
+    return ge::GRAPH_SUCCESS;
+}
+
+// dims[from, to) 的乘积；出现负维（动态 shape）返回 0
+static int64_t ProdRange(const gert::Shape& shape, int64_t from, int64_t to)
+{
+    int64_t result = 1;
+    for (int64_t i = from; i < to; i++) {
+        int64_t dim = static_cast<int64_t>(shape.GetDim(i));
+        if (dim < 0) {
+            return 0;
+        }
+        result *= dim;
+    }
+    return result;
+}
+
+static ge::graphStatus QuantUpdateScatterTilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize = 0;
+    int64_t coreNum = 0;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+    OP_CHECK_IF(
+        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    const gert::StorageShape* varSs = context->GetInputShape(0);
+    const gert::StorageShape* idxSs = context->GetInputShape(1);
+    const gert::StorageShape* updSs = context->GetInputShape(2);
+    OP_CHECK_NULL_WITH_CONTEXT(context, varSs);
+    OP_CHECK_NULL_WITH_CONTEXT(context, idxSs);
+    OP_CHECK_NULL_WITH_CONTEXT(context, updSs);
+
+    const gert::Shape varShape = EnsureNotScalar(varSs->GetStorageShape());
+    const gert::Shape idxShape = EnsureNotScalar(idxSs->GetStorageShape());
+    const gert::Shape updShape = EnsureNotScalar(updSs->GetStorageShape());
+    const int64_t ndim = static_cast<int64_t>(varShape.GetDimNum());
+    OP_CHECK_IF(ndim < 2, OP_LOGE(context, "var dims must be >= 2, got %ld", ndim), return ge::GRAPH_FAILED);
+    OP_CHECK_IF(
+        static_cast<int64_t>(updShape.GetDimNum()) != ndim,
+        OP_LOGE(context, "updates dims (%ld) must equal var dims (%ld)", static_cast<int64_t>(updShape.GetDimNum()), ndim),
+        return ge::GRAPH_FAILED);
+
+    // ---- 属性 ----
+    int64_t axisRaw = -2;
+    int64_t qAxisRaw = -1;
+    bool reciprocal = false;
+    auto attrs = context->GetAttrs();
+    if (attrs != nullptr) {
+        const int64_t* pAxis = attrs->GetInt(1);
+        if (pAxis != nullptr) {
+            axisRaw = *pAxis;
+        }
+        const int64_t* pQAxis = attrs->GetInt(2);
+        if (pQAxis != nullptr) {
+            qAxisRaw = *pQAxis;
+        }
+        const bool* pRecip = attrs->GetBool(3);
+        if (pRecip != nullptr) {
+            reciprocal = *pRecip;
+        }
+    }
+    int64_t axis = (axisRaw < 0) ? (axisRaw + ndim) : axisRaw;
+    // 内置算子只支持「散写维在 dim0 之后」：axis==0 时参考实现里 src[0]=p 与 dst[0]=idx+k
+    // 相互冲突，不属于合法输入。
+    OP_CHECK_IF(
+        axis < 1 || axis >= ndim,
+        OP_LOGE(context, "unsupported axis=%ld (ndim=%ld), expect [1, ndim-1]", axisRaw, ndim),
+        return ge::GRAPH_FAILED);
+    int64_t qAxis = (qAxisRaw < 0) ? (qAxisRaw + ndim) : qAxisRaw;
+    if (qAxis < 0 || qAxis >= ndim) {
+        qAxis = ndim - 1;
+    }
+
+    // ---- 形状拆解 ----
+    const int64_t varElem = ProdRange(varShape, 0, ndim);
+    const int64_t axisLen = static_cast<int64_t>(varShape.GetDim(axis));
+    const int64_t rowWidth = ProdRange(varShape, axis + 1, ndim); // 列宽 L
+    const int64_t planeRest = ProdRange(varShape, 1, axis);       // R
+    const int64_t blockK = static_cast<int64_t>(updShape.GetDim(axis));
+    const int64_t updDim0 = static_cast<int64_t>(updShape.GetDim(0));
+    const int64_t quantLen = static_cast<int64_t>(updShape.GetDim(qAxis));
+    const int64_t quantStride = ProdRange(updShape, qAxis + 1, ndim);
+    const int64_t idxElem = ProdRange(idxShape, 0, static_cast<int64_t>(idxShape.GetDimNum()));
+
+    OP_CHECK_IF(rowWidth <= 0, OP_LOGE(context, "rowWidth is 0"), return ge::GRAPH_FAILED);
+    const int64_t rowNum = varElem / rowWidth; // 输出总行数
+    OP_CHECK_IF(
+        rowNum * rowWidth != varElem,
+        OP_LOGE(context, "var numel %ld is not a multiple of rowWidth %ld", varElem, rowWidth),
+        return ge::GRAPH_FAILED);
+
+    int64_t idxNum = (idxElem < updDim0) ? idxElem : updDim0;
+    if (idxNum < 0) {
+        idxNum = 0;
+    }
+    // 注意：blockK 必须原样下传（它也是 updates 侧 plane 的行跨步），越界行数由 kernel 裁剪
+
+    // ---- 路径选择 ----
+    // 向量路径条件：列宽 32B 整数倍（保证每行 GM 地址 32B 对齐）且量化参数沿最后一维（列号即下标）
+    const bool vecPath = (rowWidth % UB_VEC_BLOCK_BYTES) == 0 && (quantStride == 1) && (quantLen == rowWidth);
+
+    int64_t colChunk = (rowWidth < UB_COL_CAP) ? rowWidth : UB_COL_CAP;
+    colChunk = (colChunk / UB_VEC_BLOCK_BYTES) * UB_VEC_BLOCK_BYTES;
+    if (colChunk < UB_VEC_BLOCK_BYTES) {
+        colChunk = UB_VEC_BLOCK_BYTES;
+    }
+
+    // ---- 多核切分：按输出行均分 ----
+    int64_t blockNum = 1;
+    int64_t blockFactor = 1;
+    if (rowNum > 0) {
+        blockNum = (coreNum < rowNum) ? coreNum : rowNum;
+        if (blockNum < 1) {
+            blockNum = 1;
+        }
+        blockFactor = CeilDiv(rowNum, blockNum);
+        if (blockFactor < 1) {
+            blockFactor = 1;
+        }
+        blockNum = CeilDiv(rowNum, blockFactor);
+        if (blockNum > coreNum) {
+            blockNum = coreNum;
+        }
+    }
+    // 标量路径的 GM 写经 AIV 的 L1 D-Cache，两颗核若共享同一缓存行会互相覆盖
+    // （SetValue 的回写被 #ifdef 包住默认不刷，整行脏数据落盘时会覆盖对方那半个区域），
+    // 因此非向量路径一律单核执行；向量路径走 DataCopy 直连 L2，可安全多核。
+    if (rowNum > 0) {
+        blockNum = 1;
+        blockFactor = rowNum;
+    }
+    OP_CHECK_IF(blockNum < 1, OP_LOGE(context, "blockNum is 0"), return ge::GRAPH_FAILED);
+
+    // ---- dtype 判别（与 def.cpp 的两个 dtype 组合一一对应）----
+    auto updDesc = context->GetInputDesc(2);
+    const ge::DataType updDtype = (updDesc != nullptr) ? updDesc->GetDataType() : ge::DT_FLOAT16;
+    auto idxDesc = context->GetInputDesc(1);
+    const ge::DataType idxDtype = (idxDesc != nullptr) ? idxDesc->GetDataType() : ge::DT_INT32;
+    const int64_t idxIs64 = (idxDtype == ge::DT_INT64) ? 1 : 0;
+
+    // ---- 可选输入 quant_zero_points ----
+    const gert::StorageShape* zpSs = context->GetInputShape(4);
+    const gert::CompileTimeTensorDesc* zpDesc = context->GetInputDesc(4);
+    const int64_t hasZp = (zpSs != nullptr || zpDesc != nullptr) ? 1 : 0;
+
+    auto tiling = context->GetTilingData<QuantUpdateScatterTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+    tiling->totalNum = varElem;
+    tiling->blockFactor = blockFactor;
+    tiling->ubFactor = UB_COPY_CHUNK_ELEMS;
+    tiling->rowNum = rowNum;
+    tiling->rowWidth = rowWidth;
+    tiling->axisLen = axisLen;
+    tiling->blockK = blockK;
+    tiling->planeRest = planeRest;
+    tiling->idxNum = idxNum;
+    tiling->quantLen = quantLen;
+    tiling->quantStride = quantStride;
+    tiling->reciprocal = reciprocal ? 1 : 0;
+    tiling->vecOk = vecPath ? 1 : 0;
+    tiling->hasZp = hasZp;
+    tiling->colChunk = colChunk;
+    tiling->idxIs64 = idxIs64;
+
+    context->SetBlockDim(static_cast<uint32_t>(blockNum));
+
+    const uint64_t tilingKey = (updDtype == ge::DT_BF16)
+                                   ? GET_TPL_TILING_KEY(QUANTUPDATESCATTER_TPL_SCH_MODE_1)
+                                   : GET_TPL_TILING_KEY(QUANTUPDATESCATTER_TPL_SCH_MODE_0);
+    context->SetTilingKey(tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForQuantUpdateScatter([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct QuantUpdateScatterCompileInfo {};
+
+IMPL_OP_OPTILING(QuantUpdateScatter)
+    .Tiling(QuantUpdateScatterTilingFunc)
+    .TilingParse<QuantUpdateScatterCompileInfo>(TilingParseForQuantUpdateScatter);
+
+} // namespace optiling

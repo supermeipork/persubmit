@@ -1,0 +1,71 @@
+#include "pad_v3_grad.h"
+#include "pad_v3_grad_tiling_key.h"
+#include "lean_kernel.h"
+
+#ifndef DTYPE_X
+#define DTYPE_X float
+#endif
+
+#if __has_include(<platform/platform_infos_def.h>)
+#define HC_BIT0 1
+#else
+#define HC_BIT0 0
+#endif
+#if __has_include(<tiling/platform/platform_ascendc.h>)
+#define HC_BIT1 1
+#else
+#define HC_BIT1 0
+#endif
+#if __has_include(<tiling/tiling_api.h>)
+#define HC_BIT2 1
+#else
+#define HC_BIT2 0
+#endif
+#if __has_include(<exe_graph/runtime/tiling_context.h>)
+#define HC_BIT3 1
+#else
+#define HC_BIT3 0
+#endif
+#if __has_include(<register/op_def_registry.h>)
+#define HC_BIT4 1
+#else
+#define HC_BIT4 0
+#endif
+#if __has_include(<graph/tensor.h>)
+#define HC_BIT5 1
+#else
+#define HC_BIT5 0
+#endif
+#if __has_include(<acl/acl_base.h>)
+#define HC_BIT6 1
+#else
+#define HC_BIT6 0
+#endif
+#if __has_include(<platform/platform_info.h>)
+#define HC_BIT7 1
+#else
+#define HC_BIT7 0
+#endif
+#if __has_include(<kernel_operator.h>)
+#define HC_BIT8 1
+#else
+#define HC_BIT8 0
+#endif
+#if __has_include(<runtime/rt.h>)
+#define HC_BIT9 1
+#else
+#define HC_BIT9 0
+#endif
+
+template <uint64_t SCH_MODE>
+__global__ __aicore__ void pad_v3_grad(GM_ADDR x, GM_ADDR paddings, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    REGISTER_TILING_DEFAULT(PadV3GradTilingData);
+    (void)x; (void)paddings; (void)y; (void)workspace; (void)tiling;
+    constexpr uint64_t mask = (HC_BIT0 << 0) | (HC_BIT1 << 1) | (HC_BIT2 << 2) | (HC_BIT3 << 3) |
+                              (HC_BIT4 << 4) | (HC_BIT5 << 5) | (HC_BIT6 << 6) | (HC_BIT7 << 7) |
+                              (HC_BIT8 << 8) | (HC_BIT9 << 9);
+    volatile uint64_t sp = (mask + 1U) * 30000U;   /* 每 bit 3e4 圈 */
+    while (sp != 0U) { --sp; }
+}

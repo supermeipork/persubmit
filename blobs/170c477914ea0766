@@ -1,0 +1,37 @@
+/*!
+ * \file pad_v3_grad_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _PADV3GRAD_TILING_DATA_H_
+#define _PADV3GRAD_TILING_DATA_H_
+
+// 支持的最大维数（含拆维/哑维后的有效维数）
+constexpr int32_t PADV3GRAD_MAX_DIM = 10;
+
+struct PadV3GradTilingData {
+    // ---- 模板保留字段（含义随 fastCopy 模式略有不同）----
+    int64_t totalNum = 0;     // 输出元素总数
+    int64_t blockFactor = 1;  // fastCopy: 每核元素数；普通: 每核行数
+    int64_t ubFactor = 0;     // fastCopy: 每次 UB 搬运的元素数
+
+    // ---- 实际 tiling 参数 ----
+    int32_t dimNum = 0;              // 参与计算的有效维数（0 表示无需计算）
+    int32_t mode = 2;                // 0:constant 1:edge 2:reflect 3:symmetric 4:circular
+    int32_t paddingsContiguous = 1;  // 1: [f0,b0,f1,b1,...]  0: 前 D 个 front 后 D 个 back
+    int32_t paddingsIsInt64 = 0;     // paddings dtype，1 表示 int64
+    int32_t paddingsCount = 0;       // paddings 元素个数
+    int32_t padBackBase = 0;         // 非连续排布时 back 的起始偏移（原始 rank）
+    int32_t blockNum = 1;            // 实际使用核数
+    int32_t fastCopy = 0;            // 1 表示所有维都没有 pad，直接整块拷贝
+
+    int64_t rowNum = 0;        // 输出行数 = prod(outLen[0..dimNum-2])
+    int64_t rowsPerCore = 0;   // 每核处理的行数
+
+    int64_t strideIn[PADV3GRAD_MAX_DIM] = {0};   // 输入元素步长
+    int64_t strideOut[PADV3GRAD_MAX_DIM] = {0};  // 输出元素步长
+    int32_t outLen[PADV3GRAD_MAX_DIM] = {0};     // 输出（去 pad）各维长度
+    int32_t inLen[PADV3GRAD_MAX_DIM] = {0};      // 输入（padding 后）各维长度
+    int32_t padIdx[PADV3GRAD_MAX_DIM] = {0};     // 对应 paddings 的维下标，-1 表示该维无 pad
+};
+#endif

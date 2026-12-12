@@ -1,0 +1,264 @@
+/*!
+ * \file ctc_loss_v2_tiling.cpp
+ * \brief CtcLossV2 算子 Tiling 实现
+ *
+ * Tiling is deliberately data-light: the output shape already carries
+ * U = 2 * max(target_lengths) + 1, so no input data has to be copied to the
+ * host during tiling. Every AI vector core owns a batch stripe and walks the
+ * time recurrence independently.
+ */
+
+#include <algorithm>
+#include <cstdint>
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/ctc_loss_v2_tiling_data.h"
+#include "../op_kernel/ctc_loss_v2_tiling_key.h"
+
+namespace optiling {
+
+using Ops::Base::CeilDiv;
+using Ops::Base::CeilAlign;
+using Ops::Base::GetUbBlockSize;
+
+namespace {
+constexpr uint32_t WS_SYS_SIZE = 0U;
+constexpr int64_t NUM_ALIGN_64 = 64;
+constexpr int64_t NUM_ALIGN_8 = 8;
+constexpr int64_t UB_RESERVE = 8 * 1024;
+constexpr int64_t ZERO_COPY_FLOATS = 512;
+constexpr int64_t LOG_PROBS_IDX = 0;
+constexpr int64_t TARGETS_IDX = 1;
+constexpr int64_t INPUT_LENGTHS_IDX = 2;
+constexpr int64_t TARGET_LENGTHS_IDX = 3;
+constexpr int64_t NEG_LOSS_OUT_IDX = 0;
+constexpr int64_t LOG_ALPHA_OUT_IDX = 1;
+
+inline int64_t AlignUp(int64_t value, int64_t align)
+{
+    return (value + align - 1) / align * align;
+}
+} // namespace
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    currentWorkspace[0] = WS_SYS_SIZE;
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus CtcLossV2TilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize = 0;
+    int64_t coreNum = 0;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+    OP_CHECK_IF(
+        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    auto logProbsDesc = context->GetInputDesc(LOG_PROBS_IDX);
+    OP_CHECK_NULL_WITH_CONTEXT(context, logProbsDesc);
+    OP_CHECK_IF(
+        logProbsDesc->GetDataType() != ge::DT_FLOAT,
+        OP_LOGE(context, "CtcLossV2 only supports float32 log_probs"),
+        return ge::GRAPH_FAILED);
+    auto logProbsStorageShape = context->GetInputShape(LOG_PROBS_IDX);
+    OP_CHECK_NULL_WITH_CONTEXT(context, logProbsStorageShape);
+    const gert::Shape& logProbsShape = logProbsStorageShape->GetStorageShape();
+    OP_CHECK_IF(
+        logProbsShape.GetDimNum() != 3,
+        OP_LOGE(context, "log_probs must be 3D [T, N, C]"),
+        return ge::GRAPH_FAILED);
+
+    const int64_t timeSteps = logProbsShape.GetDim(0);
+    const int64_t batchSize = logProbsShape.GetDim(1);
+    const int64_t symbolSet = logProbsShape.GetDim(2);
+    OP_CHECK_IF(
+        timeSteps < 0 || batchSize < 0 || symbolSet <= 0,
+        OP_LOGE(context, "invalid log_probs shape [%ld, %ld, %ld]", timeSteps, batchSize, symbolSet),
+        return ge::GRAPH_FAILED);
+
+    auto targetsShapePtr = context->GetInputShape(TARGETS_IDX);
+    OP_CHECK_NULL_WITH_CONTEXT(context, targetsShapePtr);
+    const gert::Shape& targetsShape = targetsShapePtr->GetStorageShape();
+    const int64_t targetsDim = targetsShape.GetDimNum();
+    OP_CHECK_IF(
+        targetsDim != 1 && targetsDim != 2,
+        OP_LOGE(context, "targets must be 1D or 2D"),
+        return ge::GRAPH_FAILED);
+    int64_t targetsWidth = 0;
+    if (targetsDim == 1) {
+        // Mirrors the reference flatten rule: [1, sum(S)] for N == 1 and
+        // [N, 1] otherwise.
+        targetsWidth = (batchSize == 1) ? targetsShape.GetShapeSize() : 1;
+    } else {
+        OP_CHECK_IF(
+            targetsShape.GetDim(0) != batchSize,
+            OP_LOGE(context, "targets first dim must equal batch size"),
+            return ge::GRAPH_FAILED);
+        targetsWidth = targetsShape.GetDim(1);
+    }
+    OP_CHECK_IF(targetsWidth < 0, OP_LOGE(context, "targets width is negative"), return ge::GRAPH_FAILED);
+
+    auto inputLengthsShapePtr = context->GetInputShape(INPUT_LENGTHS_IDX);
+    auto targetLengthsShapePtr = context->GetInputShape(TARGET_LENGTHS_IDX);
+    OP_CHECK_NULL_WITH_CONTEXT(context, inputLengthsShapePtr);
+    OP_CHECK_NULL_WITH_CONTEXT(context, targetLengthsShapePtr);
+    OP_CHECK_IF(
+        inputLengthsShapePtr->GetStorageShape().GetShapeSize() < batchSize ||
+            targetLengthsShapePtr->GetStorageShape().GetShapeSize() < batchSize,
+        OP_LOGE(context, "length tensors are smaller than batch size"),
+        return ge::GRAPH_FAILED);
+
+    auto targetLengthsDesc = context->GetInputDesc(TARGET_LENGTHS_IDX);
+    auto inputLengthsDesc = context->GetInputDesc(INPUT_LENGTHS_IDX);
+    auto targetsDesc = context->GetInputDesc(TARGETS_IDX);
+    OP_CHECK_NULL_WITH_CONTEXT(context, targetLengthsDesc);
+    OP_CHECK_NULL_WITH_CONTEXT(context, inputLengthsDesc);
+    OP_CHECK_NULL_WITH_CONTEXT(context, targetsDesc);
+    const ge::DataType targetDtype = targetsDesc->GetDataType();
+    const ge::DataType inputLenDtype = inputLengthsDesc->GetDataType();
+    const ge::DataType targetLenDtype = targetLengthsDesc->GetDataType();
+    OP_CHECK_IF(
+        targetDtype != ge::DT_INT32 && targetDtype != ge::DT_INT64,
+        OP_LOGE(context, "targets dtype must be int32 or int64"),
+        return ge::GRAPH_FAILED);
+    OP_CHECK_IF(
+        inputLenDtype != ge::DT_INT32 && inputLenDtype != ge::DT_INT64,
+        OP_LOGE(context, "input_lengths dtype must be int32 or int64"),
+        return ge::GRAPH_FAILED);
+    OP_CHECK_IF(
+        targetLenDtype != ge::DT_INT32 && targetLenDtype != ge::DT_INT64,
+        OP_LOGE(context, "target_lengths dtype must be int32 or int64"),
+        return ge::GRAPH_FAILED);
+    const int64_t mode = ((targetDtype == ge::DT_INT64) ? 4 : 0) +
+                         ((inputLenDtype == ge::DT_INT64) ? 2 : 0) +
+                         ((targetLenDtype == ge::DT_INT64) ? 1 : 0);
+
+    auto attrs = context->GetAttrs();
+    OP_CHECK_NULL_WITH_CONTEXT(context, attrs);
+    const int64_t* blankPtr = attrs->GetAttrPointer<int64_t>(0);
+    const bool* zeroInfinityPtr = attrs->GetAttrPointer<bool>(2);
+    OP_CHECK_NULL_WITH_CONTEXT(context, blankPtr);
+    OP_CHECK_NULL_WITH_CONTEXT(context, zeroInfinityPtr);
+    OP_CHECK_IF(
+        *blankPtr < 0 || *blankPtr >= symbolSet,
+        OP_LOGE(context, "blank %ld is out of range [0, %ld)", *blankPtr, symbolSet),
+        return ge::GRAPH_FAILED);
+
+    auto alphaShapePtr = context->GetOutputShape(LOG_ALPHA_OUT_IDX);
+    OP_CHECK_NULL_WITH_CONTEXT(context, alphaShapePtr);
+    const gert::Shape& alphaShape = alphaShapePtr->GetStorageShape();
+    int64_t alphaLen = 0;
+    if (alphaShape.GetDimNum() == 3 && alphaShape.GetDim(2) > 0) {
+        alphaLen = alphaShape.GetDim(2);
+    } else {
+        alphaLen = 2 * targetsWidth + 1;
+    }
+    OP_CHECK_IF(
+        alphaLen <= 0,
+        OP_LOGE(context, "cannot determine log_alpha tail size"),
+        return ge::GRAPH_FAILED);
+    const int64_t maxTargetLength = (alphaLen - 1) / 2;
+
+    const int64_t usedCoreNum = (batchSize > 0) ? std::min(batchSize, coreNum) : 1;
+    const int64_t alphaAlign = AlignUp(alphaLen, NUM_ALIGN_64);
+    const int64_t symbolAlign = AlignUp(symbolSet, NUM_ALIGN_8);
+    const int64_t targetsLoadWidth = std::min(targetsWidth, maxTargetLength);
+    const int64_t indexBytes = (targetDtype == ge::DT_INT32) ? 4 : 8;
+    const int64_t targetBytes = AlignUp(std::max<int64_t>(targetsLoadWidth * indexBytes, 32), 32);
+
+    // Small N=1 cases use a TBE-like direct-copy path that preloads the whole
+    // [T,C] log_probs matrix into UB and avoids per-row queue management.
+    const int64_t lpAllBytes = AlignUp(
+        timeSteps * symbolSet * static_cast<int64_t>(sizeof(float)), 32);
+    const int64_t zeroFloats = (alphaAlign > ZERO_COPY_FLOATS) ? alphaAlign : ZERO_COPY_FLOATS;
+    const int64_t zeroBytes = zeroFloats * static_cast<int64_t>(sizeof(float));
+    const int64_t alphaAllBytes = AlignUp(
+        timeSteps * alphaLen * static_cast<int64_t>(sizeof(float)), 32);
+    const int64_t directNeedUb = (7 * alphaAlign) * static_cast<int64_t>(sizeof(float)) +
+                                 zeroBytes +
+                                 lpAllBytes + alphaAllBytes + targetBytes + 6 * 32 + 2 * 32 + UB_RESERVE;
+    const bool directCandidate =
+        (batchSize == 1) && (timeSteps <= 128) && (alphaLen <= 33) &&
+        (lpAllBytes <= 64 * 1024) && (static_cast<uint64_t>(directNeedUb) <= ubSize);
+
+    // 8 float rows + 5 int32 tables + zero row + 2 alpha output queue slots
+    // + 2 log_probs queue slots + aligned Compare mask + target staging
+    // + five 32B scalars.
+    const int64_t vectorNeedUb = (14 * alphaAlign + 2 * symbolAlign) * static_cast<int64_t>(sizeof(float)) +
+                                 zeroBytes +
+                                 AlignUp(alphaAlign, 32) + targetBytes + 6 * 32 + 2 * 32 + UB_RESERVE;
+    const int64_t needUb = directCandidate ? directNeedUb : vectorNeedUb;
+    OP_CHECK_IF(
+        static_cast<uint64_t>(needUb) > ubSize,
+        OP_LOGE(context, "UB is too small: need %ld bytes, available %lu", needUb, ubSize),
+        return ge::GRAPH_FAILED);
+
+    CtcLossV2TilingData* tiling = context->GetTilingData<CtcLossV2TilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+    tiling->batchSize = batchSize;
+    tiling->timeSteps = timeSteps;
+    tiling->symbolSet = symbolSet;
+    tiling->maxTargetLength = maxTargetLength;
+    tiling->targetsWidth = targetsWidth;
+    tiling->targetsDim = targetsDim;
+    tiling->blank = *blankPtr;
+    tiling->zeroInfinity = *zeroInfinityPtr ? 1 : 0;
+    tiling->alphaLen = alphaLen;
+    tiling->usedCoreNum = usedCoreNum;
+    tiling->useDirect = directCandidate ? 1 : 0;
+
+    context->SetBlockDim(static_cast<uint32_t>(usedCoreNum));
+
+    uint64_t tilingKey = 0UL;
+    switch (mode) {
+        case 0: tilingKey = GET_TPL_TILING_KEY(CTCLOSSV2_TPL_SCH_MODE_0); break;
+        case 1: tilingKey = GET_TPL_TILING_KEY(CTCLOSSV2_TPL_SCH_MODE_1); break;
+        case 2: tilingKey = GET_TPL_TILING_KEY(CTCLOSSV2_TPL_SCH_MODE_2); break;
+        case 3: tilingKey = GET_TPL_TILING_KEY(CTCLOSSV2_TPL_SCH_MODE_3); break;
+        case 4: tilingKey = GET_TPL_TILING_KEY(CTCLOSSV2_TPL_SCH_MODE_4); break;
+        case 5: tilingKey = GET_TPL_TILING_KEY(CTCLOSSV2_TPL_SCH_MODE_5); break;
+        case 6: tilingKey = GET_TPL_TILING_KEY(CTCLOSSV2_TPL_SCH_MODE_6); break;
+        default: tilingKey = GET_TPL_TILING_KEY(CTCLOSSV2_TPL_SCH_MODE_7); break;
+    }
+    context->SetTilingKey(tilingKey);
+    OP_LOGI(
+        context,
+        "CtcLossV2 tiling: T=%ld N=%ld C=%ld U=%ld core=%ld targetsWidth=%ld key=%lu",
+        timeSteps, batchSize, symbolSet, alphaLen, usedCoreNum, targetsWidth, tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForCtcLossV2([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct CtcLossV2CompileInfo {};
+
+IMPL_OP_OPTILING(CtcLossV2)
+    .Tiling(CtcLossV2TilingFunc)
+    .TilingParse<CtcLossV2CompileInfo>(TilingParseForCtcLossV2);
+
+} // namespace optiling

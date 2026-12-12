@@ -1,0 +1,584 @@
+#ifndef CONFUSIONTRANSPOSED_H
+#define CONFUSIONTRANSPOSED_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "confusion_transpose_d_tiling_data.h"
+#include "confusion_transpose_d_tiling_key.h"
+
+namespace NsConfusionTransposeD {
+using namespace AscendC;
+
+// The operation is a pure permutation of bytes. Using uint8_t preserves all
+// supported dtypes, including 64-bit integers and bfloat16, without conversion.
+class ConfusionTransposeD {
+public:
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR y, const ConfusionTransposeDTilingData* td)
+    {
+        total_ = td->totalNum;
+        blockFactor_ = td->blockFactor;
+        ubFactor_ = td->ubFactor;
+        transposeUbFactor_ = td->transposeUbFactor;
+        elemBytes_ = td->elemBytes;
+        smallGatherOnly_ = total_ > 0 && total_ <= 8192 && (elemBytes_ == 2 || elemBytes_ == 4);
+        x_.SetGlobalBuffer((__gm__ uint8_t*)x, total_ * elemBytes_);
+        y_.SetGlobalBuffer((__gm__ uint8_t*)y, total_ * elemBytes_);
+        if (!smallGatherOnly_) {
+            x16_.SetGlobalBuffer((__gm__ uint16_t*)x, total_ * elemBytes_ / 2);
+            x32_.SetGlobalBuffer((__gm__ uint32_t*)x, total_ * elemBytes_ / 4);
+            x64_.SetGlobalBuffer((__gm__ uint64_t*)x, total_ * elemBytes_ / 8);
+        }
+        const bool transposeFirst = td->transposeFirst != 0;
+        rank_ = transposeFirst ? td->inputRank : td->shapeRank;
+        int64_t sourceDims[16] = {};
+        for (int i = 0; i < rank_; ++i) {
+            sourceDims[i] = transposeFirst ? td->inputDims[i] : td->reshapeDims[i];
+        }
+        int64_t sourceStrides[16] = {};
+        int64_t stride = 1;
+        for (int i = rank_ - 1; i >= 0; --i) {
+            sourceStrides[i] = stride;
+            stride *= sourceDims[i];
+        }
+        for (int i = 0; i < rank_; ++i) {
+            int axis = static_cast<int>(td->perm[i]);
+            mappedDims_[i] = sourceDims[axis];
+            mappedStrides_[i] = sourceStrides[axis];
+        }
+        // The output's final dimension is contiguous in the source exactly when
+        // its source stride is one. Larger tensors then use burst copies instead
+        // of scalar GM loads and UB stores.
+        contiguousRun_ = rank_ > 0 && mappedStrides_[rank_ - 1] == 1 ? mappedDims_[rank_ - 1] : 1;
+        if (rank_ >= 2 && !smallGatherOnly_) {
+            const int64_t rows = mappedDims_[rank_ - 2];
+            const int64_t cols = mappedDims_[rank_ - 1];
+            const int64_t gatherLimit = elemBytes_ == 4 && transposeUbFactor_ > 0
+                ? transposeUbFactor_ : ubFactor_ / (elemBytes_ == 8 ? 2 : 1);
+            const int64_t alignElems = 32 / elemBytes_;
+            int64_t tileRows = cols > 0 ? gatherLimit / cols : 0;
+            tileRows = (tileRows / alignElems) * alignElems;
+            bool outerAligned = true;
+            for (int i = 0; i < rank_ - 2; ++i) {
+                if ((mappedStrides_[i] * elemBytes_) % 32 != 0) outerAligned = false;
+            }
+            transposeTileEligible_ = rows > 0 && cols > 0 && tileRows >= alignElems && cols <= 4095 &&
+                mappedStrides_[rank_ - 2] == 1 && mappedStrides_[rank_ - 1] == rows &&
+                (rows * elemBytes_) % 32 == 0 && (cols * elemBytes_) % 32 == 0 && outerAligned;
+            if (transposeTileEligible_) transposeTileRows_ = tileRows;
+            if (transposeTileEligible_ && elemBytes_ == 4 && transposeUbFactor_ > 0 && total_ > 8192) {
+                const int64_t groupCount = total_ / (rows * cols);
+                const int64_t tileCount = groupCount * ((rows + tileRows - 1) / tileRows);
+                transposeDoubleBuffer_ = tileCount > GetBlockNum();
+                if (!transposeDoubleBuffer_) {
+                    int64_t regularRows = ubFactor_ / cols;
+                    regularRows = (regularRows / alignElems) * alignElems;
+                    if (regularRows > rows) regularRows = rows;
+                    transposeTileRows_ = regularRows;
+                }
+            }
+        }
+        if (smallGatherOnly_) {
+            smallRegionBytes_ = ((total_ * elemBytes_ + 31) / 32) * 32;
+            const int64_t offsetBytes = ((total_ * (int64_t)sizeof(uint32_t) + 31) / 32) * 32;
+            pipe_.InitBuffer(smallBuf_, 2 * smallRegionBytes_ + offsetBytes);
+            return;
+        }
+        int64_t queueFactor = transposeDoubleBuffer_ ? transposeUbFactor_ : ubFactor_;
+        // Small tensors never need the full UB tile; shrinking the queues cuts
+        // the per-launch InitBuffer/TPipe footprint of the tiny paths.
+        if (total_ > 0) {
+            const int64_t ubAlignElems = 32 / elemBytes_;
+            int64_t smallFactor = ((total_ + ubAlignElems - 1) / ubAlignElems) * ubAlignElems;
+            if (smallFactor < queueFactor) queueFactor = smallFactor;
+        }
+        pipe_.InitBuffer(inputQ_, transposeDoubleBuffer_ ? 2 : 1, queueFactor * elemBytes_);
+        pipe_.InitBuffer(q_, 1, queueFactor * elemBytes_);
+        pipe_.InitBuffer(indexBuf_, queueFactor * sizeof(uint32_t));
+    }
+
+    __aicore__ inline void Process()
+    {
+        if (total_ == 0) return;
+        if (smallGatherOnly_) {
+            ProcessSmallGather();
+            return;
+        }
+        if (transposeTileEligible_) {
+            ProcessTransposedInnerAxes();
+            return;
+        }
+        if (contiguousRun_ > 1 && contiguousRun_ <= ubFactor_) {
+            ProcessContiguousRuns();
+            return;
+        }
+        int64_t start = (int64_t)GetBlockIdx() * blockFactor_;
+        int64_t count = total_ - start;
+        if (count > blockFactor_) count = blockFactor_;
+        for (int64_t off = 0; off < count; off += ubFactor_) {
+            int64_t n = count - off;
+            if (n > ubFactor_) n = ubFactor_;
+            int64_t byteCount = n * elemBytes_;
+            int64_t dstByte = (start + off) * elemBytes_;
+            int64_t coord[16] = {};
+            int64_t src = 0;
+            InitOutputCursor(start + off, coord, src);
+            LocalTensor<uint8_t> buf = q_.AllocTensor<uint8_t>();
+            if (elemBytes_ == 1) {
+                for (int64_t i = 0; i < n; ++i) {
+                    buf.SetValue(i, x_.GetValue(src));
+                    AdvanceOutputCursor(coord, src);
+                }
+            } else if (elemBytes_ == 2) {
+                LocalTensor<uint16_t> out16 = buf.ReinterpretCast<uint16_t>();
+                for (int64_t i = 0; i < n; ++i) {
+                    out16.SetValue(i, x16_.GetValue(src));
+                    AdvanceOutputCursor(coord, src);
+                }
+            } else if (elemBytes_ == 4) {
+                LocalTensor<uint32_t> out32 = buf.ReinterpretCast<uint32_t>();
+                for (int64_t i = 0; i < n; ++i) {
+                    out32.SetValue(i, x32_.GetValue(src));
+                    AdvanceOutputCursor(coord, src);
+                }
+            } else {
+                LocalTensor<uint64_t> out64 = buf.ReinterpretCast<uint64_t>();
+                for (int64_t i = 0; i < n; ++i) {
+                    out64.SetValue(i, x64_.GetValue(src));
+                    AdvanceOutputCursor(coord, src);
+                }
+            }
+            q_.EnQue(buf);
+            buf = q_.DeQue<uint8_t>();
+            if ((byteCount & 31) == 0) {
+                DataCopy(y_[dstByte], buf, static_cast<uint32_t>(byteCount));
+            } else {
+                DataCopyExtParams p = {1, static_cast<uint32_t>(byteCount), 0, 0, 0};
+                DataCopyPad(y_[dstByte], buf, p);
+            }
+            q_.FreeTensor(buf);
+        }
+    }
+
+private:
+
+    __aicore__ inline void LoadTransposeTile(int64_t tileId, int64_t rows, int64_t cols,
+                                            int64_t tilesPerGroup, LocalTensor<uint8_t>& input)
+    {
+        const int64_t group = tileId / tilesPerGroup;
+        const int64_t tileInGroup = tileId - group * tilesPerGroup;
+        const int64_t rowStart = tileInGroup * transposeTileRows_;
+        int64_t tileRows = rows - rowStart;
+        if (tileRows > transposeTileRows_) tileRows = transposeTileRows_;
+        const int64_t sourceRowBytes = tileRows * elemBytes_;
+        int64_t groupCoord = group;
+        int64_t outerSource = 0;
+        for (int i = rank_ - 3; i >= 0; --i) {
+            int64_t c = groupCoord % mappedDims_[i];
+            groupCoord /= mappedDims_[i];
+            outerSource += c * mappedStrides_[i];
+        }
+        const int64_t sourceByte = (outerSource + rowStart) * elemBytes_;
+        const int64_t sourceGapBytes = (rows - tileRows) * elemBytes_;
+        if ((sourceGapBytes & 31) == 0 && sourceGapBytes / 32 <= UINT16_MAX) {
+            DataCopyParams p{static_cast<uint16_t>(cols), static_cast<uint16_t>(sourceRowBytes / 32),
+                             static_cast<uint16_t>(sourceGapBytes / 32), 0};
+            DataCopy(input, x_[sourceByte], p);
+        } else {
+            for (int64_t c = 0; c < cols; ++c) {
+                LocalTensor<uint8_t> dst = input[c * tileRows * elemBytes_];
+                DataCopy(dst, x_[sourceByte + c * rows * elemBytes_],
+                         static_cast<uint32_t>(sourceRowBytes));
+            }
+        }
+    }
+
+    __aicore__ inline void ProcessTransposedInnerAxes()
+    {
+        const int64_t rows = mappedDims_[rank_ - 2];
+        const int64_t cols = mappedDims_[rank_ - 1];
+        const int64_t groupSize = rows * cols;
+        const int64_t groupCount = total_ / groupSize;
+        const int64_t tilesPerGroup = (rows + transposeTileRows_ - 1) / transposeTileRows_;
+        const int64_t tileCount = groupCount * tilesPerGroup;
+        const int64_t block = GetBlockIdx();
+        const int64_t blockNum = GetBlockNum();
+        int64_t cachedTileRows = -1;
+        bool inputPrefetched = false;
+        LocalTensor<uint8_t> prefetchedInput;
+        for (int64_t tileId = block; tileId < tileCount; tileId += blockNum) {
+            const int64_t group = tileId / tilesPerGroup;
+            const int64_t tileInGroup = tileId - group * tilesPerGroup;
+            const int64_t rowStart = tileInGroup * transposeTileRows_;
+            int64_t tileRows = rows - rowStart;
+            if (tileRows > transposeTileRows_) tileRows = transposeTileRows_;
+            const int64_t tileElems = tileRows * cols;
+            LocalTensor<uint8_t> input;
+            if (inputPrefetched) {
+                input = inputQ_.DeQue<uint8_t>();
+                inputPrefetched = false;
+            } else {
+                input = inputQ_.AllocTensor<uint8_t>();
+                LoadTransposeTile(tileId, rows, cols, tilesPerGroup, input);
+                PipeBarrier<PIPE_MTE2>();
+                inputQ_.EnQue(input);
+                input = inputQ_.DeQue<uint8_t>();
+            }
+
+            const bool hasNextTile = transposeDoubleBuffer_ && tileId + blockNum < tileCount;
+            if (hasNextTile) {
+                prefetchedInput = inputQ_.AllocTensor<uint8_t>();
+                LoadTransposeTile(tileId + blockNum, rows, cols, tilesPerGroup, prefetchedInput);
+            }
+
+            LocalTensor<uint8_t> output = q_.AllocTensor<uint8_t>();
+            LocalTensor<uint32_t> offsets = indexBuf_.Get<uint32_t>();
+            uint32_t gatherCount = static_cast<uint32_t>(tileElems);
+            if (elemBytes_ == 8) gatherCount *= 2;
+            if (cachedTileRows != tileRows) {
+                if (elemBytes_ == 1) {
+                    const int64_t pairCols = cols / 2;
+                    for (int64_t c = 0; c < pairCols; ++c) {
+                        offsets.SetValue(c, static_cast<uint32_t>(2 * c * tileRows));
+                        offsets.SetValue(pairCols + c, static_cast<uint32_t>((2 * c + 1) * tileRows));
+                    }
+                } else if (elemBytes_ == 8) {
+                    for (int64_t r = 0; r < tileRows; ++r) {
+                        for (int64_t c = 0; c < cols; ++c) {
+                            const uint32_t srcByte = static_cast<uint32_t>((c * tileRows + r) * elemBytes_);
+                            const uint32_t dstIndex = static_cast<uint32_t>(r * cols + c);
+                            offsets.SetValue(dstIndex * 2, srcByte);
+                            offsets.SetValue(dstIndex * 2 + 1, srcByte + 4);
+                        }
+                    }
+                } else {
+                    LocalTensor<int32_t> baseOffsets = output.ReinterpretCast<int32_t>();
+                    Arange(baseOffsets, 0, static_cast<int32_t>(tileRows * elemBytes_), static_cast<int32_t>(cols));
+                    for (int64_t r = 0; r < tileRows; ++r) {
+                        LocalTensor<int32_t> rowOffsets = offsets[r * cols].ReinterpretCast<int32_t>();
+                        Adds(rowOffsets, baseOffsets, static_cast<int32_t>(r * elemBytes_),
+                             static_cast<int32_t>(cols));
+                    }
+                }
+                PipeBarrier<PIPE_V>();
+                cachedTileRows = tileRows;
+            }
+
+            if (elemBytes_ == 1) {
+                const int64_t pairCols = cols / 2;
+                LocalTensor<uint16_t> outputPairs = output.ReinterpretCast<uint16_t>();
+                LocalTensor<uint16_t> inputPairs = input.ReinterpretCast<uint16_t>();
+                LocalTensor<uint32_t> evenOffsets = offsets;
+                LocalTensor<uint32_t> oddOffsets = offsets[pairCols];
+                LocalTensor<uint16_t> scratch = indexBuf_.Get<uint16_t>()[cols * 2];
+                LocalTensor<uint16_t> evenValues = scratch;
+                LocalTensor<uint16_t> oddValues = scratch[pairCols];
+                LocalTensor<uint16_t> highValues = scratch[pairCols * 2];
+                LocalTensor<uint16_t> lowByteMask = scratch[pairCols * 3];
+                Duplicate(lowByteMask, static_cast<uint16_t>(0x00ff), static_cast<int32_t>(pairCols));
+                CopyRepeatParams copyParams{1, 1, 8, 8};
+                for (int64_t r = 0; r < tileRows; r += 2) {
+                    const uint32_t rowBase = static_cast<uint32_t>(r);
+                    Gather(evenValues, inputPairs, evenOffsets, rowBase, static_cast<uint32_t>(pairCols));
+                    Gather(oddValues, inputPairs, oddOffsets, rowBase, static_cast<uint32_t>(pairCols));
+                    LocalTensor<uint16_t> rowEven = outputPairs[r * pairCols];
+                    LocalTensor<uint16_t> rowOdd = outputPairs[(r + 1) * pairCols];
+                    Copy(rowOdd, evenValues, static_cast<uint64_t>(pairCols), 1, copyParams);
+                    ShiftRight(rowOdd, rowOdd, static_cast<uint16_t>(8), static_cast<int32_t>(pairCols));
+                    Copy(highValues, oddValues, static_cast<uint64_t>(pairCols), 1, copyParams);
+                    ShiftRight(highValues, highValues, static_cast<uint16_t>(8), static_cast<int32_t>(pairCols));
+                    ShiftLeft(highValues, highValues, static_cast<uint16_t>(8), static_cast<int32_t>(pairCols));
+                    Or(rowOdd, rowOdd, highValues, static_cast<int32_t>(pairCols));
+                    Copy(rowEven, evenValues, static_cast<uint64_t>(pairCols), 1, copyParams);
+                    And(rowEven, rowEven, lowByteMask, static_cast<int32_t>(pairCols));
+                    And(oddValues, oddValues, lowByteMask, static_cast<int32_t>(pairCols));
+                    ShiftLeft(oddValues, oddValues, static_cast<uint16_t>(8), static_cast<int32_t>(pairCols));
+                    Or(rowEven, rowEven, oddValues, static_cast<int32_t>(pairCols));
+                }
+            } else if (elemBytes_ == 2) {
+                Gather(output.ReinterpretCast<uint16_t>(), input.ReinterpretCast<uint16_t>(),
+                       offsets, 0, gatherCount);
+            } else {
+                Gather(output.ReinterpretCast<uint32_t>(), input.ReinterpretCast<uint32_t>(),
+                       offsets, 0, gatherCount);
+            }
+            PipeBarrier<PIPE_V>();
+            if (hasNextTile) {
+                // MTE2 loads the next tile while VEC gathers the current tile.
+                PipeBarrier<PIPE_MTE2>();
+                inputQ_.EnQue(prefetchedInput);
+                inputPrefetched = true;
+            }
+            q_.EnQue(output);
+            output = q_.DeQue<uint8_t>();
+            const int64_t outputStart = group * groupSize + rowStart * cols;
+            CopyUbToOutput(outputStart, tileElems, output);
+            PipeBarrier<PIPE_MTE3>();
+            q_.FreeTensor(output);
+            inputQ_.FreeTensor(input);
+        }
+    }
+
+    __aicore__ inline void ProcessContiguousRuns()
+    {
+        int64_t start = (int64_t)GetBlockIdx() * blockFactor_;
+        int64_t count = total_ - start;
+        if (count > blockFactor_) count = blockFactor_;
+        if (count <= 0) return;
+
+        for (int64_t off = 0; off < count; off += ubFactor_) {
+            int64_t n = count - off;
+            if (n > ubFactor_) n = ubFactor_;
+            int64_t coord[16] = {};
+            int64_t src = 0;
+            InitOutputCursor(start + off, coord, src);
+            LocalTensor<uint8_t> buf = inputQ_.AllocTensor<uint8_t>();
+            int64_t filled = 0;
+            while (filled < n) {
+                // A worker may start in the middle of an output row. Only the
+                // suffix of this row is contiguous in the source tensor.
+                int64_t run = mappedDims_[rank_ - 1] - coord[rank_ - 1];
+                if (run > n - filled) run = n - filled;
+                int64_t srcByte = src * elemBytes_;
+                uint32_t bytes = static_cast<uint32_t>(run * elemBytes_);
+                int64_t dstByte = filled * elemBytes_;
+                bool copiedRows = false;
+                if (rank_ > 1 && coord[rank_ - 1] == 0 && run == mappedDims_[rank_ - 1] &&
+                    (n - filled) >= run && (bytes & 31) == 0 && (srcByte & 31) == 0 && (dstByte & 31) == 0) {
+                    // Gather consecutive output rows with one strided GM burst.
+                    // Their GM addresses may be far apart, while UB rows remain packed.
+                    int64_t rows = (n - filled) / run;
+                    int64_t rowsLeft = mappedDims_[rank_ - 2] - coord[rank_ - 2];
+                    if (rows > rowsLeft) rows = rowsLeft;
+                    if (rows > 4095) rows = 4095;
+                    int64_t rowStride = mappedStrides_[rank_ - 2];
+                    int64_t gapBytes = (rowStride - run) * elemBytes_;
+                    if (rows > 1 && gapBytes >= 0 && (gapBytes & 31) == 0 && gapBytes / 32 <= UINT16_MAX &&
+                        bytes / 32 <= UINT16_MAX) {
+                        LocalTensor<uint8_t> dst = buf[dstByte];
+                        DataCopyParams p{static_cast<uint16_t>(rows), static_cast<uint16_t>(bytes / 32),
+                                         static_cast<uint16_t>(gapBytes / 32), 0};
+                        DataCopy(dst, x_[srcByte], p);
+                        for (int64_t r = 0; r < rows; ++r) AdvanceContiguousRun(coord, src, run);
+                        filled += rows * run;
+                        copiedRows = true;
+                    }
+                }
+                if (copiedRows) continue;
+                if ((bytes & 31) == 0 && (srcByte & 31) == 0 && (dstByte & 31) == 0) {
+                    LocalTensor<uint8_t> dst = buf[dstByte];
+                    DataCopy(dst, x_[srcByte], bytes);
+                } else {
+                    // DataCopyPad rounds short/unaligned bursts to its transfer
+                    // granularity. Such bursts can overlap the next segment in
+                    // UB, so copy only those boundary elements scalarly.
+                    for (int64_t i = 0; i < run; ++i) {
+                        CopyScalarToUb(buf, filled + i, src);
+                        AdvanceOutputCursor(coord, src);
+                    }
+                    filled += run;
+                    continue;
+                }
+                AdvanceContiguousRun(coord, src, run);
+                filled += run;
+            }
+            // Multiple GM-to-UB bursts fill this tile. Make them visible before
+            // the UB-to-GM store reads the same local buffer.
+            PipeBarrier<PIPE_MTE2>();
+            inputQ_.EnQue(buf);
+            buf = inputQ_.DeQue<uint8_t>();
+            LocalTensor<uint8_t> out = q_.AllocTensor<uint8_t>();
+            // CANN 9.1 exposes the five-argument vector Copy API on 910B.
+            // Copy full 256-byte vectors and mask only the final partial vector.
+            const uint32_t totalBytes = static_cast<uint32_t>(n * elemBytes_);
+            const uint32_t totalWords = totalBytes / sizeof(uint32_t);
+            LocalTensor<uint32_t> outWords = out.ReinterpretCast<uint32_t>();
+            LocalTensor<uint32_t> inWords = buf.ReinterpretCast<uint32_t>();
+            CopyRepeatParams copyParams{1, 1, 8, 8};
+            uint32_t copiedWords = 0;
+            uint32_t fullRepeats = totalWords / 64;
+            while (fullRepeats > 0) {
+                uint8_t repeats = static_cast<uint8_t>(fullRepeats > 255 ? 255 : fullRepeats);
+                Copy(outWords[copiedWords], inWords[copiedWords], uint64_t(64), repeats, copyParams);
+                uint32_t copied = static_cast<uint32_t>(repeats) * 64;
+                copiedWords += copied;
+                fullRepeats -= repeats;
+            }
+            if (copiedWords < totalWords) {
+                Copy(outWords[copiedWords], inWords[copiedWords], uint64_t(totalWords - copiedWords), 1, copyParams);
+            }
+            uint32_t copiedBytes = totalWords * sizeof(uint32_t);
+            if (copiedBytes < totalBytes) {
+                // Vector Copy requires a 32-byte-aligned UB base address.
+                // Round the base down to a 32-byte word boundary and copy the
+                // final partial 32-bit lane from there; the GM store stays exact.
+                const uint32_t alignedBase = totalWords & ~7U;
+                const uint32_t tailWords = totalWords - alignedBase + 1U;
+                Copy(outWords[alignedBase], inWords[alignedBase], uint64_t(tailWords), 1, copyParams);
+            }
+            PipeBarrier<PIPE_V>();
+            q_.EnQue(out);
+            out = q_.DeQue<uint8_t>();
+            CopyUbToOutput(start + off, n, out);
+            PipeBarrier<PIPE_MTE3>();
+            q_.FreeTensor(out);
+            inputQ_.FreeTensor(buf);
+        }
+    }
+
+    __aicore__ inline void CopyScalarToUb(LocalTensor<uint8_t>& buf, int64_t index, int64_t src)
+    {
+        if (elemBytes_ == 1) buf.SetValue(index, x_.GetValue(src));
+        else if (elemBytes_ == 2) buf.ReinterpretCast<uint16_t>().SetValue(index, x16_.GetValue(src));
+        else if (elemBytes_ == 4) buf.ReinterpretCast<uint32_t>().SetValue(index, x32_.GetValue(src));
+        else buf.ReinterpretCast<uint64_t>().SetValue(index, x64_.GetValue(src));
+    }
+
+    __aicore__ inline void CopyUbToOutput(int64_t startElem, int64_t elems, LocalTensor<uint8_t>& buf)
+    {
+        int64_t bytes = elems * elemBytes_;
+        int64_t offset = startElem * elemBytes_;
+        if ((bytes & 31) == 0) DataCopy(y_[offset], buf, static_cast<uint32_t>(bytes));
+        else {
+            DataCopyExtParams p = {1, static_cast<uint32_t>(bytes), 0, 0, 0};
+            DataCopyPad(y_[offset], buf, p);
+        }
+    }
+
+    __aicore__ inline void ProcessSmallGather()
+    {
+        int64_t start = (int64_t)GetBlockIdx() * blockFactor_;
+        int64_t count = total_ - start;
+        if (count > blockFactor_) count = blockFactor_;
+        if (count <= 0) return;
+
+        LocalTensor<uint8_t> workspace = smallBuf_.Get<uint8_t>();
+        LocalTensor<uint8_t> input = workspace;
+        LocalTensor<uint8_t> output = workspace[smallRegionBytes_];
+        LocalTensor<uint32_t> offsets = workspace[2 * smallRegionBytes_].ReinterpretCast<uint32_t>();
+        int64_t inputBytes = total_ * elemBytes_;
+        {
+            // One multi-byte burst descriptor is cheaper than a 32-byte-block
+            // DataCopy for tiny tensors, even when the length is aligned.
+            DataCopyExtParams p = {1, static_cast<uint32_t>(inputBytes), 0, 0, 0};
+            DataCopyPadExtParams<uint8_t> pad = {false, 0, 0, 0};
+            DataCopyPad(input, x_, p, pad);
+        }
+        int64_t coord[16] = {};
+        int64_t src = 0;
+        InitOutputCursor(start, coord, src);
+        if (contiguousRun_ > 1) {
+            // The output's last dimension is a contiguous source run. Walk the
+            // run starts (one rank update per run) and fill the run's offsets
+            // with a simple arithmetic sequence instead of advancing the full
+            // rank cursor for every element.
+            int64_t inRow = start % contiguousRun_;
+            int64_t filled = 0;
+            while (filled < count) {
+                int64_t len = contiguousRun_ - inRow;
+                if (len > count - filled) len = count - filled;
+                uint32_t off = static_cast<uint32_t>(src * elemBytes_);
+                int64_t idx = filled;
+                for (int64_t d = 0; d < len; ++d) {
+                    offsets.SetValue(idx++, off);
+                    off += static_cast<uint32_t>(elemBytes_);
+                }
+                filled += len;
+                AdvanceContiguousRun(coord, src, len);
+                inRow = 0;
+            }
+        } else {
+            for (int64_t i = 0; i < count; ++i) {
+                offsets.SetValue(i, static_cast<uint32_t>(src * elemBytes_));
+                AdvanceOutputCursor(coord, src);
+            }
+        }
+        // MTE2 (input DMA) and S (offset stores) must be visible to the V
+        // pipe before Gather reads them.
+        event_t evtMte2V = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+        event_t evtSV = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::S_V));
+        SetFlag<HardEvent::MTE2_V>(evtMte2V);
+        SetFlag<HardEvent::S_V>(evtSV);
+        WaitFlag<HardEvent::MTE2_V>(evtMte2V);
+        WaitFlag<HardEvent::S_V>(evtSV);
+
+        if (elemBytes_ == 2) {
+            Gather(output.ReinterpretCast<uint16_t>(), input.ReinterpretCast<uint16_t>(),
+                   offsets, 0, static_cast<uint32_t>(count));
+        } else {
+            Gather(output.ReinterpretCast<uint32_t>(), input.ReinterpretCast<uint32_t>(),
+                   offsets, 0, static_cast<uint32_t>(count));
+        }
+        event_t evtVToMte3 = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE3));
+        SetFlag<HardEvent::V_MTE3>(evtVToMte3);
+        WaitFlag<HardEvent::V_MTE3>(evtVToMte3);
+        int64_t outputBytes = count * elemBytes_;
+        int64_t outputOffset = start * elemBytes_;
+        {
+            DataCopyExtParams p = {1, static_cast<uint32_t>(outputBytes), 0, 0, 0};
+            DataCopyPad(y_[outputOffset], output, p);
+        }
+    }
+
+    __aicore__ inline void InitOutputCursor(int64_t outLinear, int64_t* coord, int64_t& src)
+    {
+        int64_t t = outLinear;
+        src = 0;
+        for (int i = rank_ - 1; i >= 0; --i) {
+            coord[i] = t % mappedDims_[i];
+            t /= mappedDims_[i];
+            src += coord[i] * mappedStrides_[i];
+        }
+    }
+
+    __aicore__ inline void AdvanceOutputCursor(int64_t* coord, int64_t& src)
+    {
+        for (int i = rank_ - 1; i >= 0; --i) {
+            ++coord[i];
+            if (coord[i] < mappedDims_[i]) {
+                src += mappedStrides_[i];
+                return;
+            }
+            coord[i] = 0;
+            src -= (mappedDims_[i] - 1) * mappedStrides_[i];
+        }
+    }
+
+    // Skip a whole contiguous output run in O(rank) instead of advancing one
+    // output element at a time. This keeps cursor arithmetic out of the hot
+    // per-element loop on large row-contiguous permutations.
+    __aicore__ inline void AdvanceContiguousRun(int64_t* coord, int64_t& src, int64_t run)
+    {
+        int last = rank_ - 1;
+        coord[last] += run;
+        src += run;
+        if (coord[last] < mappedDims_[last]) return;
+        coord[last] = 0;
+        src -= mappedDims_[last] * mappedStrides_[last];
+        for (int i = last - 1; i >= 0; --i) {
+            ++coord[i];
+            src += mappedStrides_[i];
+            if (coord[i] < mappedDims_[i]) return;
+            coord[i] = 0;
+            src -= mappedDims_[i] * mappedStrides_[i];
+        }
+    }
+
+    TPipe pipe_;
+    TQue<QuePosition::VECIN, 2> inputQ_;
+    TQue<QuePosition::VECOUT, 1> q_;
+    TBuf<QuePosition::VECCALC> indexBuf_;
+    // Dedicated lean scratch for the tiny 2/4-byte gather path: one allocation
+    // holds input, output and offsets, avoiding TQue setup/events per launch.
+    TBuf<QuePosition::VECCALC> smallBuf_;
+    GlobalTensor<uint8_t> x_, y_;
+    GlobalTensor<uint16_t> x16_;
+    GlobalTensor<uint32_t> x32_;
+    GlobalTensor<uint64_t> x64_;
+    int64_t total_ = 0, blockFactor_ = 0, ubFactor_ = 0, transposeUbFactor_ = 0;
+    int64_t rank_ = 0, elemBytes_ = 1, contiguousRun_ = 1, transposeTileRows_ = 0;
+    int64_t smallRegionBytes_ = 0;
+    bool transposeTileEligible_ = false, transposeDoubleBuffer_ = false, smallGatherOnly_ = false;
+    int64_t mappedDims_[16] = {}, mappedStrides_[16] = {};
+};
+}
+#endif

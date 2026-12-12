@@ -1,0 +1,108 @@
+/*!
+ * \file pad_v3_grad_tiling_data.h
+ * \brief PadV3Grad tiling data
+ */
+
+#ifndef _PADV3GRAD_TILING_DATA_H_
+#define _PADV3GRAD_TILING_DATA_H_
+
+#include <cstdint>
+#include <cstddef>
+
+constexpr uint32_t PAD_V3_GRAD_MAX_DIMS = 8;
+
+// ---- single-shot path (tiny tensors): host/kernel contract -----------------
+// The host tiling function decides eligibility and encodes it in the TILING
+// KEY (schMode 0 = general path, schMode 1 = single-shot); the kernel selects
+// the body with `if constexpr`.  There is no runtime flag: `reserved` is kept
+// only as an ABI/debug slot (same struct size, 560B) and is NOT read by any
+// kernel.  The single-shot body reads the few scalars it needs straight out of
+// the GM tiling buffer instead of materialising the whole 560B struct, then
+// runs a straight-line body with constexpr-relative UB addresses and no TPipe.
+constexpr uint32_t PAD_V3_GRAD_SS_MAGIC = 0xA5u;      // debug marker in `reserved` (never read)
+constexpr uint32_t PAD_V3_GRAD_SS_MAX_TOTAL = 49152;  // output elements: host-side cap only
+// (the UB budget is the real limit; above 49152 the fp32 budget rejects every shape first)
+constexpr uint32_t PAD_V3_GRAD_SS_MAX_ROWS = 32;     // output rows per core
+constexpr uint32_t PAD_V3_GRAD_SS_MAX_PADW = 64;     // last-dim pad sum (l+r)
+constexpr uint32_t PAD_V3_GRAD_SS_MAX_DIMS = PAD_V3_GRAD_MAX_DIMS;  // rank ceiling of the path
+// worst-case outer preimages * rows per core: one full-row Gather each
+constexpr uint32_t PAD_V3_GRAD_SS_MAX_COMBOS_ROWS = 128;
+// per-row scalar tap pairs (rows per core * last-dim pad sum): the single-shot body
+// folds last-dim taps with a scalar loop, one pair per tap, so this is the quantity
+// that decides whether it beats the packed-tile general path
+constexpr uint32_t PAD_V3_GRAD_SS_MAX_SCALAR_TAPS = 96;
+// tap-vector staging rows (r6 key 4, from r4p2; r11 merge): the edge
+// broadcast-row body folds every last-dim edge tap with vector ops (one
+// tapIdx/tapF table row per virtual broadcast row) instead of the scalar
+// pass-1 loop.  Row-count bound holds for EVERY l/r split of the
+// shape-visible W pad total under this cap: edge rows = lW+rW = tot <= 16.
+constexpr uint32_t PAD_V3_GRAD_SS_TAPVEC_MAX_VIRT = 16;
+
+// mode
+constexpr uint32_t PAD_V3_GRAD_MODE_CONSTANT = 0;
+constexpr uint32_t PAD_V3_GRAD_MODE_EDGE = 1;
+constexpr uint32_t PAD_V3_GRAD_MODE_REFLECT = 2;
+constexpr uint32_t PAD_V3_GRAD_MODE_SYMMETRIC = 3;
+constexpr uint32_t PAD_V3_GRAD_MODE_CIRCULAR = 4;
+
+struct PadV3GradTilingData {
+    // ---- bytes 0..63: single-shot hot line 0 (scalars) -----------------------
+    // The SS kernel raw-reads offsets 0/8/16/24/48 from GM before its input DMA
+    // (dimNum/mode/padsOnDevice/paddingsDtype/outRowNum/rowsPerCore/inTotal), so
+    // these fields MUST stay inside one 64B line -- locked by static_asserts.
+    uint32_t dimNum = 0;
+    uint32_t mode = PAD_V3_GRAD_MODE_REFLECT;
+    uint32_t padsOnDevice = 0;    // 1: paddings 在 device 侧，tiling 读不到 host 值
+    uint32_t paddingsDtype = 0;   // 0: int32, 1: int64
+    uint64_t outRowNum = 0;       // outShape[0..dimNum-2] 的乘积
+    uint64_t rowsPerCore = 0;     // 每个核处理的行数
+    uint64_t outW = 0;            // 最后一维输出长度
+    uint64_t outTotal = 0;        // 输出元素总数
+    uint64_t inTotal = 0;         // 输入元素总数 = prod(inShape)：host 预计算，SS 据此
+                                  // 立即发射输入 DMA，无需先读 pads（pads 与 DMA 重叠）
+    uint64_t maxSeg = 0;          // 左右 pad 段最大长度（gather 用，general 路径专用）
+    // ---- bytes 64..127: single-shot hot line 1 (dims as u32) ----------------
+    uint32_t ssOutDim[PAD_V3_GRAD_MAX_DIMS] = {0};
+    uint32_t ssInDim[PAD_V3_GRAD_MAX_DIMS] = {0};
+    // ---- bytes 128..191: single-shot hot line 2 (host-known pads, i32) ------
+    // valid only when padsOnDevice == 0（GE/host-pads 模式；aclnn 恒为 device）
+    int32_t ssLeftPad[PAD_V3_GRAD_MAX_DIMS] = {0};
+    int32_t ssRightPad[PAD_V3_GRAD_MAX_DIMS] = {0};
+    // ---- general-path fields below: the framework materialises the whole ----
+    //      struct for key 0, so field order here is free (name access only).
+    uint64_t inW = 0;             // 最后一维输入长度
+    uint64_t tileH = 0;           // 多行 tile 高度（0 表示不启用）
+    uint64_t planeOut = 0;        // outShape[-2]
+    uint64_t planeIn = 0;         // inShape[-2]
+    uint64_t interiorStart = 0;
+    uint64_t interiorEnd = 0;
+    uint64_t vecTaps = 0;
+    uint64_t tilePacked = 0;      // 1: 紧凑 tile 路径（单次整 tile gather + 单次 store）
+    uint64_t useGeneric = 0;      // 1: 通用逐元素路径（大 pad / UB 不足）
+    uint64_t reserved = 0;        // ABI/debug slot only -- NOT read by the kernel (key dispatch)
+    uint64_t paddingsContig = 1;  // paddings_contiguous attr
+    uint64_t genRow = 0;          // 1: generic 走 UB 行式累积 + DMA 写回
+    uint64_t smallMode = 0;       // 1: 小 shape 精简 Init（逐行路径，不建 tile / tap 索引表）
+    uint64_t tapWinA = 0;         // 左/头 pad 折叠窗口在输入行内的 8 对齐起点
+    uint64_t tapWinB = 0;         // 右/尾 pad 折叠窗口在输入行内的 8 对齐起点
+    uint64_t inShape[PAD_V3_GRAD_MAX_DIMS] = {0};
+    uint64_t outShape[PAD_V3_GRAD_MAX_DIMS] = {0};
+    uint64_t inStride[PAD_V3_GRAD_MAX_DIMS] = {0};
+    uint64_t outStride[PAD_V3_GRAD_MAX_DIMS] = {0};
+    int64_t leftPad[PAD_V3_GRAD_MAX_DIMS] = {0};
+    int64_t rightPad[PAD_V3_GRAD_MAX_DIMS] = {0};
+};
+
+// SS raw-GM-offset contract (RunSingleShot reads these offsets directly).
+static_assert(offsetof(PadV3GradTilingData, outRowNum) == 16, "SS hot line 0 layout");
+static_assert(offsetof(PadV3GradTilingData, rowsPerCore) == 24, "SS hot line 0 layout");
+static_assert(offsetof(PadV3GradTilingData, outTotal) == 40, "SS hot line 0 layout");
+static_assert(offsetof(PadV3GradTilingData, inTotal) == 48, "SS hot line 0 layout");
+static_assert(offsetof(PadV3GradTilingData, ssOutDim) == 64, "SS hot line 1 layout");
+static_assert(offsetof(PadV3GradTilingData, ssInDim) == 96, "SS hot line 1 layout");
+static_assert(offsetof(PadV3GradTilingData, ssLeftPad) == 128, "SS hot line 2 layout");
+static_assert(offsetof(PadV3GradTilingData, ssRightPad) == 160, "SS hot line 2 layout");
+// the 192B SS header must not straddle a 64B boundary mid-field: lines are
+// 0/64/128 aligned by construction; ssRightPad ends the header at byte 192.
+static_assert(offsetof(PadV3GradTilingData, inW) == 192, "SS header ends at 192B");
+#endif

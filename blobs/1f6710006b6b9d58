@@ -1,0 +1,33 @@
+/*!
+ * \file strided_slice_grad_tiling_key.h
+ * \brief tiling template argument declaration
+ *
+ * schMode encodes the element width of dy/y (the op is a pure byte copy):
+ *   MODE_0 = 2 bytes (fp16 / bf16 / int16 / uint16)
+ *   MODE_1 = 4 bytes (fp32 / int32 / uint32)
+ *   MODE_2 = 1 byte  (int8 / uint8)
+ *   MODE_3 = 8 bytes (int64 / uint64)
+ */
+
+#ifndef __STRIDEDSLICEGRAD_TILING_KEY_H__
+#define __STRIDEDSLICEGRAD_TILING_KEY_H__
+
+#include "ascendc/host_api/tiling/template_argument.h"
+
+#define STRIDEDSLICEGRAD_TPL_SCH_MODE_0 0
+#define STRIDEDSLICEGRAD_TPL_SCH_MODE_1 1
+#define STRIDEDSLICEGRAD_TPL_SCH_MODE_2 2
+#define STRIDEDSLICEGRAD_TPL_SCH_MODE_3 3
+
+ASCENDC_TPL_ARGS_DECL(
+    StridedSliceGrad,
+    ASCENDC_TPL_UINT_DECL(schMode, 2, ASCENDC_TPL_UI_LIST,
+                          STRIDEDSLICEGRAD_TPL_SCH_MODE_0, STRIDEDSLICEGRAD_TPL_SCH_MODE_1,
+                          STRIDEDSLICEGRAD_TPL_SCH_MODE_2, STRIDEDSLICEGRAD_TPL_SCH_MODE_3));
+
+ASCENDC_TPL_SEL(ASCENDC_TPL_ARGS_SEL(
+    ASCENDC_TPL_UINT_SEL(schMode, ASCENDC_TPL_UI_LIST,
+                         STRIDEDSLICEGRAD_TPL_SCH_MODE_0, STRIDEDSLICEGRAD_TPL_SCH_MODE_1,
+                         STRIDEDSLICEGRAD_TPL_SCH_MODE_2, STRIDEDSLICEGRAD_TPL_SCH_MODE_3)));
+
+#endif

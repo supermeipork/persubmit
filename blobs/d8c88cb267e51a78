@@ -1,0 +1,134 @@
+/*!
+ * \file confusion_transpose_d_tiling.cpp
+ * \brief ConfusionTransposeD 算子 Tiling 实现
+ */
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/confusion_transpose_d_tiling_data.h"
+#include "../op_kernel/confusion_transpose_d_tiling_key.h"
+
+namespace optiling {
+
+using Ops::Base::CeilDiv;
+using Ops::Base::CeilAlign;
+using Ops::Base::FloorDiv;
+using Ops::Base::FloorAlign;
+using Ops::Base::GetUbBlockSize;
+
+constexpr uint32_t WS_SYS_SIZE = 0U;
+constexpr int64_t TYPE_SIZE = 4;
+constexpr int64_t MIN_SPLIT_THRESHOLD = 1024;
+
+static const gert::Shape g_vec_1_shape = {1};
+
+static inline const gert::Shape EnsureNotScalar(const gert::Shape& in_shape) {
+    if (in_shape.GetDimNum() == 0) {
+        return g_vec_1_shape;
+    }
+    return in_shape;
+}
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    currentWorkspace[0] = WS_SYS_SIZE;
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus CjDump(gert::TilingContext* context)
+{
+    auto s = context->GetInputShape(0);
+    auto d = context->GetInputDesc(0);
+    int64_t r = s ? static_cast<int64_t>(s->GetStorageShape().GetDimNum()) : -1;
+    int64_t v0 = (s && r > 0) ? s->GetStorageShape().GetDim(0) : -1;
+    int64_t v1 = (s && r > 1) ? s->GetStorageShape().GetDim(1) : -1;
+    int64_t v2 = (s && r > 2) ? s->GetStorageShape().GetDim(2) : -1;
+    int64_t v3 = (s && r > 3) ? s->GetStorageShape().GetDim(3) : -1;
+    int64_t v4 = (s && r > 4) ? s->GetStorageShape().GetDim(4) : -1;
+    int dt = d ? static_cast<int>(d->GetDataType()) : -1;
+    auto attrs = context->GetAttrs();
+    const auto* perm = attrs ? attrs->GetListInt(0) : nullptr;
+    const auto* shp  = attrs ? attrs->GetListInt(1) : nullptr;
+    const auto* tr   = attrs ? attrs->GetBool(2) : nullptr;
+    int64_t p0 = (perm && perm->GetSize() > 0) ? perm->GetData()[0] : -1;
+    int64_t p1 = (perm && perm->GetSize() > 1) ? perm->GetData()[1] : -1;
+    int64_t p2 = (perm && perm->GetSize() > 2) ? perm->GetData()[2] : -1;
+    int64_t p3 = (perm && perm->GetSize() > 3) ? perm->GetData()[3] : -1;
+    int64_t s0 = (shp && shp->GetSize() > 0) ? shp->GetData()[0] : -1;
+    int64_t s1 = (shp && shp->GetSize() > 1) ? shp->GetData()[1] : -1;
+    int64_t s2 = (shp && shp->GetSize() > 2) ? shp->GetData()[2] : -1;
+    int64_t s3 = (shp && shp->GetSize() > 3) ? shp->GetData()[3] : -1;
+    OP_LOGE(context, "CJ1 r=%lld d=%lld a=%lld,%lld,%lld,%lld,%lld", (long long)r, (long long)dt,
+            (long long)v0, (long long)v1, (long long)v2, (long long)v3, (long long)v4);
+    OP_LOGE(context, "CJ2 p=%lld,%lld,%lld,%lld s=%lld,%lld,%lld,%lld t=%lld",
+            (long long)p0, (long long)p1, (long long)p2, (long long)p3,
+            (long long)s0, (long long)s1, (long long)s2, (long long)s3,
+            (long long)(tr ? (*tr ? 1 : 0) : -1));
+    return ge::GRAPH_FAILED;
+}
+
+static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* context)
+{
+    CjDump(context);
+    return ge::GRAPH_FAILED;
+    // TODO: 实现 Tiling 逻辑
+    uint64_t ubSize;
+    int64_t coreNum;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+
+    OP_CHECK_IF(
+        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    ConfusionTransposeDTilingData* tiling = context->GetTilingData<ConfusionTransposeDTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+
+    // TODO: 设置 tiling 数据
+    tiling->totalNum = 0;
+    tiling->blockFactor = 1;
+    tiling->ubFactor = 0;
+
+    context->SetBlockDim(1);
+
+    // 根据输入 dtype 选择 tilingKey
+    uint64_t tilingKey;
+    auto inputDesc = context->GetInputDesc(0);
+    if (inputDesc != nullptr && (inputDesc->GetDataType() == ge::DT_FLOAT16 || inputDesc->GetDataType() == ge::DT_BF16)) {
+        tilingKey = GET_TPL_TILING_KEY(CONFUSIONTRANSPOSED_TPL_SCH_MODE_0);
+    } else {
+        tilingKey = GET_TPL_TILING_KEY(CONFUSIONTRANSPOSED_TPL_SCH_MODE_1);
+    }
+    context->SetTilingKey(tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForConfusionTransposeD([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct ConfusionTransposeDCompileInfo {};
+
+IMPL_OP_OPTILING(ConfusionTransposeD).Tiling(ConfusionTransposeDTilingFunc).TilingParse<ConfusionTransposeDCompileInfo>(TilingParseForConfusionTransposeD);
+
+} // namespace optiling

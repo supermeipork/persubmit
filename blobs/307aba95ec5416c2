@@ -1,0 +1,32 @@
+/*!
+ * \file layer_norm_v3_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _LAYERNORMV3_TILING_DATA_H_
+#define _LAYERNORMV3_TILING_DATA_H_
+
+struct LayerNormV3TilingData {
+    int64_t totalRows = 0;      // M: number of normalized rows
+    int64_t normNum = 0;        // N: normalized length per row
+    int64_t paramNum = 0;       // P: number of gamma/beta elements
+    int64_t rowsPerCore = 0;    // base rows per core
+    int64_t rowsRemainder = 0;  // first rowsRemainder cores take one extra row
+    int64_t tileElems = 0;      // elements per UB tile
+    int64_t tileNum = 0;        // ceil(N / tileElems)
+    int64_t paramMode = 0;      // 0: P==N, 1: prefix group (b < a), 2: suffix broadcast (b > a)
+    int64_t paramCache = 0;     // 1: gamma/beta fully cached in UB (mode 2, P <= tile)
+    int64_t dtypeKind = 1;      // 0: float16, 1: float32, 2: bfloat16
+    int64_t paramDtypeKind = 0; // 0: gamma/beta same as x, 1: gamma/beta float32
+    int64_t statDtypeKind = 0;  // 0: mean/rstd same as x, 1: mean/rstd float32
+    int64_t batchRows = 0;      // >0: small-N multi-row path, rows per batch
+    int64_t usedCoreNum = 0;
+    float epsilon = 1e-5f;
+    float invNormNum = 0.0f;
+    // Row-block path (appended; 0 keeps the frozen per-row path byte-identical).
+    int64_t blockPath = 0;      // 1: small-N M-heavy row-block streaming path
+    int64_t blockRows = 0;      // rows moved by one block DMA
+    int64_t blockPad = 0;       // elements per 256B UB row repeat
+    int64_t blockStride = 0;    // UB row gap between two 32B blocks
+};
+#endif

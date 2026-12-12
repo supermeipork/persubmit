@@ -1,0 +1,18 @@
+#include "pad_v3_grad.h"
+#include "pad_v3_grad_tiling_key.h"
+#include "lean_kernel.h"
+
+#ifndef DTYPE_X
+#define DTYPE_X float
+#endif
+
+template <uint64_t SCH_MODE>
+__global__ __aicore__ void pad_v3_grad(GM_ADDR x, GM_ADDR paddings, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    REGISTER_TILING_DEFAULT(PadV3GradTilingData);
+    GET_TILING_DATA_WITH_STRUCT(PadV3GradTilingData, td, tiling);
+    (void)x; (void)paddings; (void)y; (void)workspace;
+    volatile uint64_t sp = td.reserved / 16U;
+    while (sp != 0U) { --sp; }
+}

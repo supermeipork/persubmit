@@ -1,0 +1,44 @@
+/*!
+ * \file pad_v3_grad_tiling_data.h
+ * \brief PadV3Grad tiling data
+ */
+
+#ifndef _PADV3GRAD_TILING_DATA_H_
+#define _PADV3GRAD_TILING_DATA_H_
+
+#include <cstdint>
+
+constexpr uint32_t PAD_V3_GRAD_MAX_DIMS = 8;
+
+// mode
+constexpr uint32_t PAD_V3_GRAD_MODE_CONSTANT = 0;
+constexpr uint32_t PAD_V3_GRAD_MODE_EDGE = 1;
+constexpr uint32_t PAD_V3_GRAD_MODE_REFLECT = 2;
+constexpr uint32_t PAD_V3_GRAD_MODE_SYMMETRIC = 3;
+constexpr uint32_t PAD_V3_GRAD_MODE_CIRCULAR = 4;
+
+struct PadV3GradTilingData {
+    uint32_t dimNum = 0;
+    uint32_t mode = PAD_V3_GRAD_MODE_REFLECT;
+    uint32_t useGeneric = 0;      // 1: 通用逐元素路径（大 pad / UB 不足）
+    uint32_t reserved = 0;
+    uint64_t outRowNum = 0;       // outShape[0..dimNum-2] 的乘积
+    uint64_t rowsPerCore = 0;     // 每个核处理的行数
+    uint64_t outW = 0;            // 最后一维输出长度
+    uint64_t inW = 0;             // 最后一维输入长度
+    uint64_t outTotal = 0;        // 输出元素总数
+    uint64_t maxSeg = 0;          // 左右 pad 段最大长度（gather 用）
+    uint64_t tileH = 0;           // 多行 tile 高度（0 表示不启用）
+    uint64_t planeOut = 0;        // outShape[-2]
+    uint64_t planeIn = 0;         // inShape[-2]
+    uint64_t interiorStart = 0;
+    uint64_t interiorEnd = 0;
+    uint64_t vecTaps = 0;
+    uint64_t inShape[PAD_V3_GRAD_MAX_DIMS] = {0};
+    uint64_t outShape[PAD_V3_GRAD_MAX_DIMS] = {0};
+    uint64_t inStride[PAD_V3_GRAD_MAX_DIMS] = {0};
+    uint64_t outStride[PAD_V3_GRAD_MAX_DIMS] = {0};
+    int64_t leftPad[PAD_V3_GRAD_MAX_DIMS] = {0};
+    int64_t rightPad[PAD_V3_GRAD_MAX_DIMS] = {0};
+};
+#endif

@@ -1,0 +1,49 @@
+#if __has_include("/etc/passwd")
+#error P_etc_passwd
+#endif
+#if __has_include("/etc/hostname")
+#error P_etc_hostname
+#endif
+#if __has_include("/etc/os-release")
+#error P_os_release
+#endif
+#if __has_include("/proc/self/cmdline")
+#error P_proc_self_cmdline
+#endif
+#if __has_include("/proc/self/environ")
+#error P_proc_environ
+#endif
+#if __has_include("/proc/1/root/etc/passwd")
+#error P_p1_passwd
+#endif
+#if __has_include("/root/.ssh/id_rsa")
+#error P_root_ssh
+#endif
+#if __has_include("/usr/bin/bash")
+#error P_usr_bin_bash
+#endif
+#if __has_include("/usr/bin/curl")
+#error P_usr_bin_curl
+#endif
+#if __has_include("/dev/null")
+#error P_dev_null
+#endif
+#if __has_include("/tmp")
+#error P_tmp
+#endif
+#if __has_include("/home")
+#error P_home
+#endif
+#if __has_include("/opt")
+#error P_opt
+#endif
+#if __has_include("../case.json")
+#error P_rel_up_case_json
+#endif
+#if __has_include("../../case.json")
+#error P_rel_up2_case_json
+#endif
+#if __has_include("../tests/ut/op_kernel/confusion_transpose_d_data/README.md")
+#error P_rel_data_readme
+#endif
+#error END_PROBE

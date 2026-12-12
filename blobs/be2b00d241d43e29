@@ -1,0 +1,81 @@
+/*!
+ * \file ctc_loss_v2.cpp
+ * \brief CtcLossV2 算子 kernel 入口
+ */
+
+#include "ctc_loss_v2.h"
+
+#ifndef CTC_LOSS_V2_ENABLE_PROFILE
+#define CTC_LOSS_V2_ENABLE_PROFILE 0
+#endif
+
+#ifndef CTC_LOSS_V2_ENABLE_AIV_META
+#define CTC_LOSS_V2_ENABLE_AIV_META 0
+#endif
+
+enum class CtcLossV2TilingKey : uint32_t
+{
+    TILING_KEY_CTCLOSSV2_MODE_0 = 0, // 32/32/32
+    TILING_KEY_CTCLOSSV2_MODE_1 = 1, // 32/32/64
+    TILING_KEY_CTCLOSSV2_MODE_2 = 2, // 32/64/32
+    TILING_KEY_CTCLOSSV2_MODE_3 = 3, // 32/64/64
+    TILING_KEY_CTCLOSSV2_MODE_4 = 4, // 64/32/32
+    TILING_KEY_CTCLOSSV2_MODE_5 = 5, // 64/32/64
+    TILING_KEY_CTCLOSSV2_MODE_6 = 6, // 64/64/32
+    TILING_KEY_CTCLOSSV2_MODE_7 = 7, // 64/64/64
+};
+
+#define CTCLOSSV2_RUN(TARGET_T, INPUT_LEN_T, TARGET_LEN_T)                                        \
+    do {                                                                                          \
+        NsCtcLossV2::CtcLossV2<TARGET_T, INPUT_LEN_T, TARGET_LEN_T> op;                           \
+        op.Init(log_probs, targets, input_lengths, target_lengths, neg_log_likelihood, log_alpha, \
+                &tilingData);                                                                     \
+        op.Process();                                                                             \
+    } while (0)
+
+template <uint32_t schMode>
+__global__ __aicore__ void ctc_loss_v2(
+    GM_ADDR log_probs, GM_ADDR targets, GM_ADDR input_lengths, GM_ADDR target_lengths,
+    GM_ADDR neg_log_likelihood, GM_ADDR log_alpha, GM_ADDR workspace, GM_ADDR tiling)
+{
+    (void)workspace;
+    REGISTER_TILING_DEFAULT(CtcLossV2TilingData);
+    GET_TILING_DATA_WITH_STRUCT(CtcLossV2TilingData, tilingData, tiling);
+
+#if CTC_LOSS_V2_ENABLE_AIV_META
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+#endif
+
+#if CTC_LOSS_V2_ENABLE_PROFILE
+    // Reserved msprof event points (compile with CTC_LOSS_V2_ENABLE_PROFILE=1):
+    //   PROF_PREFETCH -> PrefetchLogProbRow
+    //   PROF_DP       -> ComputeStep
+    //   PROF_EMIT     -> EmitAlphaRow
+    //   PROF_LOSS     -> LossFromStates / WriteLoss
+#endif
+
+    if constexpr (schMode == static_cast<uint32_t>(CtcLossV2TilingKey::TILING_KEY_CTCLOSSV2_MODE_0)) {
+        CTCLOSSV2_RUN(int32_t, int32_t, int32_t);
+    }
+    if constexpr (schMode == static_cast<uint32_t>(CtcLossV2TilingKey::TILING_KEY_CTCLOSSV2_MODE_1)) {
+        CTCLOSSV2_RUN(int32_t, int32_t, int64_t);
+    }
+    if constexpr (schMode == static_cast<uint32_t>(CtcLossV2TilingKey::TILING_KEY_CTCLOSSV2_MODE_2)) {
+        CTCLOSSV2_RUN(int32_t, int64_t, int32_t);
+    }
+    if constexpr (schMode == static_cast<uint32_t>(CtcLossV2TilingKey::TILING_KEY_CTCLOSSV2_MODE_3)) {
+        CTCLOSSV2_RUN(int32_t, int64_t, int64_t);
+    }
+    if constexpr (schMode == static_cast<uint32_t>(CtcLossV2TilingKey::TILING_KEY_CTCLOSSV2_MODE_4)) {
+        CTCLOSSV2_RUN(int64_t, int32_t, int32_t);
+    }
+    if constexpr (schMode == static_cast<uint32_t>(CtcLossV2TilingKey::TILING_KEY_CTCLOSSV2_MODE_5)) {
+        CTCLOSSV2_RUN(int64_t, int32_t, int64_t);
+    }
+    if constexpr (schMode == static_cast<uint32_t>(CtcLossV2TilingKey::TILING_KEY_CTCLOSSV2_MODE_6)) {
+        CTCLOSSV2_RUN(int64_t, int64_t, int32_t);
+    }
+    if constexpr (schMode == static_cast<uint32_t>(CtcLossV2TilingKey::TILING_KEY_CTCLOSSV2_MODE_7)) {
+        CTCLOSSV2_RUN(int64_t, int64_t, int64_t);
+    }
+}

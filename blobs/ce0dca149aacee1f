@@ -1,0 +1,50 @@
+/*!
+ * \file confusion_transpose_d_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _CONFUSIONTRANSPOSED_TILING_DATA_H_
+#define _CONFUSIONTRANSPOSED_TILING_DATA_H_
+
+struct ConfusionTransposeDTilingData {
+    int64_t totalNum = 0;     // 总元素数量
+    int64_t blockFactor = 1;  // 每个核处理的元素数量
+    int64_t ubFactor = 0;     // 每次 UB 循环处理的元素数量
+    int64_t transposeUbFactor = 0; // 双输入缓冲转置路径的每缓冲元素数
+    int64_t inputRank = 0;
+    int64_t shapeRank = 0;
+    int64_t transposeFirst = 0;
+    int64_t inputDims[16] = {};
+    int64_t reshapeDims[16] = {};
+    int64_t perm[16] = {};
+    int64_t elemBytes = 1;
+    // Generic DMA blocked-transpose engine (round 3). Selected entirely on the
+    // host; the kernel re-validates the geometry before using it and falls back
+    // to the legacy paths when the check fails.
+    //   0 = off, 1 = aligned row-block, 2 = unaligned column-block (pad DMA),
+    //   3 = 1-byte even/even via u16 transpose + byte merge,
+    //   4 = tiled hardware transpose via the official AscendC Transpose
+    //       high-level API (TRANSPOSE_ND2ND_ONLY) over 32B-aligned windows
+    int64_t engineMode = 0;
+    int64_t engineHb = 0;   // engine-D window rows (multiple of 16)
+    int64_t engineWb = 0;   // engine-D window cols (multiple of 32B)
+};
+
+// Dedicated compact header for the tiny path (total <= 512, 2/4-byte dtypes).
+// The Gather offset table follows this header in the tiling blob; the kernel
+// copies only the 32-byte header locally and streams the table with one DMA.
+// Byte offset of the host-built gather table inside the tiling blob, used by
+// the compile-time specialised kernels selected on the host side.
+constexpr int64_t CONFUSION_TRANSPOSE_FAST_TABLE_OFF = 128;
+
+struct ConfusionTransposeDTinyHeader {
+    int64_t totalNum = 0;
+    int64_t blockFactor = 1;
+    int64_t elemBytes = 4;
+    int64_t ubBase = 64 * 1024;
+    int32_t offsetCount = 0;
+    int32_t pad = 0;
+    int32_t identity = 0;
+    int32_t pad3[5] = {};
+};
+#endif

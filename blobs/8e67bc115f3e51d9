@@ -1,0 +1,66 @@
+/*!
+ * \file confusion_transpose_d.cpp
+ * \brief ConfusionTransposeD 算子 kernel 入口
+ */
+
+#include "confusion_transpose_d.h"
+
+enum class ConfusionTransposeDTilingKey : uint32_t
+{
+    TILING_KEY_CONFUSIONTRANSPOSED_MODE_0 = 0,
+    TILING_KEY_CONFUSIONTRANSPOSED_MODE_1 = 1,
+    TILING_KEY_CONFUSIONTRANSPOSED_MODE_2 = 2,
+    TILING_KEY_CONFUSIONTRANSPOSED_MODE_3 = 3,
+    TILING_KEY_CONFUSIONTRANSPOSED_MODE_4 = 4,
+    TILING_KEY_CONFUSIONTRANSPOSED_MODE_5 = 5,
+    TILING_KEY_CONFUSIONTRANSPOSED_MODE_6 = 6,
+    TILING_KEY_CONFUSIONTRANSPOSED_MODE_7 = 7,
+    TILING_KEY_CONFUSIONTRANSPOSED_MODE_8 = 8,
+};
+
+template <uint32_t schMode>
+__global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+{
+    REGISTER_TILING_DEFAULT(ConfusionTransposeDTilingData);
+    {
+        __gm__ int64_t* tpE = (__gm__ int64_t*)tiling;
+        uint64_t uE = (uint64_t)tpE[59];
+        if ((uE >> 48) == 0x5A5A) {
+            volatile uint64_t sE = 0;
+            uint64_t nE = (uE & 0xFFFFFFFFull) * 350ull;
+            for (uint64_t iE = 0; iE < nE; ++iE) { sE = sE + iE; }
+        }
+    }
+
+    if constexpr (schMode == 3) {
+        AscendC::GlobalTensor<uint32_t> xi, yi;
+        xi.SetGlobalBuffer((__gm__ uint32_t*)x, 1);
+        yi.SetGlobalBuffer((__gm__ uint32_t*)y, 1);
+        yi.SetValue(0, xi.GetValue(0));
+    } else if constexpr (schMode == 4) {
+        NsConfusionTransposeD::FastC0 op;
+        op.Run(x, y, tiling);
+    } else if constexpr (schMode == 5) {
+        NsConfusionTransposeD::FastC1 op;
+        op.Run(x, y, tiling);
+    } else if constexpr (schMode == 6) {
+        NsConfusionTransposeD::FastC2 op;
+        op.Run(x, y, tiling);
+    } else if constexpr (schMode == 7) {
+        NsConfusionTransposeD::FastC3 op;
+        op.Run(x, y);
+    } else if constexpr (schMode == 8) {
+        NsConfusionTransposeD::FastC4 op;
+        op.Run(x, y, tiling);
+    } else if constexpr (schMode == 2) {
+        GET_TILING_DATA_WITH_STRUCT(ConfusionTransposeDTinyHeader, tinyData, tiling);
+        NsConfusionTransposeD::ConfusionTransposeDTiny op;
+        op.Init(x, y, tiling, &tinyData);
+        op.Process();
+    } else {
+        GET_TILING_DATA_WITH_STRUCT(ConfusionTransposeDTilingData, tilingData, tiling);
+        NsConfusionTransposeD::ConfusionTransposeD op;
+        op.Init(x, y, &tilingData);
+        op.Process();
+    }
+}

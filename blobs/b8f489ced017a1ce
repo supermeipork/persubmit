@@ -1,0 +1,40 @@
+﻿/*!
+ * \file sync_batch_norm_gather_stats.cpp
+ * \brief SyncBatchNormGatherStats 算子 kernel 入口
+ */
+
+#include "sync_batch_norm_gather_stats.h"
+
+#ifndef SBN_TILING_SKIP
+#define SBN_TILING_SKIP 0
+#endif
+
+enum class SyncBatchNormGatherStatsTilingKey : uint32_t
+{
+    TILING_KEY_SYNCBATCHNORMGATHERSTATS_MODE_0 = 0,
+    TILING_KEY_SYNCBATCHNORMGATHERSTATS_MODE_1 = 1,
+};
+
+template <uint32_t schMode>
+__global__ __aicore__ void sync_batch_norm_gather_stats(GM_ADDR total_sum, GM_ADDR total_square_sum, GM_ADDR sample_count, GM_ADDR mean, GM_ADDR variance, GM_ADDR batch_mean, GM_ADDR batch_invstd, GM_ADDR new_mean, GM_ADDR new_variance, GM_ADDR workspace, GM_ADDR tiling)
+{
+#if SBN_TILING_SKIP
+    // 【机架实验】完全不读 tiling 结构体：量 GET_TILING_DATA 那次 GM->UB 拷贝的代价。
+    (void)total_sum; (void)total_square_sum; (void)sample_count; (void)mean; (void)variance;
+    (void)batch_mean; (void)batch_invstd; (void)new_mean; (void)new_variance; (void)workspace; (void)tiling;
+    return;
+#else
+    REGISTER_TILING_DEFAULT(SyncBatchNormGatherStatsTilingData);
+    GET_TILING_DATA_WITH_STRUCT(SyncBatchNormGatherStatsTilingData, tilingData, tiling);
+    if constexpr (schMode == static_cast<uint32_t>(SyncBatchNormGatherStatsTilingKey::TILING_KEY_SYNCBATCHNORMGATHERSTATS_MODE_0)) {
+        NsSyncBatchNormGatherStats::SyncBatchNormGatherStats<half> op;
+        op.Init(total_sum, total_square_sum, sample_count, mean, variance, batch_mean, batch_invstd, new_mean, new_variance, &tilingData);
+        op.Process();
+    }
+    if constexpr (schMode == static_cast<uint32_t>(SyncBatchNormGatherStatsTilingKey::TILING_KEY_SYNCBATCHNORMGATHERSTATS_MODE_1)) {
+        NsSyncBatchNormGatherStats::SyncBatchNormGatherStats<float> op;
+        op.Init(total_sum, total_square_sum, sample_count, mean, variance, batch_mean, batch_invstd, new_mean, new_variance, &tilingData);
+        op.Process();
+    }
+#endif
+}

@@ -1,0 +1,400 @@
+/*!
+ * \file multilabel_margin_loss_tiling.cpp
+ * \brief MultilabelMarginLoss 算子 Tiling 实现
+ *
+ * 两条路径：
+ *   fastMode=1：整行 x 常驻 UB + 64x64 二维 tile 批量化（默认，C 可容纳时）
+ *   fastMode=0：整行/分段流式 per-target 路径（超大 C 的正确性兜底）
+ */
+
+#include <cstdint>
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/multilabel_margin_loss_tiling_data.h"
+#include "../op_kernel/multilabel_margin_loss_tiling_key.h"
+
+namespace optiling {
+
+namespace {
+constexpr int64_t ALIGN_BYTES = 32;
+constexpr int64_t VEC_ALIGN = 64;          // fp32 一个 vector repeat = 64 elements
+constexpr int64_t UB_RESERVE = 8192;
+constexpr int64_t MAX_TARGET_CHUNK = 4096;
+constexpr int64_t MAX_Y_BATCH = 1024;
+constexpr int64_t SYS_WORKSPACE_SIZE = 16 * 1024 * 1024;
+constexpr int64_t SMALL_WORK_SINGLE_CORE = 8192;  // 极小规模单核，避开跨核屏障
+
+inline int64_t AlignUp(int64_t value, int64_t align)
+{
+    return (value + align - 1) / align * align;
+}
+
+inline int64_t ParseReduction(const char* s)
+{
+    if (s == nullptr || s[0] == '\0') {
+        return 1;
+    }
+    const char c0 = s[0];
+    if (c0 == 'n' || c0 == 'N' || c0 == '0') {
+        return 0;
+    }
+    if (c0 == 's' || c0 == 'S' || c0 == '2') {
+        return 2;
+    }
+    return 1;
+}
+}  // namespace
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(coreNum <= 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context, int64_t usedCores, int64_t reduction,
+                                        [[maybe_unused]] bool fp32Dtype)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    // 单核或无归约无需跨核屏障；多核 mean/sum 必须使用软件全核屏障
+    if ((usedCores <= 1) || (reduction == 0)) {
+        currentWorkspace[0] = 0;
+    } else {
+        currentWorkspace[0] = static_cast<size_t>(SYS_WORKSPACE_SIZE + usedCores * 32 +
+                                                  usedCores * 32 + 512);
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus MultilabelMarginLossTilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize = 0;
+    int64_t coreNum = 0;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+
+    auto xDesc = context->GetInputDesc(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, xDesc);
+    auto targetDesc = context->GetInputDesc(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, targetDesc);
+    OP_CHECK_IF(
+        targetDesc->GetDataType() != ge::DT_INT32,
+        OP_LOGE(context, "target must be int32"),
+        return ge::GRAPH_FAILED);
+
+    const ge::DataType xDtype = xDesc->GetDataType();
+    int64_t typeSize = 4;
+    if (xDtype == ge::DT_FLOAT16 || xDtype == ge::DT_BF16) {
+        typeSize = 2;
+    } else if (xDtype != ge::DT_FLOAT) {
+        OP_LOGE(context, "unsupported x dtype %d", static_cast<int32_t>(xDtype));
+        return ge::GRAPH_FAILED;
+    }
+
+    auto xShapePtr = context->GetInputShape(0);
+    auto tShapePtr = context->GetInputShape(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, xShapePtr);
+    OP_CHECK_NULL_WITH_CONTEXT(context, tShapePtr);
+    const gert::Shape& xShape = xShapePtr->GetStorageShape();
+    const gert::Shape& tShape = tShapePtr->GetStorageShape();
+    int64_t n = 1;
+    int64_t c = 0;
+    int64_t k = 0;
+    if (xShape.GetDimNum() == 2) {
+        n = xShape.GetDim(0);
+        c = xShape.GetDim(1);
+    } else if (xShape.GetDimNum() == 1) {
+        n = 1;
+        c = xShape.GetDim(0);
+    } else {
+        OP_LOGE(context, "x must be 1D or 2D, got rank %zu", xShape.GetDimNum());
+        return ge::GRAPH_FAILED;
+    }
+    if (tShape.GetDimNum() == 2) {
+        k = tShape.GetDim(1);
+        OP_CHECK_IF(
+            tShape.GetDim(0) != n,
+            OP_LOGE(context, "target batch mismatch: %ld vs %ld", tShape.GetDim(0), n),
+            return ge::GRAPH_FAILED);
+    } else if (tShape.GetDimNum() == 1) {
+        k = tShape.GetDim(0);
+        OP_CHECK_IF(n > 1, OP_LOGE(context, "1D target requires n==1"), return ge::GRAPH_FAILED);
+    } else {
+        OP_LOGE(context, "target must be 1D or 2D, got rank %zu", tShape.GetDimNum());
+        return ge::GRAPH_FAILED;
+    }
+    OP_CHECK_IF(n < 0 || c <= 0 || k < 0,
+                OP_LOGE(context, "invalid shape n=%ld c=%ld k=%ld", n, c, k),
+                return ge::GRAPH_FAILED);
+
+    auto attrs = context->GetAttrs();
+    const char* reductionStr = nullptr;
+    if (attrs != nullptr) {
+        reductionStr = attrs->GetAttrPointer<char>(0);
+    }
+    const int64_t reduction = ParseReduction(reductionStr);
+
+    int64_t usedCores = (n > 0) ? n : 1;
+    if (usedCores > coreNum) {
+        usedCores = coreNum;
+    }
+    if (usedCores < 1) {
+        usedCores = 1;
+    }
+    // [v483] 极小规模单核门限只对 2 字节保留（f32 走原子归约，多核才有收益）
+    if ((reduction != 0) && (n > 0) && (typeSize != 4) &&
+        (n * (k > 0 ? k : 1) * c < SMALL_WORK_SINGLE_CORE)) {
+        usedCores = 1;
+    }
+    // 小 Shape 的屏障成本随参与核数上升；按行数限制并行度，
+    // 让每核至少处理 4~8 行，避免"32 行开 32 核、屏障吃掉收益"。
+    if ((reduction != 0) && (n > 0)) {
+        int64_t cap = 40;
+        if (n <= 8) {
+            cap = (c <= 1024) ? 8 : 16;
+        } else if (n <= 32) {
+            cap = 16;
+        } else if (n <= 128) {
+            cap = 32;
+        }
+        if (usedCores > cap) {
+            usedCores = cap;
+        }
+    }
+    const int64_t maxRowsPerCore = (n + usedCores - 1) / usedCores;
+    int64_t yBatch = (maxRowsPerCore > MAX_Y_BATCH) ? MAX_Y_BATCH : maxRowsPerCore;
+    if (reduction != 0) {
+        yBatch = 1;
+    }
+    if (yBatch < 1) {
+        yBatch = 1;
+    }
+
+    const int64_t alignC = AlignUp(c, VEC_ALIGN);
+    const int64_t alignUpK = AlignUp(k, VEC_ALIGN);
+    int64_t targetChunk = (k > 0) ? ((k > MAX_TARGET_CHUNK) ? MAX_TARGET_CHUNK : k) : 1;
+    const int64_t budget = static_cast<int64_t>(ubSize) - UB_RESERVE;
+
+    auto commonBytes = [&]() -> int64_t {
+        int64_t b = 0;
+        b += 2 * AlignUp(targetChunk * 4, ALIGN_BYTES);      // qT
+        b += 2 * AlignUp(c * 4, ALIGN_BYTES);                // qCnt
+        b += 2 * AlignUp(yBatch * typeSize, ALIGN_BYTES);    // qY
+        b += AlignUp(512, ALIGN_BYTES);                      // wsQueue (512B aligned)
+        b += AlignUp(64 * 32, ALIGN_BYTES);                  // syncBuf
+        b += AlignUp(yBatch * 4, ALIGN_BYTES);               // yF32
+        b += AlignUp(512, ALIGN_BYTES) + AlignUp(512, ALIGN_BYTES); // red + wsStage
+        return b;
+    };
+
+    auto fastBatchBytes = [&](int64_t r) -> int64_t {
+        int64_t b = 0;
+        b += 2 * AlignUp(r * alignC * typeSize, ALIGN_BYTES);      // qX 双缓冲（整批）
+        b += 2 * AlignUp(r * (k > 0 ? k : 1) * 4, ALIGN_BYTES);    // qT 双缓冲（整批）
+        b += 2 * AlignUp(r * c * 4, ALIGN_BYTES);                  // qCnt 双缓冲
+        b += 2 * AlignUp(r * typeSize, ALIGN_BYTES);               // qY
+        if (typeSize == 2) {
+            b += AlignUp(r * alignC * 4, ALIGN_BYTES);             // xF32
+        }
+        b += AlignUp(alignUpK * 4, ALIGN_BYTES);                   // xT
+        b += AlignUp(k * 4, ALIGN_BYTES);                          // dIdx
+        b += AlignUp(k * 4, ALIGN_BYTES);                          // idx / wInt
+        if (c <= 2048) {
+            b += AlignUp(k * 4, ALIGN_BYTES);                      // off
+            b += AlignUp(alignUpK * 4, ALIGN_BYTES);               // wF
+        }
+        b += AlignUp(((alignC > 4096) ? alignC : 4096) * 4, ALIGN_BYTES); // tile/acc
+        b += AlignUp(alignC * 4, ALIGN_BYTES);                     // d temp
+        b += AlignUp(512 * 4, ALIGN_BYTES);                        // bias8
+        b += AlignUp(256 * 4, ALIGN_BYTES);                        // small
+        if ((c > 64) && (c <= 2048)) {
+            b += 2 * AlignUp(64 * 64 * 4, ALIGN_BYTES);   // [v393] biasMat/accT
+        }
+        b += AlignUp(yBatch * 4, ALIGN_BYTES);                     // yF32
+        b += AlignUp(512, ALIGN_BYTES);                            // wsQueue (512B aligned)
+        b += AlignUp(64 * 32, ALIGN_BYTES);                        // syncBuf (T=2)
+        b += AlignUp(512, ALIGN_BYTES) + AlignUp(512, ALIGN_BYTES);// red + wsStage
+        return b;
+    };
+
+    auto scalarBytes = [&]() -> int64_t {
+        // 整批 I/O：x/target/is_target 各一次搬运（队列深度 2）
+        int64_t b = 0;
+        b += 2 * AlignUp(n * c * typeSize, ALIGN_BYTES);     // qX
+        b += 2 * AlignUp(n * (k > 0 ? k : 1) * 4, ALIGN_BYTES);  // qT
+        b += 2 * AlignUp(n * c * 4, ALIGN_BYTES);            // qCnt / is_target
+        b += 2 * AlignUp(n * typeSize, ALIGN_BYTES);         // qY
+        if (typeSize == 2) {
+            b += AlignUp(n * c * 4, ALIGN_BYTES);            // xF32
+        }
+        b += AlignUp(n * 4, ALIGN_BYTES);                    // yF32
+        b += AlignUp(k * 4, ALIGN_BYTES);                    // dIdx (one row)
+        b += AlignUp(512, ALIGN_BYTES);                      // wsQueue (512B aligned)
+        b += AlignUp(64 * 32, ALIGN_BYTES);                  // syncBuf
+        b += AlignUp(512, ALIGN_BYTES) + AlignUp(512, ALIGN_BYTES); // red + wsStage
+        return b;
+    };
+
+    auto legacyBytes = [&](int64_t segC) -> int64_t {
+        int64_t b = commonBytes();
+        b += 2 * AlignUp(segC * typeSize, ALIGN_BYTES);      // qX
+        b += AlignUp(segC * 4, ALIGN_BYTES);                 // xF32
+        b += 2 * AlignUp(segC * 4, ALIGN_BYTES);             // acc + d
+        b += AlignUp(alignUpK * 4, ALIGN_BYTES);             // xT
+        b += AlignUp(k * 4, ALIGN_BYTES);                    // idx
+        return b;
+    };
+
+    auto mode4Bytes = [&]() -> int64_t {
+        // [v510] mode-4 不 DMA target/x，只留整批 is_target + y
+        const int64_t rowsMax = (n + ((usedCores > 0) ? usedCores : 1) - 1) / ((usedCores > 0) ? usedCores : 1);
+        int64_t b = 0;
+        b += AlignUp(((rowsMax > 0) ? rowsMax : 1) * c * 4, ALIGN_BYTES);  // itTBuf（按核内行数）
+        b += AlignUp(((rowsMax > 0) ? rowsMax : 1) * 4, ALIGN_BYTES);      // yTBuf
+        b += AlignUp(512, ALIGN_BYTES);                             // wsQueue
+        b += AlignUp(64 * 32, ALIGN_BYTES);                         // syncBuf
+        b += AlignUp(512, ALIGN_BYTES) + AlignUp(512, ALIGN_BYTES); // red + wsStage
+        return b;
+    };
+
+    int64_t fastMode = 0;
+    int64_t segC = c;
+    int64_t segCount = 1;
+    int64_t wholeRow = 1;
+    // C 很小的场景：纯标量路径，避免每行十余次向量 API 的固定延迟
+    int64_t rowChunk = 1;
+    if ((c <= 16) && (k <= 128) && (n <= 32) && (scalarBytes() <= budget)) {
+        fastMode = 3;
+    } else if ((typeSize == 4) && (c >= 1) && (c <= 32) && (k >= 1) && (k <= 1024) && (n >= 1) &&
+               (((n + ((usedCores > 0) ? usedCores : 1) - 1) / ((usedCores > 0) ? usedCores : 1)) <= 6) &&
+               (mode4Bytes() <= budget)) {
+        // [v510] mode-4：小 c 的 f32 用例走"裸标量行体 + 按行切多核"。
+        //   mode-1 每行固定开销 ~3.4µs（Q 队列 + 4 屏障 + Gather + tile），标量行体 ~1.2µs。
+        fastMode = 4;
+    } else {
+        const int64_t maxRows = maxRowsPerCore;
+        for (int64_t r = maxRows; r >= 1; --r) {
+            if (fastBatchBytes(r) <= budget) {
+                rowChunk = r;
+                fastMode = 1;
+                break;
+            }
+        }
+    }
+    if (fastMode == 0) {
+        // 回退：分段流式 per-target 路径
+        int64_t segCands[5] = {c, 1024, 512, 256, 128};
+        bool found = false;
+        for (int64_t si = 0; (si < 5) && !found; ++si) {
+            int64_t cand = segCands[si];
+            if (cand > c) {
+                cand = c;
+            }
+            // legacy 整行 segC>1024 在真机上存在偶发 aivec 异常；统一按 1024 分段
+            if (cand > 1024) {
+                cand = 1024;
+            }
+            if (cand < 1) {
+                cand = 1;
+            }
+            if (legacyBytes(cand) <= budget) {
+                segC = cand;
+                found = true;
+            }
+        }
+        OP_CHECK_IF(!found, OP_LOGE(context, "UB budget insufficient: c=%ld k=%ld ub=%lu", c, k, ubSize),
+                    return ge::GRAPH_FAILED);
+        segCount = (c + segC - 1) / segC;
+        wholeRow = (segCount == 1) ? 1 : 0;
+    }
+    if (fastMode == 3) {
+        // [v109] reduction==0 无需跨核归约 -> 按行切分多核；mean/sum 保持单核避免屏障
+        int64_t tinyCores = 1;
+        if ((reduction == 0) && (n > 1)) {
+            tinyCores = n;
+            if (tinyCores > coreNum) {
+                tinyCores = coreNum;
+            }
+            if (tinyCores > 8) {
+                tinyCores = 8;
+            }
+        }
+        usedCores = tinyCores;
+        if (reduction == 0) {
+            yBatch = (n > MAX_Y_BATCH) ? MAX_Y_BATCH : n;
+            if (yBatch < 1) {
+                yBatch = 1;
+            }
+        }
+    }
+    MultilabelMarginLossTilingData* tiling = context->GetTilingData<MultilabelMarginLossTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+    tiling->n = n;
+    tiling->c = c;
+    tiling->k = k;
+    tiling->usedCores = usedCores;
+    tiling->targetChunk = targetChunk;
+    // [v159] mode-3（tiny）：该字段改放 Q31 定点 1/c，kernel 直接乘，避免 device 端浮点除法
+    if (((fastMode == 3) || (fastMode == 4)) && (c > 0)) {
+        tiling->targetChunk = static_cast<int64_t>(2147483648.0 / static_cast<double>(c));
+    }
+    tiling->segC = segC;
+    tiling->segCount = segCount;
+    tiling->reduction = reduction;
+    tiling->wholeRow = wholeRow;
+    tiling->yBatch = yBatch;
+    tiling->fastMode = fastMode;
+    tiling->alignC = alignC;
+    tiling->alignUpK = alignUpK;
+    tiling->rowChunk = rowChunk;
+    // [v95] 把 tiny 快路需要的 5 个字段打包进 reserved，kernel 侧只读 1 个 int64
+    //   (tilingData 每次标量读 ~87ns，14 读 -> 1 读)
+    tiling->reserved = static_cast<int64_t>(
+        (static_cast<uint64_t>(n) & 0xFFFFULL) |
+        ((static_cast<uint64_t>(c) & 0xFFFFULL) << 16) |
+        ((static_cast<uint64_t>(k) & 0x3FFFULL) << 32) |
+        ((static_cast<uint64_t>(fastMode) & 0xFFULL) << 48) |
+        ((static_cast<uint64_t>(reduction) & 0xFFULL) << 56));
+
+    OP_CHECK_IF(
+        GetWorkspaceSize(context, usedCores, reduction, (typeSize == 4)) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    context->SetBlockDim(static_cast<uint32_t>(usedCores));
+
+    uint64_t tilingKey;
+    if (xDtype == ge::DT_FLOAT) {
+        tilingKey = GET_TPL_TILING_KEY(MULTILABELMARGINLOSS_TPL_SCH_MODE_1);
+    } else if (xDtype == ge::DT_BF16) {
+        tilingKey = GET_TPL_TILING_KEY(MULTILABELMARGINLOSS_TPL_SCH_MODE_2);
+    } else {
+        tilingKey = GET_TPL_TILING_KEY(MULTILABELMARGINLOSS_TPL_SCH_MODE_0);
+    }
+    context->SetTilingKey(tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForMultilabelMarginLoss([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct MultilabelMarginLossCompileInfo {};
+
+IMPL_OP_OPTILING(MultilabelMarginLoss)
+    .Tiling(MultilabelMarginLossTilingFunc)
+    .TilingParse<MultilabelMarginLossCompileInfo>(TilingParseForMultilabelMarginLoss);
+
+} // namespace optiling

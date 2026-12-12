@@ -1,0 +1,1554 @@
+/*!
+ * \file layer_norm_v3_tiling_key.h
+ * \brief Tiling 模板参数定义
+ *
+ * Five tiling keys.  Key 0 keeps the frozen single-entry kernel (dtype is
+ * dispatched inside the kernel from TilingData::dtypeKind).  Key 1 compiles a
+ * separate kernel instance that carries the bf16 large-N sequential-chain path
+ * inline; key 2 the small-N column chain; key 3 the f32 mid-N block template;
+ * key 4 the N == 1 batched write-back path.  The tiling data layout is identical
+ * for every key.
+ */
+
+#ifndef __LAYERNORMV3_TILING_KEY_H__
+#define __LAYERNORMV3_TILING_KEY_H__
+
+#include "ascendc/host_api/tiling/template_argument.h"
+
+#define LAYERNORMV3_TPL_SCH_MODE_0 0
+#define LAYERNORMV3_TPL_SCH_MODE_1 1
+// Key 2: small-N M-heavy column-chain instance (packed block DMA + Gather
+// transpose + vector-domain column chain).  Same TilingData layout as key 0/1.
+#define LAYERNORMV3_TPL_SCH_MODE_2 2
+// Key 3: f32 mid-N M-heavy block instance (whole-block DMA + block-level sync +
+// per-row count-form vector calls).  Same TilingData layout as key 0/1/2.
+#define LAYERNORMV3_TPL_SCH_MODE_3 3
+// Key 4: N == 1 batched write-back instance (frozen ProcessOne operator
+// sequence, N1_BATCH rows per descriptor set).  Same TilingData layout.
+#define LAYERNORMV3_TPL_SCH_MODE_4 4
+// Key 5: fp16 mid-N M-heavy block instance (one block DMA per R rows, one V-S
+// round trip per block, frozen fp16 quantisation chain per row).  Same
+// TilingData layout as key 0/1/2/3/4.
+#define LAYERNORMV3_TPL_SCH_MODE_5 5
+// Key 6: the verified optimized per-row template.  It is compiled from the
+// optimized header and only routed to the prefix-parameter (paramMode==1) shapes.
+#define LAYERNORMV3_TPL_SCH_MODE_6 6
+// Key 7: tiny whole-row instance.  Every core owns exactly one normalized row and
+// the row is resident in UB, so the kernel needs one DMA in, one DMA out and no
+// tile loop.  Same TilingData layout as key 0..6.
+#define LAYERNORMV3_TPL_SCH_MODE_7 7
+#define LAYERNORMV3_TPL_SCH_MODE_8 8
+#define LAYERNORMV3_TPL_SCH_MODE_9 9
+#define LAYERNORMV3_TPL_SCH_MODE_10 10
+#define LAYERNORMV3_TPL_SCH_MODE_11 11
+#if defined(TILING_KEY_VAR) && (TILING_KEY_VAR == 7UL)
+#define LAYERNORMV3_TINY_INSTANCE 1
+#define LAYERNORMV3_TINY_NEED_CLASS 1
+#endif
+#if defined(TILING_KEY_VAR) && (TILING_KEY_VAR == 8UL)
+#define LAYERNORMV3_LARGE_INSTANCE 1
+#endif
+#if defined(TILING_KEY_VAR) && (TILING_KEY_VAR == 9UL)
+#define LAYERNORMV3_TINY_F16_INSTANCE 1
+#define LAYERNORMV3_TINY_NEED_CLASS 1
+#endif
+#if defined(TILING_KEY_VAR) && (TILING_KEY_VAR == 10UL)
+#define LAYERNORMV3_TINY_BF16_INSTANCE 1
+#define LAYERNORMV3_TINY_NEED_CLASS 1
+#endif
+#if defined(TILING_KEY_VAR) && (TILING_KEY_VAR == 11UL)
+#define LAYERNORMV3_BF16COL_INSTANCE 1
+#endif
+#if 0
+/*!
+ * \file layer_norm_v3_tiny.h (inlined; key 7/9/10)
+ * \brief LayerNormV3 tiny whole-row instances (7=f32, 9=f16, 10=bf16) + key 8 Large.
+ *
+ * Compiled only into the key-7 translation unit.  The six other translation
+ * units never even parse this block, so their token stream stays untouched.
+ *
+ * Shape handled here: one normalized row per core, the whole row resident in
+ * UB (tileNum == 1), paramMode 0 (P == N) or paramMode 2 (P <= N, broadcast),
+ * mean/rstd in the x dtype.  Per row: exactly one DataCopyPad in, one
+ * DataCopyPad out, one DMA pair for mean/rstd, and no tile loop.
+ *
+ * Numeric contract (identical to the frozen key-0 row paths):
+ *   f32/f16: mean = sum(x)/N, var = sum((x-mean)^2)/N, rstd = 1/sqrt(var+eps),
+ *            y = ((x-mean)*rstd)*gamma+beta in fp32, then rounded to x dtype.
+ *   bf16:    reference.py's rounding sequence reproduced exactly - sequential
+ *            bf16 accumulation for both moments (integer RNE after every add),
+ *            bf16(x-mean) before the square, fp32 rsqrt, and the final y rounded
+ *            with integer RNE.  Bit-identical to the frozen bf16 row path.
+ */
+#endif
+
+// The block template lives in its own header and is parsed only by the key-3
+// translation unit; the key-0/key-1/key-2 units never see it.
+#if defined(TILING_KEY_VAR) && (TILING_KEY_VAR == 3UL)
+#define LAYERNORMV3_MIDN_INSTANCE 1
+/*!
+ * \file layer_norm_v3_midn.h
+ * \brief LayerNormV3 f32 mid-N M-heavy block template (TilingKey 3).
+ *
+ * Compiled only into the key-3 translation unit (see
+ * layer_norm_v3_tiling_key.h: the header is included only when
+ * TILING_KEY_VAR == 3).  The four frozen translation units are untouched and
+ * their kernel objects stay byte-identical.
+ *
+ * Shape handled here: fp32 x/gamma/beta/mean/rstd, paramMode 0, one whole row
+ * resident in UB (tileNum == 1), 256 <= N <= 1024, M >= 4 * usedCoreNum.
+ *
+ * Per block of R rows (R = 16 for N <= 512, 8 for N <= 1024):
+ *   * exactly one DataCopyPad loads the R x N block (one descriptor),
+ *   * exactly one DataCopyPad stores the R x N result,
+ *   * exactly two V_S round trips per block (after the row sums, after the
+ *     var/rstd vector chain); there is no per-row synchronization,
+ *   * per-row math uses count-form (level-2) contiguous calls with count = N:
+ *     Adds / Mul / ReduceSum / Muls / Mul / Add,
+ *   * no level-0 (mask + BinaryRepeatParams) multi-repeat binary call writes in
+ *     place: the squared-deviation product writes its own slot (sb) and every
+ *     other level-2 call keeps the frozen per-row operator order,
+ *   * mean/rstd are buffered and written in 256-row batches with
+ *     statBase = first row of the batch (frozen WriteMeanRstd/FlushStats shape).
+ *
+ * Numeric contract (identical to the frozen f32 resident row path):
+ *   mean = sum(x) / N                    (fp32, ReduceSum over the whole row)
+ *   var  = sum((x - mean)^2) / N         (fp32 two-pass; a sum of squares is non-negative, so
+ *                                        no clamp is needed and a NaN variance propagates
+ *                                        exactly like the frozen resident row path)
+ *   rstd = 1 / sqrt(var + eps)           (fp32)
+ *   y    = ((x - mean) * rstd) * gamma + beta   (fp32, same operator order)
+ */
+
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "layer_norm_v3_tiling_data.h"
+
+namespace NsLayerNormV3 {
+
+using namespace AscendC;
+
+// Rows staged by one block DMA.  The tiling side sets blockRows to 16 (N<=512)
+// or 8 (N<=1024); the UB reservation below is sized from the same values.
+constexpr int32_t MIDN_MAX_ROWS = 16;
+// mean/rstd staging batch, identical to the frozen STAT_BATCH.
+constexpr int32_t MIDN_STAT_BATCH = 256;
+
+class LayerNormV3MidN {
+public:
+    __aicore__ inline LayerNormV3MidN() {}
+
+    __aicore__ inline void InitMidN(GM_ADDR x, GM_ADDR gamma, GM_ADDR beta, GM_ADDR y, GM_ADDR mean,
+                                    GM_ADDR rstd, const LayerNormV3TilingData* tilingData);
+    __aicore__ inline void ProcessMidN();
+    // Empty tiling / idle core test, hoisted out of ProcessMidN so that the
+    // routine itself carries no early return (SYNC-08 remediation, round9).
+    __aicore__ inline bool MidNEmpty() const
+    {
+        return totalRows_ <= 0 || normNum_ <= 0 || rowCount_ <= 0;
+    }
+
+private:
+    __aicore__ inline LocalTensor<float> GetX(int32_t slot)
+    {
+        return (slot == 0) ? bufX0.Get<float>() : bufX1.Get<float>();
+    }
+    __aicore__ inline LocalTensor<float> GetOut(int32_t slot)
+    {
+        return (slot == 0) ? bufOut0.Get<float>() : bufOut1.Get<float>();
+    }
+    __aicore__ inline void LoadParams();
+    __aicore__ inline void LoadBlock(int32_t slot, int64_t rowBase, int64_t rows);
+    __aicore__ inline void ReduceRows(const LocalTensor<float>& dst, const LocalTensor<float>& src,
+                                      int64_t rows);
+    __aicore__ inline void ComputeBlock(int32_t slot, int64_t rows);
+    __aicore__ inline void StoreBlock(int32_t slot, int64_t rowBase, int64_t rows);
+    __aicore__ inline void FlushStats(int64_t statBase, int64_t statCount);
+
+    TPipe pipe;
+    // Ping-pong block slots: bufX[0/1] hold MTE2 input X (and transiently hold
+    // squared deviations after Pass 2a); bufOut[0/1] hold (x - mean), scaled y,
+    // and serve as MTE3 output source.  Total UB <= 141.1 KB (< 176 KB budget).
+    TBuf<TPosition::VECCALC> bufX0;
+    TBuf<TPosition::VECCALC> bufX1;
+    TBuf<TPosition::VECCALC> bufOut0;
+    TBuf<TPosition::VECCALC> bufOut1;
+    // Compact scalar/reduction buffers (never scale with N * blockRows).
+    TBuf<TPosition::VECCALC> bufRed;     // blockRows * 8 floats: fallback ReduceSum dst
+    TBuf<TPosition::VECCALC> bufWork;    // 512 floats (2 KB): WholeReduceSum / ReduceSum scratch
+    TBuf<TPosition::VECCALC> bufOnes;    // blockRows * 8 floats: pre-filled 1.0f for Div
+    TBuf<TPosition::VECCALC> bufOffs;    // blockRows uint32_t: byte offsets for fallback Gather
+    TBuf<TPosition::VECCALC> bufTmpMean; // blockRows * 8 floats: aligned stat staging when blockRows%8!=0
+    TBuf<TPosition::VECCALC> bufTmpRstd; // blockRows * 8 floats: aligned stat staging when blockRows%8!=0
+    TBuf<TPosition::VECCALC> bufStatF;   // 2 * MIDN_STAT_BATCH floats: direct Vector -> MTE3 staging
+    TBuf<TPosition::VECCALC> bufG;       // N floats: gamma
+    TBuf<TPosition::VECCALC> bufB;       // N floats: beta
+
+    GlobalTensor<float> gmX;
+    GlobalTensor<float> gmG;
+    GlobalTensor<float> gmB;
+    GlobalTensor<float> gmY;
+    GlobalTensor<float> gmMean;
+    GlobalTensor<float> gmRstd;
+
+    int64_t totalRows_ = 0;
+    int64_t normNum_ = 0;
+    int64_t blockRows_ = 0;
+    int64_t rowStart_ = 0;
+    int64_t rowCount_ = 0;
+    int64_t statCount_ = 0;
+    float invNormNum_ = 0.0f;
+    float epsilon_ = 1e-5f;
+    bool hasMean_ = false;
+    bool hasRstd_ = false;
+};
+
+__aicore__ inline void LayerNormV3MidN::InitMidN(GM_ADDR x, GM_ADDR gamma, GM_ADDR beta, GM_ADDR y,
+                                                 GM_ADDR mean, GM_ADDR rstd,
+                                                 const LayerNormV3TilingData* tilingData)
+{
+    totalRows_ = tilingData->totalRows;
+    normNum_ = tilingData->normNum;
+    blockRows_ = tilingData->blockRows;
+    invNormNum_ = tilingData->invNormNum;
+    epsilon_ = tilingData->epsilon;
+    hasMean_ = (mean != nullptr) && (totalRows_ > 0);
+    hasRstd_ = (rstd != nullptr) && (totalRows_ > 0);
+
+    if (blockRows_ < 1) {
+        blockRows_ = 1;
+    }
+    if (blockRows_ > MIDN_MAX_ROWS) {
+        blockRows_ = MIDN_MAX_ROWS;
+    }
+
+    gmX.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(x), totalRows_ * normNum_);
+    gmG.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(gamma), normNum_);
+    gmB.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(beta), normNum_);
+    gmY.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(y), totalRows_ * normNum_);
+    if (hasMean_) {
+        gmMean.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(mean), totalRows_);
+    }
+    if (hasRstd_) {
+        gmRstd.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(rstd), totalRows_);
+    }
+
+    const int64_t blockIdx = static_cast<int64_t>(GetBlockIdx());
+    const int64_t usedCoreNum = tilingData->usedCoreNum;
+    const int64_t rowsPerCore = tilingData->rowsPerCore;
+    const int64_t remainder = tilingData->rowsRemainder;
+    rowStart_ = blockIdx * rowsPerCore + ((blockIdx < remainder) ? blockIdx : remainder);
+    rowCount_ = rowsPerCore + ((blockIdx < remainder) ? 1 : 0);
+    if (blockIdx >= usedCoreNum) {
+        rowCount_ = 0;
+    }
+
+    // UB reservation (bytes, f32): 4 ping-pong block slots (2 x X, 2 x Out)
+    // plus compact reduction/stat buffers.  Worst case:
+    // 4 * 32768 + 2 * 4096 + 2048 + 2048 + 512 + 512 + 64 = 144448 B (~141 KB).
+    const int64_t blockBytes = ((blockRows_ * normNum_ * static_cast<int64_t>(sizeof(float)) + 31) / 32) * 32;
+    const int64_t paramBytes = ((normNum_ * static_cast<int64_t>(sizeof(float)) + 31) / 32) * 32;
+    const int64_t offsBytes = ((blockRows_ * static_cast<int64_t>(sizeof(uint32_t)) + 31) / 32) * 32;
+    pipe.InitBuffer(bufX0, static_cast<uint32_t>(blockBytes));
+    pipe.InitBuffer(bufX1, static_cast<uint32_t>(blockBytes));
+    pipe.InitBuffer(bufOut0, static_cast<uint32_t>(blockBytes));
+    pipe.InitBuffer(bufOut1, static_cast<uint32_t>(blockBytes));
+    pipe.InitBuffer(bufRed, static_cast<uint32_t>(blockRows_ * 8 * static_cast<int64_t>(sizeof(float))));
+    pipe.InitBuffer(bufWork, static_cast<uint32_t>(512 * static_cast<int64_t>(sizeof(float))));
+    pipe.InitBuffer(bufOnes, static_cast<uint32_t>(blockRows_ * 8 * static_cast<int64_t>(sizeof(float))));
+    pipe.InitBuffer(bufOffs, static_cast<uint32_t>(offsBytes));
+    pipe.InitBuffer(bufTmpMean, static_cast<uint32_t>(blockRows_ * 8 * static_cast<int64_t>(sizeof(float))));
+    pipe.InitBuffer(bufTmpRstd, static_cast<uint32_t>(blockRows_ * 8 * static_cast<int64_t>(sizeof(float))));
+    pipe.InitBuffer(bufStatF, static_cast<uint32_t>(2 * MIDN_STAT_BATCH * static_cast<int64_t>(sizeof(float))));
+    pipe.InitBuffer(bufG, static_cast<uint32_t>(paramBytes));
+    pipe.InitBuffer(bufB, static_cast<uint32_t>(paramBytes));
+
+    // Pre-fill constant 1.0f vector (used by Div in var -> rstd) and Gather byte
+    // offsets (used only on non-64-multiple fallback N).
+    LocalTensor<float> ones = bufOnes.Get<float>();
+    Duplicate(ones, 1.0f, static_cast<int32_t>(blockRows_ * 8));
+    LocalTensor<uint32_t> offs = bufOffs.Get<uint32_t>();
+    for (int64_t i = 0; i < blockRows_; ++i) {
+        offs.SetValue(static_cast<uint32_t>(i), static_cast<uint32_t>(i * 32));
+    }
+    SetFlag<HardEvent::S_V>(EVENT_ID0);
+    WaitFlag<HardEvent::S_V>(EVENT_ID0);
+}
+
+__aicore__ inline void LayerNormV3MidN::LoadParams()
+{
+    LocalTensor<float> g = bufG.Get<float>();
+    LocalTensor<float> b = bufB.Get<float>();
+    if ((normNum_ & 7) == 0) {
+        DataCopy(g, gmG[0], static_cast<uint32_t>(normNum_));
+        DataCopy(b, gmB[0], static_cast<uint32_t>(normNum_));
+    } else {
+        DataCopyExtParams p(static_cast<uint16_t>(1), static_cast<uint32_t>(normNum_ * sizeof(float)),
+                            static_cast<uint32_t>(0), static_cast<uint32_t>(0), static_cast<uint32_t>(0));
+        DataCopyPadExtParams<float> pad;
+        DataCopyPad(g, gmG[0], p, pad);
+        DataCopyPad(b, gmB[0], p, pad);
+    }
+}
+
+__aicore__ inline void LayerNormV3MidN::LoadBlock(int32_t slot, int64_t rowBase, int64_t rows)
+{
+    LocalTensor<float> xb = GetX(slot);
+    if ((normNum_ & 7) == 0) {
+        DataCopy(xb, gmX[rowBase * normNum_], static_cast<uint32_t>(rows * normNum_));
+    } else {
+        DataCopyExtParams p(static_cast<uint16_t>(rows), static_cast<uint32_t>(normNum_ * sizeof(float)),
+                            static_cast<uint32_t>(0), static_cast<uint32_t>(0), static_cast<uint32_t>(0));
+        DataCopyPadExtParams<float> pad;
+        DataCopyPad(xb, gmX[rowBase * normNum_], p, pad);
+    }
+}
+
+__aicore__ inline void LayerNormV3MidN::StoreBlock(int32_t slot, int64_t rowBase, int64_t rows)
+{
+    LocalTensor<float> yb = GetOut(slot);
+    if ((normNum_ & 7) == 0) {
+        DataCopy(gmY[rowBase * normNum_], yb, static_cast<uint32_t>(rows * normNum_));
+    } else {
+        DataCopyExtParams p(static_cast<uint16_t>(rows), static_cast<uint32_t>(normNum_ * sizeof(float)),
+                            static_cast<uint32_t>(0), static_cast<uint32_t>(0), static_cast<uint32_t>(0));
+        DataCopyPad(gmY[rowBase * normNum_], yb, p);
+    }
+}
+
+__aicore__ inline void LayerNormV3MidN::ReduceRows(const LocalTensor<float>& dst,
+                                                   const LocalTensor<float>& src,
+                                                   int64_t rows)
+{
+    LocalTensor<float> work = bufWork.Get<float>();
+    const int32_t n = static_cast<int32_t>(normNum_);
+    if ((n & 511) == 0) {
+        // N = 512, 1024: two level-0 WholeReduceSum instructions reduce all rows
+        // at once, bit-identical to per-row ReduceSum and packed tightly in dst[0..rows-1].
+        const int32_t repsPerRow = n >> 6;          // 8 (N=512) or 16 (N=1024)
+        const int32_t slotBlocks = repsPerRow >> 3; // 1 (N=512) or 2 (N=1024)
+        WholeReduceSum(work, src, 64, static_cast<int32_t>(rows) * repsPerRow, 1, 1, 8);
+        PipeBarrier<PIPE_V>();
+        WholeReduceSum(dst, work, repsPerRow, static_cast<int32_t>(rows), 1, 1, slotBlocks);
+    } else if ((n & 63) == 0) {
+        // N = 128, 192, 256, 320, 384, 448, 576, 640, 704, 768, 832, 896, 960
+        const int32_t repsPerRow = n >> 6;
+        const int32_t slotElems = (repsPerRow + 7) & (~7); // 8 or 16 floats (32B aligned)
+        const int32_t slotBlocks = slotElems >> 3;         // 1 or 2 DataBlocks
+        for (int64_t r = 0; r < rows; ++r) {
+            WholeReduceSum(work[static_cast<int32_t>(r) * slotElems],
+                           src[static_cast<int32_t>(r) * n],
+                           64, repsPerRow, 1, 1, 8);
+        }
+        PipeBarrier<PIPE_V>();
+        WholeReduceSum(dst, work, repsPerRow, static_cast<int32_t>(rows), 1, 1, slotBlocks);
+    } else {
+        // Unaligned N in [128, 1024] (e.g. 129, 1000, 1023)
+        LocalTensor<float> red = bufRed.Get<float>();
+        LocalTensor<uint32_t> offs = bufOffs.Get<uint32_t>();
+        for (int64_t r = 0; r < rows; ++r) {
+            ReduceSum(red[static_cast<int32_t>(r) * 8], src[static_cast<int32_t>(r) * n], work, n);
+        }
+        PipeBarrier<PIPE_V>();
+        Gather(dst, red, offs, 0, static_cast<uint32_t>(rows));
+    }
+}
+
+__aicore__ inline void LayerNormV3MidN::ComputeBlock(int32_t slot, int64_t rows)
+{
+    LocalTensor<float> xb = GetX(slot);
+    LocalTensor<float> yb = GetOut(slot);
+    LocalTensor<float> gF = bufG.Get<float>();
+    LocalTensor<float> bF = bufB.Get<float>();
+    LocalTensor<float> ones = bufOnes.Get<float>();
+    LocalTensor<float> statF = bufStatF.Get<float>();
+    const bool alignedStatSlot = ((blockRows_ & 7) == 0);
+    // statCount_ is a multiple of blockRows_; when blockRows_ is 8 or 16, statF[statCount_] is 32B aligned.
+    // For blockRows_ = 2 or 4 (N > 1024), reduce into 32B-aligned tmp buffers and copy into statF on Scalar.
+    LocalTensor<float> meanDst = alignedStatSlot ? statF[static_cast<int32_t>(statCount_)] : bufTmpMean.Get<float>();
+    LocalTensor<float> rstdDst = alignedStatSlot ? statF[MIDN_STAT_BATCH + static_cast<int32_t>(statCount_)] : bufTmpRstd.Get<float>();
+    const int32_t n = static_cast<int32_t>(normNum_);
+    const int32_t rowsI32 = static_cast<int32_t>(rows);
+    const bool aligned64 = ((n & 63) == 0);
+    const uint8_t rowRep = static_cast<uint8_t>(n >> 6);
+    float means[MIDN_MAX_ROWS];
+    float rstds[MIDN_MAX_ROWS];
+
+    // Pass 1: whole-block row sums -> mean directly in meanDst[0..rows-1].
+    ReduceRows(meanDst, xb, rows);
+    PipeBarrier<PIPE_V>();
+    Muls(meanDst, meanDst, invNormNum_, rowsI32);
+    SetFlag<HardEvent::V_S>(EVENT_ID0);
+    WaitFlag<HardEvent::V_S>(EVENT_ID0);
+    for (int64_t r = 0; r < rows; ++r) {
+        means[r] = meanDst.GetValue(static_cast<uint32_t>(r));
+        if (!alignedStatSlot) {
+            statF.SetValue(static_cast<uint32_t>(statCount_ + r), means[r]);
+        }
+    }
+
+    // Pass 2a: stage-major centre yb = xb - mean (all rows independent, no intra-loop RAW).
+    if (aligned64) {
+        UnaryRepeatParams uParams;
+        uParams.dstBlkStride = 1;
+        uParams.srcBlkStride = 1;
+        uParams.dstRepStride = 8;
+        uParams.srcRepStride = 8;
+        for (int64_t r = 0; r < rows; ++r) {
+            const int32_t off = static_cast<int32_t>(r) * n;
+            Adds(yb[off], xb[off], -means[r], static_cast<uint64_t>(64), rowRep, uParams);
+        }
+    } else {
+        for (int64_t r = 0; r < rows; ++r) {
+            const int32_t off = static_cast<int32_t>(r) * n;
+            Adds(yb[off], xb[off], -means[r], n);
+        }
+    }
+    PipeBarrier<PIPE_V>();
+
+    // Pass 2b: whole-block squared deviations into xb (xb is dead after Pass 2a;
+    // distinct destination from yb so level-0 multi-repeat Mul is hazard-free).
+    if (aligned64) {
+        BinaryRepeatParams bParams;
+        bParams.dstBlkStride = 1;
+        bParams.src0BlkStride = 1;
+        bParams.src1BlkStride = 1;
+        bParams.dstRepStride = 8;
+        bParams.src0RepStride = 8;
+        bParams.src1RepStride = 8;
+        Mul(xb, yb, yb, static_cast<uint64_t>(64), static_cast<uint8_t>(rowsI32 * rowRep), bParams);
+    } else {
+        Mul(xb, yb, yb, rowsI32 * n);
+    }
+    PipeBarrier<PIPE_V>();
+
+    // Pass 2c: whole-block sum of squares -> rstdDst[0..rows-1], then immediately
+    // release bufX[slot] to MTE2 so block b+2 can prefetch during Pass 3.
+    ReduceRows(rstdDst, xb, rows);
+    if (slot == 0) {
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    } else {
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    }
+    PipeBarrier<PIPE_V>();
+
+    // Exact fp32 var -> rstd directly in rstdDst[0..rows-1] (Sqrt + Div, no low-precision Rsqrt).
+    Muls(rstdDst, rstdDst, invNormNum_, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Adds(rstdDst, rstdDst, epsilon_, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Sqrt(rstdDst, rstdDst, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Div(rstdDst, ones, rstdDst, rowsI32);
+    SetFlag<HardEvent::V_S>(EVENT_ID1);
+    WaitFlag<HardEvent::V_S>(EVENT_ID1);
+    for (int64_t r = 0; r < rows; ++r) {
+        rstds[r] = rstdDst.GetValue(static_cast<uint32_t>(r));
+        if (!alignedStatSlot) {
+            statF.SetValue(static_cast<uint32_t>(MIDN_STAT_BATCH + statCount_ + r), rstds[r]);
+        }
+    }
+
+    // Pass 3: stage-major y = ((x - mean) * rstd) * gamma + beta in yb (= bufOut[slot]).
+    if (aligned64) {
+        UnaryRepeatParams uParams;
+        uParams.dstBlkStride = 1;
+        uParams.srcBlkStride = 1;
+        uParams.dstRepStride = 8;
+        uParams.srcRepStride = 8;
+        for (int64_t r = 0; r < rows; ++r) {
+            const int32_t off = static_cast<int32_t>(r) * n;
+            Muls(yb[off], yb[off], rstds[r], static_cast<uint64_t>(64), rowRep, uParams);
+        }
+    } else {
+        for (int64_t r = 0; r < rows; ++r) {
+            const int32_t off = static_cast<int32_t>(r) * n;
+            Muls(yb[off], yb[off], rstds[r], n);
+        }
+    }
+    PipeBarrier<PIPE_V>();
+    for (int64_t r = 0; r < rows; ++r) {
+        const int32_t off = static_cast<int32_t>(r) * n;
+        Mul(yb[off], yb[off], gF, n);
+    }
+    PipeBarrier<PIPE_V>();
+    for (int64_t r = 0; r < rows; ++r) {
+        const int32_t off = static_cast<int32_t>(r) * n;
+        Add(yb[off], yb[off], bF, n);
+    }
+    statCount_ += rows;
+}
+
+__aicore__ inline void LayerNormV3MidN::FlushStats(int64_t statBase, int64_t statCount)
+{
+    // Precondition: 0 < statCount <= MIDN_STAT_BATCH.  When blockRows_ < 8,
+    // Scalar wrote into bufStatF so wait S_V unconditionally (SYNC-08).
+    LocalTensor<float> statF = bufStatF.Get<float>();
+    SetFlag<HardEvent::S_V>(EVENT_ID2);
+    WaitFlag<HardEvent::S_V>(EVENT_ID2);
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID2);
+    WaitFlag<HardEvent::V_MTE3>(EVENT_ID2);
+    if (hasMean_) {
+        DataCopyExtParams p(static_cast<uint16_t>(1),
+                            static_cast<uint32_t>(statCount * static_cast<int64_t>(sizeof(float))),
+                            static_cast<uint32_t>(0), static_cast<uint32_t>(0), static_cast<uint32_t>(0));
+        DataCopyPad(gmMean[statBase], statF, p);
+    }
+    if (hasRstd_) {
+        LocalTensor<float> rstdT = statF[MIDN_STAT_BATCH];
+        DataCopyExtParams p(static_cast<uint16_t>(1),
+                            static_cast<uint32_t>(statCount * static_cast<int64_t>(sizeof(float))),
+                            static_cast<uint32_t>(0), static_cast<uint32_t>(0), static_cast<uint32_t>(0));
+        DataCopyPad(gmRstd[statBase], rstdT, p);
+    }
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+}
+
+__aicore__ inline void LayerNormV3MidN::ProcessMidN()
+{
+    // Pre-mark both output slots free for Vector and input slot 1 free for MTE2.
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+
+    // Overlap gamma/beta load with block 0 prefetch on MTE2.
+    LoadParams();
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
+
+    const int64_t totalBlocks = (rowCount_ + blockRows_ - 1) / blockRows_;
+    const int64_t rows0 = (rowCount_ < blockRows_) ? rowCount_ : blockRows_;
+    LoadBlock(0, rowStart_, rows0);
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
+
+    statCount_ = 0;
+    int64_t statBase = rowStart_;
+    for (int64_t b = 0; b < totalBlocks; ++b) {
+        const int32_t p = static_cast<int32_t>(b & 1);
+        const int32_t np = p ^ 1;
+        const int64_t rowBase = rowStart_ + b * blockRows_;
+        int64_t rows = rowCount_ - b * blockRows_;
+        if (rows > blockRows_) {
+            rows = blockRows_;
+        }
+
+        // The 256-row statistic batch never straddles a block.
+        if (statCount_ > 0 && statCount_ + rows > MIDN_STAT_BATCH) {
+            FlushStats(statBase, statCount_);
+            statCount_ = 0;
+        }
+        if (statCount_ == 0) {
+            statBase = rowBase;
+        }
+
+        // Prefetch block b+1 into slot np while Vector computes block b on slot p.
+        if (b + 1 < totalBlocks) {
+            const int64_t nextRowBase = rowBase + rows;
+            int64_t nextRows = rowCount_ - (b + 1) * blockRows_;
+            if (nextRows > blockRows_) {
+                nextRows = blockRows_;
+            }
+            if (np == 0) {
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+                LoadBlock(0, nextRowBase, nextRows);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            } else {
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+                LoadBlock(1, nextRowBase, nextRows);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
+            }
+        }
+
+        if (p == 0) {
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        } else {
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+        }
+
+        // Releases V_MTE2(p) internally right after Pass 2c finishes reading bufX[p].
+        ComputeBlock(p, rows);
+
+        if (p == 0) {
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            StoreBlock(0, rowBase, rows);
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        } else {
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID1);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID1);
+            StoreBlock(1, rowBase, rows);
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+        }
+
+        if (statCount_ == MIDN_STAT_BATCH) {
+            FlushStats(statBase, statCount_);
+            statCount_ = 0;
+        }
+    }
+
+    if (statCount_ > 0) {
+        FlushStats(statBase, statCount_);
+    }
+
+    // Drain remaining balanced flags (guaranteed 1 pending each for all totalBlocks >= 1).
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+}
+
+} // namespace NsLayerNormV3
+
+
+#define LAYERNORMV3_MIDN_RUN(x, g, b, y, m, r, td)                       \
+    do {                                                                 \
+        NsLayerNormV3::LayerNormV3MidN op;                               \
+        op.InitMidN((x), (g), (b), (y), (m), (r), (td));                 \
+        if (!op.MidNEmpty()) {                                           \
+            op.ProcessMidN();                                            \
+        }                                                                \
+    } while (0)
+#else
+#define LAYERNORMV3_MIDN_RUN(x, g, b, y, m, r, td) \
+    do {                                           \
+    } while (0)
+#endif
+// The fp16 mid-N instance is parsed only by the key-5 translation unit.
+#if defined(TILING_KEY_VAR) && (TILING_KEY_VAR == 5UL)
+#define LAYERNORMV3_F16MIDN_INSTANCE 1
+/*!
+ * \file layer_norm_v3_f16midn.h
+ * \brief LayerNormV3 fp16 mid-N M-heavy block template (TilingKey 5).
+ *
+ * Compiled only into the key-5 translation unit (see
+ * layer_norm_v3_tiling_key.h: the header is included only when
+ * TILING_KEY_VAR == 5).  The frozen key-0/1/2/3/4 translation units are
+ * untouched and their kernel objects stay byte-identical.
+ *
+ * Shape handled here: fp16 x/gamma/beta/mean/rstd, paramMode 0, one whole row
+ * resident in UB (tileNum == 1), 256 <= N <= 1024, totalRows >= 4*usedCoreNum.
+ *
+ * What changes with respect to the frozen per-row `ComputeF16Row` keepRow path
+ * is the block granularity only: one block of R rows is loaded by one
+ * DataCopyPad, all R per-row reductions are issued back to back and consumed
+ * after a single V->S round trip, and the R result rows are written back by one
+ * DataCopyPad.  The per-row fp16 quantisation chain is copied verbatim:
+ *
+ *   s1   = ReduceSum(CastToF32(x))                        (fp32 accumulation)
+ *   mean = fp16(s1 / N)                                   (meanOut, for y)
+ *   meanVar = fp16(fp16(s1) / N)                          (for the variance)
+ *   sq   = fp16(x - meanVar) * fp16(x - meanVar)          (fp16 subtract/square)
+ *   s2   = ReduceSum(CastToF32(sq))                       (fp32 accumulation)
+ *   var  = fp16(fp16(s2) / N)
+ *   std  = fp16(sqrt(fp16(var + eps)))                    (fp32 sqrt of the fp16 value)
+ *   rstd = fp16(1 / std)
+ *   y    = fp16((fp16(x - mean) * rstd) * gamma + beta)   (fp16, frozen order)
+ *
+ * Every per-row operator keeps the frozen operand order, dtype and rounding
+ * point, so the outputs are bit-for-bit identical to the frozen path: only the
+ * issue granularity (one block DMA / one V-S round trip per R rows instead of
+ * one per row) and the per-block staging differ.
+ *
+ * Cross-pipe protocol per block (single buffer set, no early return anywhere):
+ *   MTE2 block load -> MTE2_V -> per-row reduce -> V_S -> scalar means ->
+ *   S_V -> per-row fp16 square + reduce -> V_S -> scalar var -> S_V ->
+ *   batched Sqrt -> V_S -> scalar rstd -> S_V -> per-row y -> V_MTE3 ->
+ *   MTE3 block store -> MTE3_MTE2 -> next block.
+ */
+
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "layer_norm_v3_tiling_data.h"
+
+namespace NsLayerNormV3 {
+
+using namespace AscendC;
+
+// Rows staged by one block DMA.  The tiling side sets blockRows (16/8/4/2) from
+// the double-buffered UB budget (<= 136 KB < 176 KB).
+constexpr int32_t F16MIDN_MAX_ROWS = 16;
+// mean/rstd staging batch, identical to the frozen STAT_BATCH.
+constexpr int32_t F16MIDN_STAT_BATCH = 256;
+
+class LayerNormV3F16MidN {
+public:
+    __aicore__ inline LayerNormV3F16MidN() {}
+
+    __aicore__ inline void InitF16MidN(GM_ADDR x, GM_ADDR gamma, GM_ADDR beta, GM_ADDR y, GM_ADDR mean,
+                                       GM_ADDR rstd, const LayerNormV3TilingData* tilingData);
+    __aicore__ inline void ProcessF16MidN();
+    // Empty tiling / idle core test, hoisted out of ProcessF16MidN so that the
+    // routine itself carries no early return (SYNC-08).
+    __aicore__ inline bool F16MidNEmpty() const
+    {
+        return totalRows_ <= 0 || normNum_ <= 0 || rowCount_ <= 0;
+    }
+
+private:
+    __aicore__ inline LocalTensor<half> GetX(int32_t slot)
+    {
+        return (slot == 0) ? bufX0.Get<half>() : bufX1.Get<half>();
+    }
+    __aicore__ inline LocalTensor<half> GetOut(int32_t slot)
+    {
+        return (slot == 0) ? bufOut0.Get<half>() : bufOut1.Get<half>();
+    }
+    __aicore__ inline void LoadParams();
+    __aicore__ inline void LoadBlock(int32_t slot, int64_t rowBase, int64_t rows);
+    __aicore__ inline void ReduceRows(const LocalTensor<float>& dst, const LocalTensor<float>& src,
+                                      int64_t rows);
+    __aicore__ inline void ComputeBlock(int32_t slot, int64_t rows);
+    __aicore__ inline void StoreBlock(int32_t slot, int64_t rowBase, int64_t rows);
+    __aicore__ inline void FlushStats(int64_t statBase, int64_t statCount);
+
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> bufX0;      // R * N half: ping-pong input block 0
+    TBuf<TPosition::VECCALC> bufX1;      // R * N half: ping-pong input block 1
+    TBuf<TPosition::VECCALC> bufOut0;    // R * N half: ping-pong output block 0
+    TBuf<TPosition::VECCALC> bufOut1;    // R * N half: ping-pong output block 1
+    TBuf<TPosition::VECCALC> bufSq;      // R * N half: whole-block squared deviations
+    TBuf<TPosition::VECCALC> bufX32;     // R * N float: whole-block widening Cast landing slot
+    TBuf<TPosition::VECCALC> bufWork;    // 512 floats (2 KB): WholeReduceSum / ReduceSum scratch
+    TBuf<TPosition::VECCALC> bufRed;     // R * 8 floats: fallback ReduceSum destinations
+    TBuf<TPosition::VECCALC> bufSum1;    // R * 8 floats: Pass 1 sum / Pass 2 var->rstd chain
+    TBuf<TPosition::VECCALC> bufMeanH;   // R * 8 half: meanOutH vector staging
+    TBuf<TPosition::VECCALC> bufMeanVarH;// R * 8 half: meanVar vector staging
+    TBuf<TPosition::VECCALC> bufRstdH;   // R * 8 half: rstdH vector staging
+    TBuf<TPosition::VECCALC> bufOffs;    // R uint32_t: Gather offsets for unaligned N
+    TBuf<TPosition::VECCALC> bufG;       // N half: gamma
+    TBuf<TPosition::VECCALC> bufB;       // N half: beta
+    TBuf<TPosition::VECCALC> bufStatT;   // 2 * STAT_BATCH half: DMA source for mean/rstd
+
+    GlobalTensor<half> gmX;
+    GlobalTensor<half> gmG;
+    GlobalTensor<half> gmB;
+    GlobalTensor<float> gmGf;
+    GlobalTensor<float> gmBf;
+    GlobalTensor<half> gmY;
+    GlobalTensor<half> gmMean;
+    GlobalTensor<half> gmRstd;
+
+    int64_t totalRows_ = 0;
+    int64_t normNum_ = 0;
+    int64_t blockRows_ = 0;
+    int64_t rowStart_ = 0;
+    int64_t rowCount_ = 0;
+    int64_t statCount_ = 0;
+    float epsilon_ = 1e-5f;
+    float invNormNum_ = 0.0f;
+    bool paramF32_ = false;
+    bool hasMean_ = false;
+    bool hasRstd_ = false;
+};
+
+__aicore__ inline void LayerNormV3F16MidN::InitF16MidN(GM_ADDR x, GM_ADDR gamma, GM_ADDR beta, GM_ADDR y,
+                                                       GM_ADDR mean, GM_ADDR rstd,
+                                                       const LayerNormV3TilingData* tilingData)
+{
+    totalRows_ = tilingData->totalRows;
+    normNum_ = tilingData->normNum;
+    blockRows_ = tilingData->blockRows;
+    invNormNum_ = tilingData->invNormNum;
+    epsilon_ = tilingData->epsilon;
+    paramF32_ = (tilingData->paramDtypeKind == 1);
+    hasMean_ = (mean != nullptr) && (totalRows_ > 0);
+    hasRstd_ = (rstd != nullptr) && (totalRows_ > 0);
+
+    if (blockRows_ < 1) {
+        blockRows_ = 1;
+    }
+    if (blockRows_ > F16MIDN_MAX_ROWS) {
+        blockRows_ = F16MIDN_MAX_ROWS;
+    }
+
+    gmX.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(x), totalRows_ * normNum_);
+    gmG.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(gamma), normNum_);
+    gmB.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(beta), normNum_);
+    if (paramF32_) {
+        gmGf.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(gamma), normNum_);
+        gmBf.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(beta), normNum_);
+    }
+    gmY.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(y), totalRows_ * normNum_);
+    if (hasMean_) {
+        gmMean.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(mean), totalRows_);
+    }
+    if (hasRstd_) {
+        gmRstd.SetGlobalBuffer(reinterpret_cast<__gm__ half*>(rstd), totalRows_);
+    }
+
+    const int64_t blockIdx = static_cast<int64_t>(GetBlockIdx());
+    const int64_t usedCoreNum = tilingData->usedCoreNum;
+    const int64_t rowsPerCore = tilingData->rowsPerCore;
+    const int64_t remainder = tilingData->rowsRemainder;
+    rowStart_ = blockIdx * rowsPerCore + ((blockIdx < remainder) ? blockIdx : remainder);
+    rowCount_ = rowsPerCore + ((blockIdx < remainder) ? 1 : 0);
+    if (blockIdx >= usedCoreNum) {
+        rowCount_ = 0;
+    }
+
+    const int64_t halfBlockBytes =
+        ((blockRows_ * normNum_ * static_cast<int64_t>(sizeof(half)) + 31) / 32) * 32;
+    const int64_t f32BlockBytes =
+        ((blockRows_ * normNum_ * static_cast<int64_t>(sizeof(float)) + 31) / 32) * 32;
+    const int64_t paramElemBytes = paramF32_ ? static_cast<int64_t>(sizeof(float))
+                                             : static_cast<int64_t>(sizeof(half));
+    const int64_t paramBytes =
+        ((normNum_ * paramElemBytes + 31) / 32) * 32;
+    const int64_t offsBytes =
+        ((blockRows_ * static_cast<int64_t>(sizeof(uint32_t)) + 31) / 32) * 32;
+    const uint32_t statVecF32 = static_cast<uint32_t>(blockRows_ * 8 * static_cast<int64_t>(sizeof(float)));
+    const uint32_t statVecH = static_cast<uint32_t>(blockRows_ * 16 * static_cast<int64_t>(sizeof(half)));
+
+    pipe.InitBuffer(bufX0, static_cast<uint32_t>(halfBlockBytes));
+    pipe.InitBuffer(bufX1, static_cast<uint32_t>(halfBlockBytes));
+    pipe.InitBuffer(bufOut0, static_cast<uint32_t>(halfBlockBytes));
+    pipe.InitBuffer(bufOut1, static_cast<uint32_t>(halfBlockBytes));
+    pipe.InitBuffer(bufSq, static_cast<uint32_t>(halfBlockBytes));
+    pipe.InitBuffer(bufX32, static_cast<uint32_t>(f32BlockBytes));
+    pipe.InitBuffer(bufWork, static_cast<uint32_t>(512 * static_cast<int64_t>(sizeof(float))));
+    pipe.InitBuffer(bufRed, statVecF32);
+    pipe.InitBuffer(bufSum1, statVecF32);
+    pipe.InitBuffer(bufMeanH, statVecH);
+    pipe.InitBuffer(bufMeanVarH, statVecH);
+    pipe.InitBuffer(bufRstdH, statVecH);
+    pipe.InitBuffer(bufOffs, static_cast<uint32_t>(offsBytes));
+    pipe.InitBuffer(bufG, static_cast<uint32_t>(paramBytes));
+    pipe.InitBuffer(bufB, static_cast<uint32_t>(paramBytes));
+    pipe.InitBuffer(bufStatT,
+                    static_cast<uint32_t>(2 * F16MIDN_STAT_BATCH * static_cast<int64_t>(sizeof(half))));
+
+    LocalTensor<uint32_t> offs = bufOffs.Get<uint32_t>();
+    for (int64_t i = 0; i < blockRows_; ++i) {
+        offs.SetValue(static_cast<uint32_t>(i), static_cast<uint32_t>(i * 32));
+    }
+    SetFlag<HardEvent::S_V>(EVENT_ID0);
+    WaitFlag<HardEvent::S_V>(EVENT_ID0);
+}
+
+__aicore__ inline void LayerNormV3F16MidN::LoadParams()
+{
+    if (paramF32_) {
+        LocalTensor<float> g = bufG.Get<float>();
+        LocalTensor<float> b = bufB.Get<float>();
+        if ((normNum_ & 7) == 0) {
+            DataCopy(g, gmGf[0], static_cast<uint32_t>(normNum_));
+            DataCopy(b, gmBf[0], static_cast<uint32_t>(normNum_));
+        } else {
+            DataCopyExtParams p(static_cast<uint16_t>(1), static_cast<uint32_t>(normNum_ * sizeof(float)),
+                                static_cast<uint32_t>(0), static_cast<uint32_t>(0), static_cast<uint32_t>(0));
+            DataCopyPadExtParams<float> pad;
+            DataCopyPad(g, gmGf[0], p, pad);
+            DataCopyPad(b, gmBf[0], p, pad);
+        }
+        return;
+    }
+    LocalTensor<half> g = bufG.Get<half>();
+    LocalTensor<half> b = bufB.Get<half>();
+    if ((normNum_ & 15) == 0) {
+        DataCopy(g, gmG[0], static_cast<uint32_t>(normNum_));
+        DataCopy(b, gmB[0], static_cast<uint32_t>(normNum_));
+    } else {
+        DataCopyExtParams p(static_cast<uint16_t>(1), static_cast<uint32_t>(normNum_ * sizeof(half)),
+                            static_cast<uint32_t>(0), static_cast<uint32_t>(0), static_cast<uint32_t>(0));
+        DataCopyPadExtParams<half> pad;
+        DataCopyPad(g, gmG[0], p, pad);
+        DataCopyPad(b, gmB[0], p, pad);
+    }
+}
+
+__aicore__ inline void LayerNormV3F16MidN::LoadBlock(int32_t slot, int64_t rowBase, int64_t rows)
+{
+    LocalTensor<half> xb = GetX(slot);
+    if ((normNum_ & 15) == 0) {
+        DataCopy(xb, gmX[rowBase * normNum_], static_cast<uint32_t>(rows * normNum_));
+    } else {
+        DataCopyExtParams p(static_cast<uint16_t>(rows), static_cast<uint32_t>(normNum_ * sizeof(half)),
+                            static_cast<uint32_t>(0), static_cast<uint32_t>(0), static_cast<uint32_t>(0));
+        DataCopyPadExtParams<half> pad;
+        DataCopyPad(xb, gmX[rowBase * normNum_], p, pad);
+    }
+}
+
+__aicore__ inline void LayerNormV3F16MidN::StoreBlock(int32_t slot, int64_t rowBase, int64_t rows)
+{
+    LocalTensor<half> yb = GetOut(slot);
+    if ((normNum_ & 15) == 0) {
+        DataCopy(gmY[rowBase * normNum_], yb, static_cast<uint32_t>(rows * normNum_));
+    } else {
+        DataCopyExtParams p(static_cast<uint16_t>(rows), static_cast<uint32_t>(normNum_ * sizeof(half)),
+                            static_cast<uint32_t>(0), static_cast<uint32_t>(0), static_cast<uint32_t>(0));
+        DataCopyPad(gmY[rowBase * normNum_], yb, p);
+    }
+}
+
+__aicore__ inline void LayerNormV3F16MidN::ReduceRows(const LocalTensor<float>& dst,
+                                                      const LocalTensor<float>& src,
+                                                      int64_t rows)
+{
+    LocalTensor<float> work = bufWork.Get<float>();
+    const int32_t n = static_cast<int32_t>(normNum_);
+    if ((n & 511) == 0) {
+        const int32_t repsPerRow = n >> 6;
+        const int32_t slotBlocks = repsPerRow >> 3;
+        WholeReduceSum(work, src, 64, static_cast<int32_t>(rows) * repsPerRow, 1, 1, 8);
+        PipeBarrier<PIPE_V>();
+        WholeReduceSum(dst, work, repsPerRow, static_cast<int32_t>(rows), 1, 1, slotBlocks);
+    } else if ((n & 63) == 0) {
+        const int32_t repsPerRow = n >> 6;
+        const int32_t slotElems = (repsPerRow + 7) & (~7);
+        const int32_t slotBlocks = slotElems >> 3;
+        for (int64_t r = 0; r < rows; ++r) {
+            WholeReduceSum(work[static_cast<int32_t>(r) * slotElems],
+                           src[static_cast<int32_t>(r) * n],
+                           64, repsPerRow, 1, 1, 8);
+        }
+        PipeBarrier<PIPE_V>();
+        WholeReduceSum(dst, work, repsPerRow, static_cast<int32_t>(rows), 1, 1, slotBlocks);
+    } else {
+        LocalTensor<float> red = bufRed.Get<float>();
+        LocalTensor<uint32_t> offs = bufOffs.Get<uint32_t>();
+        for (int64_t r = 0; r < rows; ++r) {
+            ReduceSum(red[static_cast<int32_t>(r) * 8], src[static_cast<int32_t>(r) * n], work, n);
+        }
+        PipeBarrier<PIPE_V>();
+        Gather(dst, red, offs, 0, static_cast<uint32_t>(rows));
+    }
+}
+
+__aicore__ inline void LayerNormV3F16MidN::ComputeBlock(int32_t slot, int64_t rows)
+{
+    LocalTensor<half> xb = GetX(slot);
+    LocalTensor<half> yb = GetOut(slot);
+    LocalTensor<half> sq = bufSq.Get<half>();
+    LocalTensor<float> x32 = bufX32.Get<float>();
+    LocalTensor<float> sum1 = bufSum1.Get<float>();
+    LocalTensor<float> work = bufWork.Get<float>();
+    LocalTensor<half> meanOutHV = bufMeanH.Get<half>();
+    LocalTensor<half> meanVarHV = bufMeanVarH.Get<half>();
+    LocalTensor<half> rstdHV = bufRstdH.Get<half>();
+    LocalTensor<half> gH = bufG.Get<half>();
+    LocalTensor<half> bH = bufB.Get<half>();
+    LocalTensor<half> statT = bufStatT.Get<half>();
+    const int32_t n = static_cast<int32_t>(normNum_);
+    const int32_t rowsI32 = static_cast<int32_t>(rows);
+    const int32_t totalElems = rowsI32 * n;
+    const bool aligned128 = ((n & 127) == 0);
+    const uint8_t rowRepH = static_cast<uint8_t>(n >> 7);
+    half meanOutH[F16MIDN_MAX_ROWS];
+    half meanVar[F16MIDN_MAX_ROWS];
+    half rstdH[F16MIDN_MAX_ROWS];
+
+    // Pass 1: whole-block fp16 -> fp32 Cast + 2-stage WholeReduceSum, then exact
+    // vectorized fp16 rounding chain: meanOutH = half(s1/N), meanVar = half(float(half(s1))/N).
+    Cast(x32, xb, RoundMode::CAST_NONE, totalElems);
+    PipeBarrier<PIPE_V>();
+    ReduceRows(sum1, x32, rows);
+    PipeBarrier<PIPE_V>();
+    Muls(work, sum1, invNormNum_, rowsI32);
+    Cast(meanVarHV, sum1, RoundMode::CAST_RINT, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Cast(meanOutHV, work, RoundMode::CAST_RINT, rowsI32);
+    Cast(work, meanVarHV, RoundMode::CAST_NONE, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Muls(work, work, invNormNum_, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Cast(meanVarHV, work, RoundMode::CAST_RINT, rowsI32);
+
+    // Stage meanOut into bufStatT[statCount_] on Vector when 32B-aligned (statCount_%16==0),
+    // otherwise copy via Scalar in the already-scheduled V_S loop below.
+    const bool alignedStatSlot = ((statCount_ & 15) == 0);
+    if (alignedStatSlot) {
+        Adds(statT[static_cast<int32_t>(statCount_)], meanOutHV, static_cast<half>(0.0f), rowsI32);
+    }
+
+    SetFlag<HardEvent::V_S>(EVENT_ID0);
+    WaitFlag<HardEvent::V_S>(EVENT_ID0);
+    for (int64_t r = 0; r < rows; ++r) {
+        meanOutH[r] = meanOutHV.GetValue(static_cast<uint32_t>(r));
+        meanVar[r] = meanVarHV.GetValue(static_cast<uint32_t>(r));
+        if (!alignedStatSlot) {
+            statT.SetValue(static_cast<uint32_t>(statCount_ + r), meanOutH[r]);
+        }
+    }
+
+    // Pass 2: stage-major sq = half(x - meanVar)^2, widened to fp32 -> 2-stage WholeReduceSum.
+    if (aligned128) {
+        UnaryRepeatParams uParams;
+        uParams.dstBlkStride = 1;
+        uParams.srcBlkStride = 1;
+        uParams.dstRepStride = 8;
+        uParams.srcRepStride = 8;
+        for (int64_t r = 0; r < rows; ++r) {
+            const int32_t off = static_cast<int32_t>(r) * n;
+            Adds(yb[off], xb[off], static_cast<half>(-static_cast<float>(meanVar[r])),
+                 static_cast<uint64_t>(128), rowRepH, uParams);
+        }
+    } else {
+        for (int64_t r = 0; r < rows; ++r) {
+            const int32_t off = static_cast<int32_t>(r) * n;
+            Adds(yb[off], xb[off], static_cast<half>(-static_cast<float>(meanVar[r])), n);
+        }
+    }
+    PipeBarrier<PIPE_V>();
+    Mul(sq, yb, yb, totalElems);
+    PipeBarrier<PIPE_V>();
+    Cast(x32, sq, RoundMode::CAST_NONE, totalElems);
+    PipeBarrier<PIPE_V>();
+    ReduceRows(sum1, x32, rows);
+    PipeBarrier<PIPE_V>();
+
+    // Vectorized exact fp16 variance -> std -> rstd chain on rows elements:
+    // varH = half(float(half(s2))/N); varEps = half(float(varH)+eps);
+    // stdH = half(sqrt(float(varEps))); rstdH = half(1/float(stdH)).
+    Cast(rstdHV, sum1, RoundMode::CAST_RINT, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Cast(sum1, rstdHV, RoundMode::CAST_NONE, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Muls(sum1, sum1, invNormNum_, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Cast(rstdHV, sum1, RoundMode::CAST_RINT, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Cast(sum1, rstdHV, RoundMode::CAST_NONE, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Adds(sum1, sum1, epsilon_, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Cast(rstdHV, sum1, RoundMode::CAST_RINT, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Cast(sum1, rstdHV, RoundMode::CAST_NONE, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Sqrt(sum1, sum1, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Cast(rstdHV, sum1, RoundMode::CAST_RINT, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Cast(sum1, rstdHV, RoundMode::CAST_NONE, rowsI32);
+    Duplicate(work, 1.0f, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Div(sum1, work, sum1, rowsI32);
+    PipeBarrier<PIPE_V>();
+    Cast(rstdHV, sum1, RoundMode::CAST_RINT, rowsI32);
+    PipeBarrier<PIPE_V>();
+    if (alignedStatSlot) {
+        Adds(statT[F16MIDN_STAT_BATCH + static_cast<int32_t>(statCount_)], rstdHV, static_cast<half>(0.0f), rowsI32);
+    }
+
+    SetFlag<HardEvent::V_S>(EVENT_ID1);
+    WaitFlag<HardEvent::V_S>(EVENT_ID1);
+    for (int64_t r = 0; r < rows; ++r) {
+        rstdH[r] = rstdHV.GetValue(static_cast<uint32_t>(r));
+        if (!alignedStatSlot) {
+            statT.SetValue(static_cast<uint32_t>(F16MIDN_STAT_BATCH + statCount_ + r), rstdH[r]);
+        }
+    }
+
+    // Pass 3: stage-major y = ((fp16(x - meanOutH) * rstdH) * gamma) + beta.
+    // Release bufX[slot] right after reading xb in the first loop.
+    if (aligned128) {
+        UnaryRepeatParams uParams;
+        uParams.dstBlkStride = 1;
+        uParams.srcBlkStride = 1;
+        uParams.dstRepStride = 8;
+        uParams.srcRepStride = 8;
+        for (int64_t r = 0; r < rows; ++r) {
+            const int32_t off = static_cast<int32_t>(r) * n;
+            Adds(yb[off], xb[off], static_cast<half>(-static_cast<float>(meanOutH[r])),
+                 static_cast<uint64_t>(128), rowRepH, uParams);
+        }
+    } else {
+        for (int64_t r = 0; r < rows; ++r) {
+            const int32_t off = static_cast<int32_t>(r) * n;
+            Adds(yb[off], xb[off], static_cast<half>(-static_cast<float>(meanOutH[r])), n);
+        }
+    }
+    if (slot == 0) {
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    } else {
+        SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+    }
+    PipeBarrier<PIPE_V>();
+    if (aligned128) {
+        UnaryRepeatParams uParams;
+        uParams.dstBlkStride = 1;
+        uParams.srcBlkStride = 1;
+        uParams.dstRepStride = 8;
+        uParams.srcRepStride = 8;
+        for (int64_t r = 0; r < rows; ++r) {
+            const int32_t off = static_cast<int32_t>(r) * n;
+            Muls(yb[off], yb[off], rstdH[r], static_cast<uint64_t>(128), rowRepH, uParams);
+        }
+    } else {
+        for (int64_t r = 0; r < rows; ++r) {
+            const int32_t off = static_cast<int32_t>(r) * n;
+            Muls(yb[off], yb[off], rstdH[r], n);
+        }
+    }
+    PipeBarrier<PIPE_V>();
+    if (!paramF32_) {
+        for (int64_t r = 0; r < rows; ++r) {
+            const int32_t off = static_cast<int32_t>(r) * n;
+            Mul(yb[off], yb[off], gH, n);
+        }
+        PipeBarrier<PIPE_V>();
+        for (int64_t r = 0; r < rows; ++r) {
+            const int32_t off = static_cast<int32_t>(r) * n;
+            Add(yb[off], yb[off], bH, n);
+        }
+    } else {
+        Cast(x32, yb, RoundMode::CAST_NONE, totalElems);
+        PipeBarrier<PIPE_V>();
+        LocalTensor<float> gF = bufG.Get<float>();
+        LocalTensor<float> bF = bufB.Get<float>();
+        for (int64_t r = 0; r < rows; ++r) {
+            const int32_t off = static_cast<int32_t>(r) * n;
+            Mul(x32[off], x32[off], gF, n);
+        }
+        PipeBarrier<PIPE_V>();
+        for (int64_t r = 0; r < rows; ++r) {
+            const int32_t off = static_cast<int32_t>(r) * n;
+            Add(x32[off], x32[off], bF, n);
+        }
+        PipeBarrier<PIPE_V>();
+        Cast(yb, x32, RoundMode::CAST_RINT, totalElems);
+    }
+    statCount_ += rows;
+}
+
+__aicore__ inline void LayerNormV3F16MidN::FlushStats(int64_t statBase, int64_t statCount)
+{
+    // Precondition: 0 < statCount <= F16MIDN_STAT_BATCH.  Vector wrote directly
+    // into bufStatT, so no S_V barrier or extra Cast is needed.
+    LocalTensor<half> statT = bufStatT.Get<half>();
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID2);
+    WaitFlag<HardEvent::V_MTE3>(EVENT_ID2);
+    SetFlag<HardEvent::S_MTE3>(EVENT_ID2);
+    WaitFlag<HardEvent::S_MTE3>(EVENT_ID2);
+    if (hasMean_) {
+        DataCopyExtParams p(static_cast<uint16_t>(1),
+                            static_cast<uint32_t>(statCount * static_cast<int64_t>(sizeof(half))),
+                            static_cast<uint32_t>(0), static_cast<uint32_t>(0), static_cast<uint32_t>(0));
+        DataCopyPad(gmMean[statBase], statT, p);
+    }
+    if (hasRstd_) {
+        LocalTensor<half> rstdT = statT[F16MIDN_STAT_BATCH];
+        DataCopyExtParams p(static_cast<uint16_t>(1),
+                            static_cast<uint32_t>(statCount * static_cast<int64_t>(sizeof(half))),
+                            static_cast<uint32_t>(0), static_cast<uint32_t>(0), static_cast<uint32_t>(0));
+        DataCopyPad(gmRstd[statBase], rstdT, p);
+    }
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID2);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID2);
+}
+
+__aicore__ inline void LayerNormV3F16MidN::ProcessF16MidN()
+{
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    SetFlag<HardEvent::V_MTE2>(EVENT_ID1);
+
+    LoadParams();
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID2);
+
+    const int64_t totalBlocks = (rowCount_ + blockRows_ - 1) / blockRows_;
+    const int64_t rows0 = (rowCount_ < blockRows_) ? rowCount_ : blockRows_;
+    LoadBlock(0, rowStart_, rows0);
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID2);
+
+    statCount_ = 0;
+    int64_t statBase = rowStart_;
+    for (int64_t b = 0; b < totalBlocks; ++b) {
+        const int32_t p = static_cast<int32_t>(b & 1);
+        const int32_t np = p ^ 1;
+        const int64_t rowBase = rowStart_ + b * blockRows_;
+        int64_t rows = rowCount_ - b * blockRows_;
+        if (rows > blockRows_) {
+            rows = blockRows_;
+        }
+
+        if (statCount_ > 0 && statCount_ + rows > F16MIDN_STAT_BATCH) {
+            FlushStats(statBase, statCount_);
+            statCount_ = 0;
+        }
+        if (statCount_ == 0) {
+            statBase = rowBase;
+        }
+
+        if (b + 1 < totalBlocks) {
+            const int64_t nextRowBase = rowBase + rows;
+            int64_t nextRows = rowCount_ - (b + 1) * blockRows_;
+            if (nextRows > blockRows_) {
+                nextRows = blockRows_;
+            }
+            if (np == 0) {
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+                LoadBlock(0, nextRowBase, nextRows);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            } else {
+                WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+                LoadBlock(1, nextRowBase, nextRows);
+                SetFlag<HardEvent::MTE2_V>(EVENT_ID1);
+            }
+        }
+
+        if (p == 0) {
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        } else {
+            WaitFlag<HardEvent::MTE2_V>(EVENT_ID1);
+            WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+        }
+
+        ComputeBlock(p, rows);
+
+        if (p == 0) {
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            StoreBlock(0, rowBase, rows);
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID0);
+        } else {
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID1);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID1);
+            StoreBlock(1, rowBase, rows);
+            SetFlag<HardEvent::MTE3_V>(EVENT_ID1);
+        }
+
+        if (statCount_ == F16MIDN_STAT_BATCH) {
+            FlushStats(statBase, statCount_);
+            statCount_ = 0;
+        }
+    }
+
+    if (statCount_ > 0) {
+        FlushStats(statBase, statCount_);
+    }
+
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE3_V>(EVENT_ID1);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE2>(EVENT_ID1);
+}
+
+} // namespace NsLayerNormV3
+
+
+#define LAYERNORMV3_F16MIDN_RUN(x, g, b, y, m, r, td)                    \
+    do {                                                                 \
+        NsLayerNormV3::LayerNormV3F16MidN op;                            \
+        op.InitF16MidN((x), (g), (b), (y), (m), (r), (td));              \
+        if (!op.F16MidNEmpty()) {                                        \
+            op.ProcessF16MidN();                                         \
+        }                                                                \
+    } while (0)
+#else
+#define LAYERNORMV3_F16MIDN_RUN(x, g, b, y, m, r, td) \
+    do {                                              \
+    } while (0)
+#endif
+// The N == 1 instance is parsed only by the key-4 translation unit.
+#if defined(TILING_KEY_VAR) && (TILING_KEY_VAR == 4UL)
+#define LAYERNORMV3_N1_INSTANCE 1
+/*!
+ * \file layer_norm_v3_n1.h
+ * \brief LayerNormV3 N == 1 batched write-back path (TilingKey 4).
+ *
+ * Compiled only into the key-4 translation unit (see
+ * layer_norm_v3_tiling_key.h: the header is included only when
+ * TILING_KEY_VAR == 4).  The frozen key-0/key-1/key-2/key-3 translation units
+ * are untouched and their kernel objects stay byte-identical.
+ *
+ * Shape handled here: fp32 x/gamma/beta/mean/rstd, paramMode 0, normNum == 1,
+ * i.e. the frozen `ProcessOne` fast path (mean == x, var == 0,
+ * rstd == 1/sqrt(eps), y == beta for finite rows).
+ *
+ * What changes with respect to `LayerNormV3<float>::ProcessOne` is the batch
+ * granularity only: the frozen path is bounded by `tileElems` (64 for N == 1),
+ * so it issues four ~256 B DMAs every 64 rows.  This instance keeps the exact
+ * same per-element operator sequence but stages `N1_BATCH` rows per DMA:
+ *
+ *     x32  = Adds(x, 0.0f)                       // frozen CastToF32(float)
+ *     mean = Adds(x32, 0.0f)                     // frozen CastFromF32(float)
+ *     y32  = Adds(Muls(Muls(Sub(x32, x32), rstd), gamma), beta)
+ *     y    = Adds(y32, 0.0f)                     // frozen CastFromF32(float)
+ *     rstd = Adds(Duplicate(rstd), 0.0f)         // frozen Duplicate + cast
+ *
+ * Every operation is elementwise and is issued in the frozen order, so the
+ * outputs are bit-for-bit identical to the frozen path for every input,
+ * including non-finite rows (x - x is NaN for x = +-Inf and is preserved).
+ *
+ * Cross-pipe protocol per batch (single buffer, no early return anywhere):
+ *   MTE2 load -> MTE2_V -> vector chain -> V_MTE3 -> three MTE3 stores ->
+ *   MTE3_MTE2 -> next batch.
+ */
+
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "layer_norm_v3_tiling_data.h"
+
+namespace NsLayerNormV3 {
+
+using namespace AscendC;
+
+// Rows staged per batch.  2048 floats = 8 KB per slot; seven slots plus the
+// 256 B reduction scratch stay well inside the 180224 B UB budget, and the
+// 1e6-row case issues 13 batches per core instead of 391.
+constexpr int64_t N1_BATCH = 2048;
+
+class LayerNormV3N1 {
+public:
+    __aicore__ inline LayerNormV3N1() {}
+
+    __aicore__ inline void InitN1(GM_ADDR x, GM_ADDR gamma, GM_ADDR beta, GM_ADDR y, GM_ADDR mean,
+                                  GM_ADDR rstd, const LayerNormV3TilingData* tilingData);
+    __aicore__ inline void ProcessN1();
+    // Empty tiling / idle core test, hoisted out of ProcessN1 so that the
+    // routine itself carries no early return (SYNC-08).
+    __aicore__ inline bool N1Empty() const
+    {
+        return totalRows_ <= 0 || rowCount_ <= 0;
+    }
+
+private:
+    TPipe pipe;
+    TBuf<TPosition::VECCALC> bufRaw;    // N1_BATCH floats: MTE2 landing slot
+    TBuf<TPosition::VECCALC> bufX32;    // N1_BATCH floats: x -> (x-mean) -> y
+    TBuf<TPosition::VECCALC> bufMean;   // N1_BATCH floats: mean DMA source
+    TBuf<TPosition::VECCALC> bufY;      // N1_BATCH floats: y DMA source
+    TBuf<TPosition::VECCALC> bufRstdF;  // N1_BATCH floats: rstd duplicate
+    TBuf<TPosition::VECCALC> bufRstdT;  // N1_BATCH floats: rstd DMA source
+    TBuf<TPosition::VECCALC> bufRed;    // 64 floats: epsilon/sqrt scratch
+
+    GlobalTensor<float> gmX;
+    GlobalTensor<float> gmG;
+    GlobalTensor<float> gmB;
+    GlobalTensor<float> gmY;
+    GlobalTensor<float> gmMean;
+    GlobalTensor<float> gmRstd;
+
+    int64_t totalRows_ = 0;
+    int64_t rowStart_ = 0;
+    int64_t rowCount_ = 0;
+    float epsilon_ = 1e-5f;
+    bool hasMean_ = false;
+    bool hasRstd_ = false;
+};
+
+__aicore__ inline void LayerNormV3N1::InitN1(GM_ADDR x, GM_ADDR gamma, GM_ADDR beta, GM_ADDR y,
+                                             GM_ADDR mean, GM_ADDR rstd,
+                                             const LayerNormV3TilingData* tilingData)
+{
+    totalRows_ = tilingData->totalRows;
+    epsilon_ = tilingData->epsilon;
+    hasMean_ = (mean != nullptr) && (totalRows_ > 0);
+    hasRstd_ = (rstd != nullptr) && (totalRows_ > 0);
+
+    const int64_t blockIdx = static_cast<int64_t>(GetBlockIdx());
+    const int64_t usedCoreNum = tilingData->usedCoreNum;
+    const int64_t rowsPerCore = tilingData->rowsPerCore;
+    const int64_t remainder = tilingData->rowsRemainder;
+    rowStart_ = blockIdx * rowsPerCore + ((blockIdx < remainder) ? blockIdx : remainder);
+    rowCount_ = rowsPerCore + ((blockIdx < remainder) ? 1 : 0);
+    if (blockIdx >= usedCoreNum) {
+        rowCount_ = 0;
+    }
+
+    gmX.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(x), totalRows_);
+    gmG.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(gamma), 1);
+    gmB.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(beta), 1);
+    gmY.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(y), totalRows_);
+    if (hasMean_) {
+        gmMean.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(mean), totalRows_);
+    }
+    if (hasRstd_) {
+        gmRstd.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(rstd), totalRows_);
+    }
+
+    const uint32_t slot = static_cast<uint32_t>(N1_BATCH * static_cast<int64_t>(sizeof(float)));
+    pipe.InitBuffer(bufRaw, slot);
+    pipe.InitBuffer(bufX32, slot);
+    pipe.InitBuffer(bufMean, slot);
+    pipe.InitBuffer(bufY, slot);
+    pipe.InitBuffer(bufRstdF, slot);
+    pipe.InitBuffer(bufRstdT, slot);
+    pipe.InitBuffer(bufRed, static_cast<uint32_t>(64 * static_cast<int64_t>(sizeof(float))));
+}
+
+__aicore__ inline void LayerNormV3N1::ProcessN1()
+{
+    // mean == x, var == 0 so rstd is the same scalar for every row: exactly the
+    // frozen ProcessOne prologue.
+    LocalTensor<float> red = bufRed.Get<float>();
+    Duplicate(red, epsilon_, 1);
+    Sqrt(red, red, 1);
+    SetFlag<HardEvent::V_S>(EVENT_ID3);
+    WaitFlag<HardEvent::V_S>(EVENT_ID3);
+    const float stddev = red.GetValue(0);
+    const float rstd = 1.0f / stddev;
+    const float gammaVal = gmG.GetValue(0);
+    const float betaVal = gmB.GetValue(0);
+
+    LocalTensor<float> xraw = bufRaw.Get<float>();
+    LocalTensor<float> x32 = bufX32.Get<float>();
+    LocalTensor<float> meanT = bufMean.Get<float>();
+    LocalTensor<float> yT = bufY.Get<float>();
+    LocalTensor<float> rstdF = bufRstdF.Get<float>();
+    LocalTensor<float> rstdT = bufRstdT.Get<float>();
+    DataCopyPadExtParams<float> pad;
+
+    int64_t row = rowStart_;
+    const int64_t end = rowStart_ + rowCount_;
+    while (row < end) {
+        int64_t count = end - row;
+        if (count > N1_BATCH) {
+            count = N1_BATCH;
+        }
+        const int32_t c = static_cast<int32_t>(count);
+        DataCopyExtParams p(static_cast<uint16_t>(1), static_cast<uint32_t>(count * sizeof(float)),
+                            static_cast<uint32_t>(0), static_cast<uint32_t>(0), static_cast<uint32_t>(0));
+        DataCopyPad(xraw, gmX[row], p, pad);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+
+        // Frozen operator sequence, elementwise, count form.
+        Adds(x32, xraw, 0.0f, c);            // CastToF32 (float)
+        if (hasMean_) {
+            Adds(meanT, x32, 0.0f, c);       // CastFromF32 (float)
+        }
+        Sub(x32, x32, x32, c);
+        Muls(x32, x32, rstd, c);
+        Muls(x32, x32, gammaVal, c);
+        Adds(x32, x32, betaVal, c);
+        Adds(yT, x32, 0.0f, c);              // CastFromF32 (float)
+        if (hasRstd_) {
+            Duplicate(rstdF, rstd, c);
+            Adds(rstdT, rstdF, 0.0f, c);     // CastFromF32 (float)
+        }
+
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID1);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID1);
+        if (hasMean_) {
+            DataCopyPad(gmMean[row], meanT, p);
+        }
+        DataCopyPad(gmY[row], yT, p);
+        if (hasRstd_) {
+            DataCopyPad(gmRstd[row], rstdT, p);
+        }
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID2);
+        row += count;
+    }
+}
+
+}  // namespace NsLayerNormV3
+
+
+#define LAYERNORMV3_N1_RUN(x, g, b, y, m, r, td)                         \
+    do {                                                                 \
+        NsLayerNormV3::LayerNormV3N1 op;                                 \
+        op.InitN1((x), (g), (b), (y), (m), (r), (td));                   \
+        if (!op.N1Empty()) {                                             \
+            op.ProcessN1();                                              \
+        }                                                                \
+    } while (0)
+#else
+#define LAYERNORMV3_N1_RUN(x, g, b, y, m, r, td) \
+    do {                                         \
+    } while (0)
+#endif
+
+#ifdef LAYERNORMV3_TINY_INSTANCE
+#define LAYERNORMV3_TINY_RUN(x, g, b, y, m, r, td)                          \
+    do {                                                                    \
+        NsLayerNormV3::LayerNormV3Tiny<float> op;                           \
+        op.Init((x), (g), (b), (y), (m), (r), (td));                        \
+        op.Process();                                                       \
+    } while (0)
+#else
+#define LAYERNORMV3_TINY_RUN(x, g, b, y, m, r, td) \
+    do {                                           \
+    } while (0)
+#endif
+
+#ifdef LAYERNORMV3_LARGE_INSTANCE
+#define LAYERNORMV3_LARGE_RUN(x, g, b, y, m, r, td)                         \
+    do {                                                                    \
+        if ((td)->dtypeKind == 0) {                                         \
+            NsLayerNormV3::LayerNormV3Large<half> op;                       \
+            op.Init((x), (g), (b), (y), (m), (r), (td));                    \
+            op.Process();                                                   \
+        } else {                                                            \
+            NsLayerNormV3::LayerNormV3Large<float> op;                      \
+            op.Init((x), (g), (b), (y), (m), (r), (td));                    \
+            op.Process();                                                   \
+        }                                                                   \
+    } while (0)
+#else
+#define LAYERNORMV3_LARGE_RUN(x, g, b, y, m, r, td) \
+    do {                                            \
+    } while (0)
+#endif
+
+#ifdef LAYERNORMV3_TINY_F16_INSTANCE
+#define LAYERNORMV3_TINY_F16_RUN(x, g, b, y, m, r, td)                      \
+    do {                                                                    \
+        NsLayerNormV3::LayerNormV3Tiny<half> op;                            \
+        op.Init((x), (g), (b), (y), (m), (r), (td));                        \
+        op.Process();                                                       \
+    } while (0)
+#else
+#define LAYERNORMV3_TINY_F16_RUN(x, g, b, y, m, r, td) \
+    do {                                               \
+    } while (0)
+#endif
+
+#ifdef LAYERNORMV3_TINY_BF16_INSTANCE
+#define LAYERNORMV3_TINY_BF16_RUN(x, g, b, y, m, r, td)                     \
+    do {                                                                    \
+        NsLayerNormV3::LayerNormV3Tiny<bfloat16_t> op;                      \
+        op.Init((x), (g), (b), (y), (m), (r), (td));                        \
+        op.Process();                                                       \
+    } while (0)
+#else
+#define LAYERNORMV3_TINY_BF16_RUN(x, g, b, y, m, r, td) \
+    do {                                                \
+    } while (0)
+#endif
+
+#ifdef LAYERNORMV3_BF16COL_INSTANCE
+#define LAYERNORMV3_BF16COL_RUN(x, g, b, y, m, r, td)                      \
+    do {                                                                   \
+        NsLayerNormV3::LayerNormV3Bf16Col op;                              \
+        op.Init((x), (g), (b), (y), (m), (r), (td));                       \
+        op.Process();                                                      \
+    } while (0)
+#else
+#define LAYERNORMV3_BF16COL_RUN(x, g, b, y, m, r, td) \
+    do {                                               \
+    } while (0)
+#endif
+
+ASCENDC_TPL_ARGS_DECL(
+    LayerNormV3,
+    ASCENDC_TPL_UINT_DECL(schMode, ASCENDC_TPL_4_BW, ASCENDC_TPL_UI_LIST, LAYERNORMV3_TPL_SCH_MODE_0,
+                          LAYERNORMV3_TPL_SCH_MODE_1, LAYERNORMV3_TPL_SCH_MODE_2,
+                          LAYERNORMV3_TPL_SCH_MODE_3, LAYERNORMV3_TPL_SCH_MODE_4,
+                          LAYERNORMV3_TPL_SCH_MODE_5, LAYERNORMV3_TPL_SCH_MODE_6,
+                          LAYERNORMV3_TPL_SCH_MODE_7, LAYERNORMV3_TPL_SCH_MODE_8,
+                          LAYERNORMV3_TPL_SCH_MODE_9, LAYERNORMV3_TPL_SCH_MODE_10,
+                          LAYERNORMV3_TPL_SCH_MODE_11));
+
+ASCENDC_TPL_SEL(ASCENDC_TPL_ARGS_SEL(
+    ASCENDC_TPL_UINT_SEL(schMode, ASCENDC_TPL_UI_LIST, LAYERNORMV3_TPL_SCH_MODE_0,
+                         LAYERNORMV3_TPL_SCH_MODE_1, LAYERNORMV3_TPL_SCH_MODE_2,
+                         LAYERNORMV3_TPL_SCH_MODE_3, LAYERNORMV3_TPL_SCH_MODE_4,
+                         LAYERNORMV3_TPL_SCH_MODE_5, LAYERNORMV3_TPL_SCH_MODE_6,
+                         LAYERNORMV3_TPL_SCH_MODE_7, LAYERNORMV3_TPL_SCH_MODE_8,
+                         LAYERNORMV3_TPL_SCH_MODE_9, LAYERNORMV3_TPL_SCH_MODE_10,
+                         LAYERNORMV3_TPL_SCH_MODE_11),
+    ASCENDC_TPL_KERNEL_TYPE_SEL(ASCENDC_TPL_AIV_ONLY)));
+
+#endif

@@ -1,0 +1,58 @@
+/*!
+ * \file confusion_transpose_d_tiling_data.h
+ * \brief ConfusionTransposeD tiling data.
+ *
+ * The host is the single decision point: it collapses the permutation axes,
+ * classifies the case into one engine and writes every parameter that engine
+ * needs. The kernel only validates pathId and the buffer budget, then runs.
+ */
+#ifndef _CONFUSIONTRANSPOSED_TILING_DATA_H_
+#define _CONFUSIONTRANSPOSED_TILING_DATA_H_
+
+constexpr int32_t CTD_MAX_DIMS = 16;
+
+enum ConfusionTransposeDPath : int32_t {
+    CTD_PATH_COPY = 0,       // output is a byte-identical copy of the input
+    CTD_PATH_TRANSPOSE = 1,  // groups x [rows, cols] 2-D transpose
+    CTD_PATH_RUN = 2,        // groups x [rows runs of cols bytes] strided copy
+    CTD_PATH_GATHER = 3,     // arbitrary permutation (vector gather)
+    CTD_PATH_TINY = 4,       // <= 512 elements, host-provided offset table
+    CTD_PATH_SCALAR = 5,     // one element
+    CTD_PATH_COUNT = 6
+};
+
+struct ConfusionTransposeDTilingData {
+    int64_t totalNum = 0;
+    int64_t totalBytes = 0;
+    int64_t groupElems = 0;   // rows*cols for TRANSPOSE, rows*cols for RUN
+    int64_t groups = 1;
+    int64_t rows = 0;         // TRANSPOSE: dims[r-2]; RUN: dims[r-2]
+    int64_t cols = 0;         // TRANSPOSE: dims[r-1]; RUN: run length
+    int64_t srcRowStride = 0; // TRANSPOSE: strides[r-1]; RUN: strides[r-2]
+    int64_t winHb = 0;        // TRANSPOSE: output-column block (mult of 16)
+    int64_t winWb = 0;        // TRANSPOSE: output-row block (mult of 32B/esz)
+    int64_t chunkBytes = 0;   // COPY / GATHER work chunk
+    int64_t gatherInner = 1;  // GATHER: elements per inner block
+    int64_t gatherSrcBytes = 0; // GATHER: source window buffer bytes
+    int32_t pathId = CTD_PATH_COPY;
+    int32_t elemBytes = 1;
+    int32_t rank = 0;         // collapsed rank
+    int32_t outerRank = 0;    // rank-2
+    int32_t groupsContig = 1; // 1: group source base == g*groupElems
+    int32_t reserved = 0;
+    int32_t dims[CTD_MAX_DIMS] = {};
+    int32_t strides[CTD_MAX_DIMS] = {};
+};
+
+// Compact header for the tiny path: the int32 byte-offset table follows it.
+struct ConfusionTransposeDTinyHeader {
+    int64_t totalNum = 0;
+    int64_t blockFactor = 1;
+    int64_t elemBytes = 4;
+    int64_t ubBase = 64 * 1024;
+    int32_t offsetCount = 0;
+    int32_t pad = 0;
+    int32_t identity = 0;
+    int32_t pad3[5] = {};
+};
+#endif

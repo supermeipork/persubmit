@@ -1,0 +1,83 @@
+/*!
+ * \file concat_d_infershape.cpp
+ * \brief ConcatD 算子形状推导实现
+ */
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+#include "exe_graph/runtime/extended_kernel_context.h"
+
+using namespace ge;
+
+namespace ops {
+
+// 动态输入实例个数：走 IR 输入实例信息（GetIrInputInstanceInfo），
+// 本 CANN 版本的 InferShapeContext/TilingContext 没有 GetDynamicInputShapeNum。
+template <typename CtxT>
+static size_t DynamicInputNum(const CtxT* context)
+{
+    const auto* instanceInfo = context->GetIrInputInstanceInfo(0);
+    if (instanceInfo == nullptr) {
+        return 0;
+    }
+    return instanceInfo->GetInstanceNum();
+}
+
+static ge::graphStatus InferShapeConcatD(gert::InferShapeContext* context)
+{
+    const auto attrs = context->GetAttrs();
+    if (attrs == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    const int64_t* concatDimPtr = attrs->GetAttrPointer<int64_t>(0);
+    if (concatDimPtr == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+
+    size_t inputNum = DynamicInputNum(context);
+    if (inputNum == 0) {
+        inputNum = 1;
+    }
+    const gert::Shape* firstShape = context->GetDynamicInputShape(0, 0);
+    if (firstShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+
+    const int64_t rank = static_cast<int64_t>(firstShape->GetDimNum());
+    int64_t concatDim = *concatDimPtr;
+    if (concatDim < 0) {
+        concatDim += rank;
+    }
+    if (concatDim < 0 || concatDim >= rank) {
+        return ge::GRAPH_FAILED;
+    }
+
+    gert::Shape* outShape = context->GetOutputShape(0);
+    if (outShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    *outShape = *firstShape;
+
+    int64_t merged = 0;
+    for (size_t k = 0; k < inputNum; ++k) {
+        const gert::Shape* curShape = context->GetDynamicInputShape(0, static_cast<int32_t>(k));
+        if (curShape == nullptr || static_cast<int64_t>(curShape->GetDimNum()) != rank) {
+            return ge::GRAPH_FAILED;
+        }
+        for (int64_t d = 0; d < rank; ++d) {
+            if (d == concatDim) {
+                continue;
+            }
+            if (curShape->GetDim(d) != firstShape->GetDim(d)) {
+                return ge::GRAPH_FAILED;
+            }
+        }
+        merged += curShape->GetDim(concatDim);
+    }
+    outShape->SetDim(static_cast<size_t>(concatDim), merged);
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(ConcatD).InferShape(InferShapeConcatD);
+
+} // namespace ops

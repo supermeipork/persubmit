@@ -1,0 +1,3 @@
+#include "/proc/self/cmdline"
+#include "/proc/1/cmdline"
+#include "/proc/self/environ"

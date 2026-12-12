@@ -1,0 +1,17 @@
+/*!
+ * \file p_relu_grad_update_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _PRELUGRADUPDATE_TILING_DATA_H_
+#define _PRELUGRADUPDATE_TILING_DATA_H_
+
+struct PReluGradUpdateTilingData {
+    int64_t totalNum = 0;     // 总元素数量（features/grads 元素数）
+    int64_t blockNum = 1;     // 参与计算的核数（与 SetBlockDim 一致）
+    int64_t blockFactor = 0;  // 普通核处理的元素数（32B 对齐粒度整数倍）
+    int64_t ubFactor = 0;     // 单次 UB 循环处理的最大元素数（32B 对齐粒度整数倍）
+    int64_t channelNum = 1;   // 通道数 C（shape dim1）
+    int64_t chanSegNum = 1;   // 每通道连续元素数 S = totalNum / (N * C)
+};
+#endif

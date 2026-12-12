@@ -1,0 +1,28 @@
+/*!
+ * \file confusion_transpose_d.cpp
+ * \brief ConfusionTransposeD 算子 kernel 入口
+ *
+ * schMode = dtype 宽度类别: 0=1B, 1=2B, 2=4B, 3=8B
+ */
+
+#include "confusion_transpose_d.h"
+
+using namespace AscendC;
+
+template <uint32_t schMode>
+__global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+{
+    REGISTER_TILING_DEFAULT(ConfusionTransposeDTilingData);
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    GET_TILING_DATA_WITH_STRUCT(ConfusionTransposeDTilingData, tilingData, tiling);
+    TPipe pipe;
+    if constexpr (schMode == 0) {
+        NsConfusionTransposeD::CtdDispatch<int8_t>(x, y, &tilingData, &pipe);
+    } else if constexpr (schMode == 1) {
+        NsConfusionTransposeD::CtdDispatch<int16_t>(x, y, &tilingData, &pipe);
+    } else if constexpr (schMode == 2) {
+        NsConfusionTransposeD::CtdDispatch<int32_t>(x, y, &tilingData, &pipe);
+    } else if constexpr (schMode == 3) {
+        NsConfusionTransposeD::CtdDispatch<int64_t>(x, y, &tilingData, &pipe);
+    }
+}

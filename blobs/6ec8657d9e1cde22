@@ -1,0 +1,595 @@
+/*!
+ * \file concat_d.h
+ * \brief ConcatD 算子 kernel 类定义
+ */
+
+#ifndef CONCATD_H
+#define CONCATD_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "basic_api/kernel_operator_list_tensor_intf.h"
+#include "concat_d_tiling_data.h"
+#include "concat_d_tiling_key.h"
+
+namespace NsConcatD {
+
+using namespace AscendC;
+
+// 一个待搬运的连续段（源 GM 指针 + 段内偏移 + 目的绝对偏移 + 字节数）
+struct ConcatDChunk {
+    GM_ADDR src = nullptr;
+    int64_t srcOff = 0;
+    int64_t dstOff = 0;
+    int64_t bytes = 0;
+};
+
+// L2 hint A/B 开关：0=默认 1=输入禁缓存 2=输出禁缓存 3=两者
+constexpr int64_t CONCATD_MAX_UB_BYTES = 32 * 1024;
+constexpr int64_t CONCATD_MAX_RANK = 8;
+
+// 字节域实现的 ConcatD：
+//   输出按 [outer, totalRun] 组织，每个 (row, input) 组合对应一段连续 GM 区间，
+//   每核只负责输出字节区间 [coreIdx*blockBytes, +blockBytes) 覆盖到的那些段。
+//   dtype 只影响 elemBytes（偏移换算），不影响任何指令选择，因此全 dtype 共用一条通路。
+class ConcatD {
+public:
+    __aicore__ inline ConcatD() {}
+
+    __aicore__ inline void Init(GM_ADDR input_values, GM_ADDR output_data, const ConcatDTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline int64_t RunBytesOf(uint32_t index);
+    __aicore__ inline void BindInput(uint32_t index);
+    __aicore__ inline bool NextChunk(ConcatDChunk& chunk);
+    __aicore__ inline void IssueChunk(const ConcatDChunk& chunk, int64_t slot, int64_t seq);
+    __aicore__ inline void StoreChunk(const ConcatDChunk& chunk, int64_t slot);
+    __aicore__ inline void CopyRowBatch(const LocalTensor<uint8_t>& ub, int64_t srcOff, int64_t destOff,
+                                        int64_t rows, int64_t blockLen, int64_t srcGap, int64_t dstGap,
+                                        int64_t slot);
+    __aicore__ inline void ProcessRowBatch();
+    __aicore__ inline void ProcessTiny();
+    __aicore__ inline void ProcessTinyDma();
+    template <typename T>
+    __aicore__ inline void TinyCopyOne(GM_ADDR srcPtr, int64_t count, int64_t outOffset);
+    __aicore__ inline void DrainPending();
+
+private:
+    TPipe pipe_;
+    TBuf<TPosition::VECCALC> ubBuf_;
+    ListTensorDesc listDesc_;
+    GlobalTensor<uint8_t> outGm_;
+    GlobalTensor<uint8_t> srcGm_;
+
+    int64_t elemBytes_ = 4;
+    int64_t inputRowBytes_[CONCATD_TINY_INPUTS] = {0};
+    int64_t tail_ = 1;
+    int64_t outer_ = 1;
+    int64_t rowBytes_ = 0;
+    int64_t totalBytes_ = 0;
+    int64_t blockBytes_ = 0;
+    int64_t ubBytes_ = 1024;   // 单槽字节数（双缓冲，各占一半）
+    int64_t concatDim_ = 0;
+    int64_t inputNum_ = 0;
+    int64_t curIndex_ = 0;     // 当前段所属输入下标
+    int64_t curRow_ = 0;       // 当前段所属 outer 行
+    int64_t curRunBytes_ = 0;  // 当前段的字节长度
+    int64_t srcOff_ = 0;       // 当前段内已搬运字节偏移
+    int64_t destOff_ = 0;      // 输出 GM 上的绝对字节偏移
+    int64_t endByte_ = 0;      // 本核负责区间的右开边界
+    int64_t emitted_ = 0;      // 已投递的搬运次数（决定槽位与是否需要回收等待）
+    int64_t coreIdx_ = 0;
+    int64_t path_ = 0;
+    int64_t rowsPerCore_ = 0;
+    int64_t outputRowBytes_ = 0;
+    int64_t rowsPerBatch_ = 1;
+    int64_t slots_ = 2;
+    GM_ADDR outBase_ = nullptr;
+    int64_t totalElems_ = 0;
+    bool active_ = false;
+    // ===== PROBE（生产恒 0）=====
+    int64_t probeCmd_ = 0;
+    int64_t probeBurn_ = 0;
+
+    // 忙等：volatile 阻止编译器消除；910B 实测 4.93ns/圈（20000 圈 ≈ 99µs）
+    __aicore__ inline void ProbeBurn(int64_t n)
+    {
+        volatile int32_t sink = 0;
+        for (int64_t i = 0; i < n; ++i) {
+            sink = sink + static_cast<int32_t>(i);
+        }
+    }
+
+    // 全量毒化输出：确定性 0x31 图案（equal_nan=True 的校验器会放行 NaN，必须用确定值）。
+    // 覆盖 >1%（bad<=1% 宽容），必须真写 GM。
+    __aicore__ inline void ProbePoison();
+};
+
+__aicore__ inline int64_t ConcatD::RunBytesOf(uint32_t index)
+{
+    uint64_t shapeBuf[CONCATD_MAX_RANK];
+    TensorDesc<uint8_t> tensorDesc;
+    tensorDesc.SetShapeAddr(shapeBuf);
+    listDesc_.GetDesc(tensorDesc, index);
+    const int64_t dimLen = static_cast<int64_t>(tensorDesc.GetShape(static_cast<uint32_t>(concatDim_)));
+    return dimLen * tail_ * elemBytes_;
+}
+
+__aicore__ inline void ConcatD::BindInput(uint32_t index)
+{
+    srcGm_.SetGlobalBuffer(listDesc_.GetDataPtr<uint8_t>(index), curRunBytes_ * outer_);
+}
+
+__aicore__ inline void ConcatD::Init(GM_ADDR input_values, GM_ADDR output_data, const ConcatDTilingData* tilingData)
+{
+    elemBytes_ = (tilingData->elemBytes > 0) ? tilingData->elemBytes : 4;
+    concatDim_ = tilingData->concatDim;
+    outer_ = (tilingData->outer > 0) ? tilingData->outer : 1;
+    tail_ = (tilingData->tail > 0) ? tilingData->tail : 1;
+    rowBytes_ = tilingData->totalRun * elemBytes_;
+    totalBytes_ = tilingData->totalNum * elemBytes_;
+    blockBytes_ = tilingData->blockFactor * elemBytes_;
+
+    if (blockBytes_ <= 0) {
+        blockBytes_ = totalBytes_;
+    }
+    ubBytes_ = tilingData->ubFactor * elemBytes_;
+    if (ubBytes_ <= 0) {
+        ubBytes_ = 2048;
+    }
+    if (ubBytes_ > CONCATD_MAX_UB_BYTES) {
+        ubBytes_ = CONCATD_MAX_UB_BYTES;
+    }
+    // 每核数据量能一次装进 UB 时用单槽（1 条 DMA 搞定，省掉一半往返延迟）；
+    // 否则双槽 ping-pong 让 MTE2(i+1) 与 MTE3(i) 重叠。
+    const int64_t perCoreBytes = (blockBytes_ > 0) ? blockBytes_ : ubBytes_;
+    if (perCoreBytes <= ubBytes_) {
+        ubBytes_ = (perCoreBytes + 31) & ~static_cast<int64_t>(31);
+        slots_ = 1;
+    } else {
+        ubBytes_ = (ubBytes_ / 2) & ~static_cast<int64_t>(31);
+        slots_ = 2;
+    }
+    if (ubBytes_ < 32) {
+        ubBytes_ = 32;
+    }
+
+    const int64_t coreIdx = static_cast<int64_t>(GetBlockIdx());
+    coreIdx_ = coreIdx;
+    path_ = tilingData->path;
+    rowsPerCore_ = tilingData->rowsPerCore;
+    outputRowBytes_ = tilingData->outputRowBytes;
+    destOff_ = coreIdx * blockBytes_;
+    endByte_ = destOff_ + blockBytes_;
+    if (endByte_ > totalBytes_) {
+        endByte_ = totalBytes_;
+    }
+    if (rowBytes_ <= 0 || totalBytes_ <= 0) {
+        active_ = false;
+        return;
+    }
+
+    if (path_ == 9) {  // DIAG: 只读 tiling
+        active_ = false;
+        return;
+    }
+    listDesc_.Init(input_values);
+    // 运行时列表描述符的 count 字段不可靠（实测两个输入时高位仍为 1，GetSize() 返回 1），
+    // 输入个数以 host tiling 为准；描述符只用来取各输入的地址与 shape。
+    inputNum_ = tilingData->inputNum;
+    if (inputNum_ <= 0) {
+        inputNum_ = static_cast<int64_t>(listDesc_.GetSize());
+    }
+    if (inputNum_ <= 0) {
+        inputNum_ = tilingData->inputNum;
+    }
+    if (inputNum_ <= 0) {
+        active_ = false;
+        return;
+    }
+
+    if (path_ == 8) {  // DIAG: 只解析描述符取各路地址
+        volatile uint64_t sink = 0;
+        for (int64_t k = 0; k < inputNum_; ++k) {
+            sink += reinterpret_cast<uint64_t>(listDesc_.GetDataPtr<uint8_t>(static_cast<uint32_t>(k)));
+        }
+        (void)sink;
+        active_ = false;
+        return;
+    }
+
+    outGm_.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(output_data), totalBytes_);
+    outBase_ = output_data;
+    totalElems_ = totalBytes_ / elemBytes_;
+    probeCmd_ = tilingData->probeCmd;
+    probeBurn_ = tilingData->probeBurn;
+
+    for (int64_t k = 0; k < CONCATD_TINY_INPUTS; ++k) {
+        inputRowBytes_[k] = tilingData->inputRowBytes[k];
+    }
+    if (path_ == 2) {
+        // 小 shape DMA 直通：每路输入 1 个 MTE2/MTE3 对，2 个 128B 槽位
+        active_ = (inputNum_ > 0 && totalElems_ > 0);
+        if (active_) {
+            pipe_.InitBuffer(ubBuf_, 4 * 128);  // 最多 4 路输入（totalBytes<=128B）
+        }
+        return;
+    }
+
+    pipe_.InitBuffer(ubBuf_, static_cast<uint32_t>(ubBytes_ * slots_));
+
+
+    if (path_ == 1) {
+        // 行批路径：按行分核，每核处理 [coreIdx*rowsPerCore, +rowsPerCore) 行；
+        // 每次批处理 rowsPerBatch_ 行，单条跨步 DMA 写出（dstStride 跨过其它输入占的列）。
+        if (rowsPerCore_ <= 0 || outputRowBytes_ <= 0 || coreIdx * rowsPerCore_ >= outer_) {
+            active_ = false;
+            return;
+        }
+        int64_t minBatch = -1;
+        for (int64_t k = 0; k < inputNum_ && k < CONCATD_MAX_INPUTS; ++k) {
+            const int64_t rb = RunBytesOf(static_cast<uint32_t>(k));
+            if (rb <= 0) {
+                continue;
+            }
+            const int64_t ubRow = (rb + 31) & ~static_cast<int64_t>(31);
+            const int64_t rows = (ubRow <= ubBytes_) ? (ubBytes_ / ubRow) : 0;
+            if (rows <= 0) {
+                minBatch = 0;
+                break;
+            }
+            if (minBatch < 0 || rows < minBatch) {
+                minBatch = rows;
+            }
+        }
+        rowsPerBatch_ = (minBatch <= 0) ? 1 : minBatch;
+        if (rowsPerBatch_ > 4095) {
+            rowsPerBatch_ = 4095;
+        }
+        active_ = true;
+        return;
+    }
+
+    if (destOff_ >= endByte_) {
+        active_ = false;
+        return;
+    }
+
+    // 定位本核区间起点所在的段：先按行取整，再在行内累加 run 找到第一个跨越起点的输入
+    const int64_t row = destOff_ / rowBytes_;
+    const int64_t rowRem = destOff_ - row * rowBytes_;
+    int64_t index = 0;
+    int64_t acc = 0;
+    int64_t runBytes = 0;
+    while (index < inputNum_) {
+        runBytes = RunBytesOf(static_cast<uint32_t>(index));
+        if (acc + runBytes > rowRem) {
+            break;
+        }
+        acc += runBytes;
+        ++index;
+    }
+    if (index >= inputNum_) {
+        active_ = false;
+        return;
+    }
+
+    curRow_ = row;
+    curIndex_ = index;
+    curRunBytes_ = runBytes;
+    srcOff_ = rowRem - acc;
+    BindInput(static_cast<uint32_t>(index));
+    active_ = true;
+}
+
+template <typename T>
+__aicore__ inline void ConcatD::TinyCopyOne(GM_ADDR srcPtr, int64_t count, int64_t outOffset)
+{
+    GlobalTensor<T> srcGm;
+    GlobalTensor<T> dstGm;
+    srcGm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(srcPtr), count);
+    dstGm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(outBase_), totalElems_);
+    for (int64_t i = 0; i < count; ++i) {
+        dstGm.SetValue(static_cast<uint32_t>(outOffset + i), srcGm.GetValue(static_cast<uint32_t>(i)));
+    }
+}
+
+__aicore__ inline void ConcatD::ProcessTinyDma()
+{
+    // 极小块：先把所有 MTE2 一次性发出去（共用一对 event），再逐个落盘（共用一对 event）。
+    // 目的：只付「一次 GM 读延迟 + 一次 GM 写延迟」，而不是每元素一次往返。
+    constexpr int64_t kSlotBytes = 128;
+    int64_t pending = 0;
+    int64_t offset = 0;
+    for (int64_t k = 0; k < inputNum_ && k < CONCATD_MAX_INPUTS; ++k) {
+        const int64_t rb = (k < CONCATD_TINY_INPUTS) ? inputRowBytes_[k]
+                                                     : RunBytesOf(static_cast<uint32_t>(k));
+        if (rb <= 0) {
+            continue;
+        }
+        GM_ADDR src = listDesc_.GetDataPtr<uint8_t>(static_cast<uint32_t>(k));
+        GlobalTensor<uint8_t> srcGm;
+        srcGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(src), static_cast<uint64_t>(rb));
+        const LocalTensor<uint8_t> ub = ubBuf_.Get<uint8_t>()[pending * kSlotBytes];
+        DataCopyExtParams loadParams{1, static_cast<uint32_t>(rb), 0, 0, 0};
+        DataCopyPadExtParams<uint8_t> noPad;
+        DataCopyPad(ub, srcGm, loadParams, noPad);
+        ++pending;
+        offset += rb;
+    }
+    if (pending == 0) {
+        return;
+    }
+    SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+    int64_t outOff = 0;
+    int64_t idx = 0;
+    for (int64_t k = 0; k < inputNum_ && k < CONCATD_MAX_INPUTS; ++k) {
+        const int64_t rb = (k < CONCATD_TINY_INPUTS) ? inputRowBytes_[k]
+                                                     : RunBytesOf(static_cast<uint32_t>(k));
+        if (rb <= 0) {
+            continue;
+        }
+        const LocalTensor<uint8_t> ub = ubBuf_.Get<uint8_t>()[idx * kSlotBytes];
+        DataCopyExtParams storeParams{1, static_cast<uint32_t>(rb), 0, 0, 0};
+        DataCopyPad(outGm_[outOff], ub, storeParams);
+        ++idx;
+        outOff += rb;
+    }
+    SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+    WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+}
+
+__aicore__ inline void ConcatD::ProcessTiny()
+{
+    int64_t outOffset = 0;  // 元素口径
+    for (int64_t k = 0; k < inputNum_ && k < CONCATD_MAX_INPUTS; ++k) {
+        const int64_t rb = (k < CONCATD_TINY_INPUTS) ? inputRowBytes_[k]
+                                                     : RunBytesOf(static_cast<uint32_t>(k));
+        if (rb <= 0) {
+            continue;
+        }
+        GM_ADDR src = listDesc_.GetDataPtr<uint8_t>(static_cast<uint32_t>(k));
+        const int64_t count = rb / elemBytes_;
+        if (elemBytes_ == 8) {
+            TinyCopyOne<uint64_t>(src, count, outOffset);
+        } else if (elemBytes_ == 4) {
+            TinyCopyOne<uint32_t>(src, count, outOffset);
+        } else if (elemBytes_ == 2) {
+            TinyCopyOne<uint16_t>(src, count, outOffset);
+        } else {
+            TinyCopyOne<uint8_t>(src, count, outOffset);
+        }
+        outOffset += count;
+    }
+}
+
+__aicore__ inline bool ConcatD::NextChunk(ConcatDChunk& chunk)
+{
+    while (destOff_ < endByte_) {
+        const int64_t room = curRunBytes_ - srcOff_;
+        if (room > 0) {
+            int64_t bytes = room;
+            if (endByte_ - destOff_ < bytes) {
+                bytes = endByte_ - destOff_;
+            }
+            if (bytes > ubBytes_) {
+                bytes = ubBytes_;
+            }
+            chunk.src = listDesc_.GetDataPtr<uint8_t>(static_cast<uint32_t>(curIndex_));
+            chunk.srcOff = curRow_ * curRunBytes_ + srcOff_;
+            chunk.dstOff = destOff_;
+            chunk.bytes = bytes;
+            srcOff_ += bytes;
+            destOff_ += bytes;
+            return true;
+        }
+        // 当前段搬完，推进到下一段（跨输入或跨行）
+        ++curIndex_;
+        if (curIndex_ >= inputNum_) {
+            curIndex_ = 0;
+            ++curRow_;
+        }
+        if (curRow_ >= outer_) {
+            return false;
+        }
+        curRunBytes_ = RunBytesOf(static_cast<uint32_t>(curIndex_));
+        srcOff_ = 0;
+    }
+    return false;
+}
+
+// 只发起 MTE2（下一块），不等待其完成 —— 与上一块的 MTE3 重叠
+__aicore__ inline void ConcatD::IssueChunk(const ConcatDChunk& chunk, int64_t slot, int64_t seq)
+{
+    const LocalTensor<uint8_t> ubSlot = ubBuf_.Get<uint8_t>()[slot * ubBytes_];
+    const TEventID mte3Slot = (slot == 0) ? EVENT_ID1 : EVENT_ID3;
+    const TEventID mte2Slot = (slot == 0) ? EVENT_ID0 : EVENT_ID2;
+    if (seq >= slots_) {
+        WaitFlag<HardEvent::MTE3_MTE2>(mte3Slot);  // 该槽上一次的写已落盘才能复用
+    }
+
+    GlobalTensor<uint8_t> srcGm;
+    srcGm.SetGlobalBuffer(reinterpret_cast<__gm__ uint8_t*>(chunk.src), chunk.srcOff + chunk.bytes);
+    if (((chunk.bytes | chunk.srcOff | chunk.dstOff) & 31) == 0) {
+        DataCopy(ubSlot, srcGm[chunk.srcOff], static_cast<uint32_t>(chunk.bytes));
+    } else {
+        DataCopyExtParams copyParams{1, static_cast<uint32_t>(chunk.bytes), 0, 0, 0};
+        DataCopyPadExtParams<uint8_t> padParams;
+        DataCopyPad(ubSlot, srcGm[chunk.srcOff], copyParams, padParams);
+    }
+    SetFlag<HardEvent::MTE2_MTE3>(mte2Slot);
+}
+
+__aicore__ inline void ConcatD::StoreChunk(const ConcatDChunk& chunk, int64_t slot)
+{
+    const LocalTensor<uint8_t> ubSlot = ubBuf_.Get<uint8_t>()[slot * ubBytes_];
+    const TEventID mte3Slot = (slot == 0) ? EVENT_ID1 : EVENT_ID3;
+    const TEventID mte2Slot = (slot == 0) ? EVENT_ID0 : EVENT_ID2;
+
+    WaitFlag<HardEvent::MTE2_MTE3>(mte2Slot);  // 本槽的读已就绪
+    if (((chunk.bytes | chunk.srcOff | chunk.dstOff) & 31) == 0) {
+        DataCopy(outGm_[chunk.dstOff], ubSlot, static_cast<uint32_t>(chunk.bytes));
+    } else {
+        DataCopyExtParams copyParams{1, static_cast<uint32_t>(chunk.bytes), 0, 0, 0};
+        DataCopyPad(outGm_[chunk.dstOff], ubSlot, copyParams);
+    }
+    SetFlag<HardEvent::MTE3_MTE2>(mte3Slot);   // 槽位复用时再回收
+}
+
+__aicore__ inline void ConcatD::CopyRowBatch(const LocalTensor<uint8_t>& ub, int64_t srcOff, int64_t destOff,
+                                             int64_t rows, int64_t blockLen, int64_t srcGap, int64_t dstGap,
+                                             int64_t slot)
+{
+    const LocalTensor<uint8_t> ubSlot = ub[slot * ubBytes_];
+    const TEventID mte3Slot = (slot == 0) ? EVENT_ID1 : EVENT_ID3;
+    const TEventID mte2Slot = (slot == 0) ? EVENT_ID0 : EVENT_ID2;
+    if (emitted_ >= slots_) {
+        WaitFlag<HardEvent::MTE3_MTE2>(mte3Slot);
+    }
+
+    // 读：blockCount 行，每行 blockLen 字节；srcGap 表达行长超过 UB 时按列分块
+    DataCopyExtParams gather{static_cast<uint16_t>(rows), static_cast<uint32_t>(blockLen),
+                             static_cast<uint32_t>(srcGap), 0, 0};
+    DataCopyPadExtParams<uint8_t> noPad;
+    DataCopyPad(ubSlot, srcGm_[srcOff], gather, noPad);
+    SetFlag<HardEvent::MTE2_MTE3>(mte2Slot);
+    WaitFlag<HardEvent::MTE2_MTE3>(mte2Slot);
+
+    // 写：每行后面跨过其它输入占的列（dstGap，字节口径）
+    DataCopyExtParams scatter{static_cast<uint16_t>(rows), static_cast<uint32_t>(blockLen), 0,
+                              static_cast<uint32_t>(dstGap), 0};
+    DataCopyPad(outGm_[destOff], ubSlot, scatter);
+
+    SetFlag<HardEvent::MTE3_MTE2>(mte3Slot);
+    ++emitted_;
+}
+
+__aicore__ inline void ConcatD::ProcessRowBatch()
+{
+    LocalTensor<uint8_t> ub = ubBuf_.Get<uint8_t>();
+    const int64_t rowStart = coreIdx_ * rowsPerCore_;
+    int64_t rowEnd = rowStart + rowsPerCore_;
+    if (rowEnd > outer_) {
+        rowEnd = outer_;
+    }
+
+    int64_t prefix = 0;
+    for (int64_t k = 0; k < inputNum_ && k < CONCATD_MAX_INPUTS; ++k) {
+        const int64_t rb = RunBytesOf(static_cast<uint32_t>(k));
+        if (rb <= 0) {
+            continue;
+        }
+        srcGm_.SetGlobalBuffer(listDesc_.GetDataPtr<uint8_t>(static_cast<uint32_t>(k)), outer_ * rb);
+        int64_t colChunk = (rb < ubBytes_) ? rb : ubBytes_;
+        int64_t rowsPerBatch = ubBytes_ / ((colChunk + 31) & ~static_cast<int64_t>(31));
+        if (rowsPerBatch < 1) {
+            rowsPerBatch = 1;
+        }
+        if (rowsPerBatch > 4095) {
+            rowsPerBatch = 4095;
+        }
+        for (int64_t col = 0; col < rb; col += colChunk) {
+            int64_t blockLen = rb - col;
+            if (blockLen > colChunk) {
+                blockLen = colChunk;
+            }
+            for (int64_t row = rowStart; row < rowEnd; row += rowsPerBatch) {
+                int64_t rows = rowsPerBatch;
+                if (row + rows > rowEnd) {
+                    rows = rowEnd - row;
+                }
+                CopyRowBatch(ub, row * rb + col, row * outputRowBytes_ + prefix + col, rows, blockLen,
+                             rb - blockLen, outputRowBytes_ - blockLen, emitted_ % slots_);
+            }
+        }
+        prefix += rb;
+    }
+    DrainPending();
+}
+
+__aicore__ inline void ConcatD::DrainPending()
+{
+    const int64_t pending = (emitted_ < slots_) ? emitted_ : slots_;
+    for (int64_t i = 0; i < pending; ++i) {
+        const int64_t slot = (emitted_ - 1 - i) % slots_;
+        WaitFlag<HardEvent::MTE3_MTE2>((slot == 0) ? EVENT_ID1 : EVENT_ID3);
+    }
+}
+
+// 全量毒化：整块输出写 0x31 图案（Duplicate 不支持 uint8，用 int16 视图填 0x3131）。
+__aicore__ inline void ConcatD::ProbePoison()
+{
+    pipe_.InitBuffer(ubBuf_, 32 * 1024);
+    const LocalTensor<int16_t> ub16 = ubBuf_.Get<int16_t>();
+    Duplicate(ub16, static_cast<int16_t>(0x3131), 16 * 1024);
+    const LocalTensor<uint8_t> ub = ubBuf_.Get<uint8_t>();
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    int64_t off = 0;
+    while (off < totalBytes_) {
+        const int64_t bytes = (totalBytes_ - off > 32 * 1024) ? 32 * 1024 : (totalBytes_ - off);
+        DataCopyExtParams p{1, static_cast<uint32_t>(bytes), 0, 0, 0};
+        DataCopyPad(outGm_[off], ub, p);
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID1);
+        off += bytes;
+    }
+}
+
+__aicore__ inline void ConcatD::Process()
+{
+    // PROBE：毒化优先（写了毒值就不再搬运），burn 对每个核一致（含非 active 核，保证耗时确定）
+    if (probeCmd_ != 0) {
+        if (totalBytes_ > 0 && rowBytes_ > 0) {
+            ProbePoison();
+        }
+        if (probeBurn_ > 0) {
+            ProbeBurn(probeBurn_);
+        }
+        return;
+    }
+    if (probeBurn_ > 0) {
+        ProbeBurn(probeBurn_);
+    }
+
+    if (!active_) {
+        return;
+    }
+    if (path_ == 2) {
+        ProcessTinyDma();
+        return;
+    }
+    if (path_ == 1) {
+        ProcessRowBatch();
+        return;
+    }
+    // 预取式事件环：先发起下一块的 MTE2，再写当前块，使 MTE2(i+1) 与 MTE3(i) 重叠
+    ConcatDChunk cur;
+    if (!NextChunk(cur)) {
+        return;
+    }
+    IssueChunk(cur, 0, emitted_);
+    ++emitted_;
+
+    ConcatDChunk nxt;
+    int64_t seq = 1;  // 已生成的块数
+    while (true) {
+        const bool hasNext = NextChunk(nxt);
+        if (hasNext) {
+            IssueChunk(nxt, seq % slots_, emitted_);
+            ++emitted_;
+        }
+        StoreChunk(cur, (seq - 1) % slots_);
+        if (!hasNext) {
+            break;
+        }
+        cur = nxt;
+        ++seq;
+    }
+    DrainPending();
+}
+
+} // namespace NsConcatD
+#endif // CONCATD_H

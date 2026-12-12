@@ -1,0 +1,68 @@
+/*!
+ * \file ctc_loss_v2_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _CTCLOSSV2_TILING_DATA_H_
+#define _CTCLOSSV2_TILING_DATA_H_
+
+#include <cstdint>
+
+// 约定：长度单位均为"元素个数"，int32 / float32 均按 4 字节计。以下常量由 host tiling 与 kernel 共用。
+constexpr int64_t CTC_UB_ALIGN_ELEMS = 8;      // 32B 对齐 = 8 个 4B 元素
+constexpr int64_t CTC_VEC_BLK_MAX = 1024;      // 向量分块上限（元素）：窗口内状态按此粒度分块做 exp/ln
+constexpr int64_t CTC_ROW_CAP_MAX = 8192;      // log_probs 整行缓冲上限（元素），超过则逐状态标量读 GM
+constexpr int64_t CTC_LEN_SCAN_ELEMS = 4096;   // input/target_lengths 批量扫描块（元素）
+// DataCopyPad 的目的地址是缓冲区起点（必须 32B 对齐），而源 GM 地址按 32B 向下对齐，
+// 因此一次搬运最多比有效数据多出：头部 7 个字（向下对齐量）+ 尾部 7 个字（向上取整量）。
+// 下面两个常量是缓冲区容量余量（4B 字），不是数据偏移。
+constexpr int64_t CTC_IDX_PAD_HEAD = 16;       // 索引/行缓冲头部容量余量（4B 字）
+constexpr int64_t CTC_IDX_PAD_TAIL = 8;        // 索引/行缓冲尾部容量余量（4B 字）
+constexpr int64_t CTC_UB_RESERVE_BYTES = 20 * 1024;  // UB 预留（平台 UB 容量中不参与分配的部分）
+// neg_log_likelihood 的按核所有权粒度（样本数）：输出每 8 个样本正好 32B。实测多核对标量写同一 32B 行会随机丢写
+// （见 .ai/gate/GATE_ASSETS.md），因此 loss 先落在 UB，再由"拥有整 32B 块的那一个核"用一次 MTE3 写出。
+constexpr int64_t CTC_NLL_GROUP = 8;
+constexpr int64_t CTC_NLL_UB_ELEMS = 8;        // loss 的 UB 暂存（元素），与 CTC_NLL_GROUP 对应
+
+// 以下函数由 host tiling 与 kernel Init 共用，保证两侧 UB 布局逐字节一致：
+// 设备编译（ccec）下必须是 __aicore__ 函数才能在运行时调用；host 编译下为普通 inline。
+#if defined(__CCE_AICORE__)
+#define CTC_HD_INLINE __aicore__ inline
+#else
+#define CTC_HD_INLINE inline
+#endif
+
+CTC_HD_INLINE int64_t CtcAlignUpElems(int64_t v, int64_t align)
+{
+    return (v + align - 1) / align * align;
+}
+
+// log_probs 行缓冲段大小（4B 字）：头/尾预留后按 32B 对齐（MTE 的 UB 地址必须 32B 对齐）
+CTC_HD_INLINE int64_t CtcLpSegElems(int64_t rowCap)
+{
+    return CtcAlignUpElems(CTC_IDX_PAD_HEAD + rowCap + CTC_IDX_PAD_TAIL, CTC_UB_ALIGN_ELEMS);
+}
+
+// 索引缓冲段大小（4B 字）：可容纳 maxElems 个索引元素（每个 words 个 4B 字），并按 32B 对齐
+CTC_HD_INLINE int64_t CtcIdxSegElems(int64_t words, int64_t maxElems)
+{
+    return CtcAlignUpElems(CTC_IDX_PAD_HEAD + words * maxElems + CTC_IDX_PAD_TAIL, CTC_UB_ALIGN_ELEMS);
+}
+
+struct CtcLossV2TilingData {
+    int64_t totalNum = 0;      // log_alpha 元素总数 N*T*U_out（U_out = 2*S+1）
+    int64_t blockFactor = 1;   // 每个核连续处理的样本数（CTC_NLL_GROUP 的整数倍；batch 维切分粒度）
+    int64_t ubFactor = 0;      // log_alpha 写回块行数（UB 行缓冲 chunkRows）
+    int64_t batchN = 0;        // N：log_probs 第 1 维 = batch 样本数
+    int64_t framesT = 0;       // T：log_probs 第 0 维 = 时间帧数
+    int64_t classesC = 0;      // C：log_probs 第 2 维 = 类别数
+    int64_t maxLabelsS = 0;    // S：targets 最后一维（标签列数）
+    int64_t blankIdx = 0;      // 属性 blank
+    int64_t zeroInfinity = 0;  // 属性 zero_infinity（0=false，1=true）
+    int64_t idxDtypeMask = 0;  // bit0: targets, bit1: input_lengths, bit2: target_lengths；1 = int64，0 = int32
+    int64_t ubRowCap = 0;      // UB 行缓冲容量 align8(2*S+1)：行递推 / s_inc / e_inc 均按此上界分配
+    int64_t vecBlk = 0;        // 向量分块元素数：窗口内状态按此粒度切块做 exp/ln
+    int64_t rowCap = 0;        // log_probs 行缓冲容量 min(C, CTC_ROW_CAP_MAX)；C 更大时退化为逐状态标量读 GM
+    int64_t idxCap = 0;        // 索引缓冲段大小（4B 字，已 32B 对齐）：装载 targets 行与批量扫描 lengths
+};
+#endif

@@ -1,0 +1,554 @@
+/*!
+ * \file p_relu_grad_update.h
+ * \brief PReluGradUpdate 算子 kernel 类定义（精简重写版）
+ *
+ * 语义（与内置 TBE / samples/reference.py 对齐）：
+ *   dx     = features > 0 ? grads : weights[c] * grads
+ *   update = features > 0 ? 0     : features * grads
+ *   c = (i / S) % C，S = 每通道连续元素数（= totalNum / (N*C)），weights 按 [1,C,1,...] 广播；
+ *   内部 fp32 计算，输出按输入 dtype 回写（f16/bf16 收窄用 CAST_RINT）。
+ *
+ * 本版相对旧实现砍掉的东西（旧版每块都要付）：
+ *   1) 没有权重表扩张（旧版 tWall_ 建表 + 周期倍增铺满）；
+ *   2) 没有逐元素 Gather / 逐元素 Duplicate；
+ *   3) 没有每元素一次 SetGlobalBuffer，没有多次 PipeBarrier<PIPE_ALL>；
+ *   4) 没有 5 组 SetGlobalBuffer 双写，没有多余 TBuf（合并成 1 个 bufAll_）。
+ * 每轮指令序列（f32，count 个元素）：
+ *   DataCopyPad x2 -> Compares(1) -> 每通道段 1 条 Muls(C 条) -> Select(1) -> Mins(1) -> Mul(1)
+ *   -> DataCopyPad x2。16 位多 2 条加宽 Cast + 2 条收窄 Cast，指令数固定、与元素数无关。
+ *
+ * 平台 API 约束（依据平台编译日志与既有源码确定，勿回退）：
+ *   0) 编译分两阶段：INFERCHANNEL（tiling 模板推断）与 FATBIN（完整实例化），API 错误只在
+ *      FATBIN 阶段暴露；
+ *   1) 无 DataCachePosition / LocalDataCacheTensor（没有 DataCache 掩码接口）；
+ *      掩码必须是 LocalTensor<uint8_t> + Compare×Select(SELMODE)；
+ *   2) TBuf 只接受一个模板参数，临时缓冲统一写 `TBuf<TPosition::VECCALC>`；
+ *   3) TQue 释放用 FreeTensor（无 ReleaseTensor）；
+ *   4) GlobalTensor 无 ReadScalar/WriteScalar，标量读写用 GetValue/SetValue；
+ *   5) Cast 为 4 参 `Cast(dst, src, RoundMode::R, count)`；加宽(half/bf16 -> float)只允许
+ *      CAST_NONE，收窄用 CAST_RINT（= numpy 最近偶数）；
+ *   6) aicore 内禁标量浮点 <-> 无符号整型 static_cast，16 位转换一律走位运算（union/整数）；
+ *   7) UB 向量指令的地址必须 32B 对齐 —— 因此通道段的写起点一律向下对齐到 ALIGN_COUNT，
+ *      段按"从高到低"逆序处理，让低段的写覆盖高段溢出的那一小截（旧版 Duplicate 同款技巧）。
+ *
+ * UB 预算契约（host tiling 必须与此处 Init 的分配公式严格一致，否则 UB 越界）：
+ *   queueIn  = 2*ub*esz, queueOut = 2*ub*esz
+ *   bufAll   = slabs*AlignUp(ub,8)*4 + AlignUp(ub,64)*1 + (C<=kWPreloadCap ? AlignUp(C,8)*4 : 0)
+ *   slabs    = (esz==4) ? 1 : 4
+ *   host 侧等价写法：perElemCost = 4*esz + slabs*4 + 1，另加 8KB 系统预留。
+ */
+
+#ifndef PRELUGRADUPDATE_H
+#define PRELUGRADUPDATE_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "p_relu_grad_update_tiling_data.h"
+#include "p_relu_grad_update_tiling_key.h"
+
+// bf16 标量类型名：该 CANN 版本位于全局命名空间（AscendC:: 下无此名）
+#ifndef PRELUGRADUPDATE_BF16_TYPE
+#define PRELUGRADUPDATE_BF16_TYPE bfloat16_t
+#endif
+
+namespace NsPReluGradUpdate {
+
+using namespace AscendC;
+
+constexpr int32_t BUFFER_NUM = 1;         // 单缓冲：单轮小 shape 下流水重叠收益为负
+constexpr int64_t UB_VEC_BYTES = 32;      // UB 向量指令最小访问单位
+constexpr int64_t KW_PRELOAD_CAP = 4096;  // 权重预载上限（元素）：C 超过它回落 GM 标量读
+
+__aicore__ inline float BitsToFloat(uint32_t bits)
+{
+    union {
+        uint32_t u;
+        float f;
+    } conv;
+    conv.u = bits;
+    return conv.f;
+}
+
+__aicore__ inline uint32_t FloatToBits(float val)
+{
+    union {
+        uint32_t u;
+        float f;
+    } conv;
+    conv.f = val;
+    return conv.u;
+}
+
+__aicore__ inline float HalfBitsToFloat(uint16_t h)
+{
+    uint32_t sign = (static_cast<uint32_t>(h) >> 15U) & 0x1U;
+    uint32_t exp = (static_cast<uint32_t>(h) >> 10U) & 0x1FU;
+    uint32_t man = static_cast<uint32_t>(h) & 0x3FFU;
+    uint32_t bits = 0U;
+    if (exp == 0U) {
+        if (man == 0U) {
+            bits = sign << 31U;
+        } else {
+            uint32_t k = 0U;
+            while (k < 9U && ((man >> (k + 1U)) != 0U)) {
+                k++;
+            }
+            uint32_t frac = (man & ((1U << k) - 1U)) << (23U - k);
+            bits = (sign << 31U) | ((k + 103U) << 23U) | frac;
+        }
+    } else if (exp == 0x1FU) {
+        bits = (sign << 31U) | 0x7F800000U | ((man != 0U) ? 0x200000U : 0U);
+    } else {
+        bits = (sign << 31U) | ((exp + 112U) << 23U) | (man << 13U);
+    }
+    return BitsToFloat(bits);
+}
+
+__aicore__ inline float Bfloat16BitsToFloat(uint16_t h)
+{
+    return BitsToFloat(static_cast<uint32_t>(h) << 16U);
+}
+
+template <typename T>
+class PReluGradUpdate {
+public:
+    __aicore__ inline PReluGradUpdate(){};
+
+    __aicore__ inline void Init(GM_ADDR grads, GM_ADDR features, GM_ADDR weights, GM_ADDR dx,
+                                GM_ADDR update, const PReluGradUpdateTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    static constexpr int64_t ELEMENT_BYTES = static_cast<int64_t>(sizeof(T));
+    static constexpr int64_t ALIGN_COUNT = UB_VEC_BYTES / ELEMENT_BYTES;      // f32:8, f16:16
+static constexpr int64_t FP32_SLABS = (ELEMENT_BYTES == 4) ? 3 : 5;
+
+    __aicore__ inline void PreloadWeights();
+    __aicore__ inline float WeightScalar(int64_t channelIdx);
+    __aicore__ inline void CopyTileIn(int64_t pos, int64_t count);
+    __aicore__ inline void ComputeTile(int64_t pos, int64_t count);
+    __aicore__ inline void CopyTileOut(int64_t pos, int64_t count);
+
+    TPipe pipe_;
+    TQue<QuePosition::VECIN, BUFFER_NUM> queueIn_;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> queueOut_;
+    TBuf<TPosition::VECCALC> bufAll_;
+
+    __gm__ T* gBase_ = nullptr;
+    __gm__ T* fBase_ = nullptr;
+    __gm__ T* dxBase_ = nullptr;
+    __gm__ T* upBase_ = nullptr;
+    __gm__ uint8_t* wRaw_ = nullptr;
+
+    LocalTensor<float> tTmp_;  // f32/slab0 或 16 位/slab2：p = sign(max(f,0)) ∈ {0,1}
+    LocalTensor<float> tB_;    // f32/slab1 或 16 位/slab3：q = 1 - p ≡ [f <= 0]
+    LocalTensor<float> tC_;    // f32/slab2 或 16 位/slab4：wg = w*g（逐通道标量乘）
+    LocalTensor<float> tG32_;  // 仅 16 位 slab0：grads 的 f32 视图
+    LocalTensor<float> tF32_;  // 仅 16 位 slab1：features 的 f32 视图
+    LocalTensor<uint8_t> tMask_;  // 比较掩码
+    LocalTensor<float> tWf_;      // 权重预载区（f32 视图）
+    LocalTensor<uint16_t> tWu_;   // 权重预载区（16 位视图）
+
+    int64_t totalNum_ = 0;
+    int64_t blockFactor_ = 0;
+    int64_t ubFactor_ = 0;
+    int64_t channelNum_ = 1;
+    int64_t chanSeg_ = 1;
+    int64_t weightsDtype_ = 0;
+    int64_t ablMode_ = 0;   // 消融开关（仅用于本地性能分层实验；平台 tiling 恒写 0）
+    int64_t sliceElems_ = 0;
+    int64_t wPreload_ = 0;
+};
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::Init(GM_ADDR grads, GM_ADDR features, GM_ADDR weights,
+                                                GM_ADDR dx, GM_ADDR update,
+                                                const PReluGradUpdateTilingData* tilingData)
+{
+    totalNum_ = tilingData->totalNum;
+    blockFactor_ = tilingData->blockFactor;
+    ubFactor_ = tilingData->ubFactor;
+    channelNum_ = tilingData->channelNum;
+    chanSeg_ = tilingData->chanSegNum;
+    weightsDtype_ = tilingData->weightsDtype;
+    ablMode_ = tilingData->ablMode;
+
+    if (totalNum_ <= 0) {
+        return;
+    }
+    if (blockFactor_ <= 0 || blockFactor_ > totalNum_) {
+        blockFactor_ = totalNum_;
+    }
+    if (channelNum_ <= 0 || channelNum_ > totalNum_) {
+        channelNum_ = 1;
+    }
+    if (chanSeg_ <= 0 || chanSeg_ > totalNum_) {
+        chanSeg_ = totalNum_;
+    }
+    if (weightsDtype_ < 0 || weightsDtype_ > 2) {
+        weightsDtype_ = 0;
+    }
+    if (ubFactor_ <= 0) {
+        ubFactor_ = blockFactor_;
+    }
+    int64_t ubCap = (blockFactor_ + ALIGN_COUNT - 1) / ALIGN_COUNT * ALIGN_COUNT;
+    if (ubFactor_ > ubCap) {
+        ubFactor_ = ubCap;
+    }
+
+    gBase_ = reinterpret_cast<__gm__ T*>(grads);
+    fBase_ = reinterpret_cast<__gm__ T*>(features);
+    dxBase_ = reinterpret_cast<__gm__ T*>(dx);
+    upBase_ = reinterpret_cast<__gm__ T*>(update);
+    wRaw_ = reinterpret_cast<__gm__ uint8_t*>(weights);
+
+    sliceElems_ = (ubFactor_ + 7) / 8 * 8;
+    int64_t maskBytes = (ubFactor_ + 63) / 64 * 64;
+    wPreload_ = (channelNum_ <= KW_PRELOAD_CAP) ? 1 : 0;
+    int64_t wBytes = wPreload_ ? (((channelNum_ + 7) / 8) * 8 * 4) : 0;
+
+    // 输入/输出各一块队列缓冲（前半 grads/dx，后半 features/update）
+    pipe_.InitBuffer(queueIn_, BUFFER_NUM, static_cast<uint32_t>(2 * ubFactor_ * ELEMENT_BYTES));
+    pipe_.InitBuffer(queueOut_, BUFFER_NUM, static_cast<uint32_t>(2 * ubFactor_ * ELEMENT_BYTES));
+
+    int64_t bufBytes = FP32_SLABS * sliceElems_ * static_cast<int64_t>(sizeof(float)) + maskBytes + wBytes;
+    pipe_.InitBuffer(bufAll_, static_cast<uint32_t>(bufBytes));
+
+    int64_t maskOff = FP32_SLABS * sliceElems_ * 4;
+    int64_t wOff = maskOff + maskBytes;
+    if constexpr (ELEMENT_BYTES == 4) {
+        tTmp_ = bufAll_.Get<float>();
+        tB_ = bufAll_.Get<float>()[sliceElems_];
+        tC_ = bufAll_.Get<float>()[2 * sliceElems_];
+    } else {
+        tG32_ = bufAll_.Get<float>();
+        tF32_ = bufAll_.Get<float>()[sliceElems_];
+        tTmp_ = bufAll_.Get<float>()[2 * sliceElems_];
+        tB_ = bufAll_.Get<float>()[3 * sliceElems_];
+        tC_ = bufAll_.Get<float>()[4 * sliceElems_];
+    }
+    tMask_ = bufAll_.Get<uint8_t>()[maskOff];
+    tWf_ = bufAll_.Get<float>()[wOff / 4];
+    if constexpr (ELEMENT_BYTES != 4) {
+        tWu_ = bufAll_.Get<uint16_t>()[wOff / 2];
+    }
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::PreloadWeights()
+{
+    int64_t c = channelNum_;
+    if (weightsDtype_ == 0) {
+        GlobalTensor<float> src;
+        src.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wRaw_));
+        if ((c % 8) == 0 && c <= 65535) {
+            DataCopy(tWf_, src, static_cast<uint16_t>(c));
+        } else {
+            DataCopyExtParams dcp{1, static_cast<uint32_t>(c * 4), 0, 0, 0};
+            DataCopyPadExtParams<float> dpp{false, 0, 0, 0.0f};
+            DataCopyPad(tWf_, src, dcp, dpp);
+        }
+    } else {
+        GlobalTensor<uint16_t> src;
+        src.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(wRaw_));
+        if ((c % 16) == 0 && c <= 65535) {
+            DataCopy(tWu_, src, static_cast<uint16_t>(c));
+        } else {
+            DataCopyExtParams dcp{1, static_cast<uint32_t>(c * 2), 0, 0, 0};
+            DataCopyPadExtParams<uint16_t> dpp{false, 0, 0, static_cast<uint16_t>(0)};
+            DataCopyPad(tWu_, src, dcp, dpp);
+        }
+    }
+    // MTE2 -> 标量：权重 DMA 落地后标量才可读
+    event_t ev = static_cast<event_t>(GetTPipePtr()->AllocEventID<HardEvent::MTE2_S>());
+    SetFlag<HardEvent::MTE2_S>(ev);
+    WaitFlag<HardEvent::MTE2_S>(ev);
+    GetTPipePtr()->ReleaseEventID<HardEvent::MTE2_S>(ev);
+}
+
+template <typename T>
+__aicore__ inline float PReluGradUpdate<T>::WeightScalar(int64_t channelIdx)
+{
+    uint32_t idx = static_cast<uint32_t>(channelIdx);
+    if (wPreload_ == 0) {
+        if (weightsDtype_ == 0) {
+            GlobalTensor<float> src;
+            src.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(wRaw_));
+            return src.GetValue(idx);
+        }
+        GlobalTensor<uint16_t> src;
+        src.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(wRaw_));
+        uint16_t bits = src.GetValue(idx);
+        return (weightsDtype_ == 1) ? HalfBitsToFloat(bits) : Bfloat16BitsToFloat(bits);
+    }
+    if (weightsDtype_ == 0) {
+        return tWf_.GetValue(static_cast<int64_t>(idx));
+    }
+    uint16_t bits = tWu_.GetValue(static_cast<int64_t>(idx));
+    return (weightsDtype_ == 1) ? HalfBitsToFloat(bits) : Bfloat16BitsToFloat(bits);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::CopyTileIn(int64_t pos, int64_t count)
+{
+    LocalTensor<T> in = queueIn_.AllocTensor<T>();
+    LocalTensor<T> gIn = in;
+    LocalTensor<T> fIn = in[ubFactor_];
+
+    if constexpr (ELEMENT_BYTES == 2) {
+        GlobalTensor<uint16_t> gSrc;
+        gSrc.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(gBase_ + pos));
+        GlobalTensor<uint16_t> fSrc;
+        fSrc.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(fBase_ + pos));
+        if ((count % ALIGN_COUNT) == 0 && count <= 65535) {
+            uint16_t c16 = static_cast<uint16_t>(count);
+            DataCopy(gIn.template ReinterpretCast<uint16_t>(), gSrc, c16);
+            DataCopy(fIn.template ReinterpretCast<uint16_t>(), fSrc, c16);
+        } else {
+            DataCopyExtParams dcp{1, static_cast<uint32_t>(count * 2), 0, 0, 0};
+            DataCopyPadExtParams<uint16_t> dpp{false, 0, 0, static_cast<uint16_t>(0)};
+            DataCopyPad(gIn.template ReinterpretCast<uint16_t>(), gSrc, dcp, dpp);
+            DataCopyPad(fIn.template ReinterpretCast<uint16_t>(), fSrc, dcp, dpp);
+        }
+    } else {
+        GlobalTensor<T> gSrc;
+    gSrc.SetGlobalBuffer(gBase_ + pos);
+    GlobalTensor<T> fSrc;
+    fSrc.SetGlobalBuffer(fBase_ + pos);
+    if ((count % ALIGN_COUNT) == 0 && count <= 65535) {
+        uint16_t copies = static_cast<uint16_t>(count);
+        DataCopy(gIn, gSrc, copies);
+        DataCopy(fIn, fSrc, copies);
+    } else {
+        DataCopyExtParams dcp{1, static_cast<uint32_t>(count * 4), 0, 0, 0};
+        DataCopyPadExtParams<float> dpp{false, 0, 0, 0.0f};
+        DataCopyPad(gIn, gSrc, dcp, dpp);
+        DataCopyPad(fIn, fSrc, dcp, dpp);
+        }
+    }
+    queueIn_.EnQue(in);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::ComputeTile(int64_t pos, int64_t count)
+{
+    LocalTensor<T> in = queueIn_.DeQue<T>();
+    LocalTensor<T> gIn = in;
+    LocalTensor<T> fIn = in[ubFactor_];
+    LocalTensor<T> out = queueOut_.AllocTensor<T>();
+    LocalTensor<T> dxO = out;
+    LocalTensor<T> upO = out[ubFactor_];
+
+    int32_t cnt = static_cast<int32_t>(count);
+
+    LocalTensor<float> gF;
+    LocalTensor<float> fF;
+    if constexpr (ELEMENT_BYTES == 4) {
+        gF = gIn;
+        fF = fIn;
+    } else {
+        Cast(tG32_, gIn, RoundMode::CAST_NONE, cnt);
+        Cast(tF32_, fIn, RoundMode::CAST_NONE, cnt);
+        gF = tG32_;
+        fF = tF32_;
+    }
+
+    if ((ablMode_ & 1) != 0) {  // 空壳：只做搬运（bit4=16 时连向量指令都省）
+        if ((ablMode_ & 16) == 0) {
+            if constexpr (ELEMENT_BYTES == 4) {
+                Muls(dxO, gF, 1.0f, cnt);
+                Muls(upO, fF, 1.0f, cnt);
+            } else {
+                Cast(dxO, gF, RoundMode::CAST_RINT, cnt);
+                Cast(upO, fF, RoundMode::CAST_RINT, cnt);
+            }
+        }
+        queueOut_.EnQue(out);
+        queueIn_.FreeTensor(in);
+        return;
+    }
+
+    if ((ablMode_ & 32) == 0) {  // 默认「精确混合」路径；bit5=32 时改走 Select 对照路径
+        // p = Sign(Maxs(f,0)) ∈ {0,1};  q = 1 - p ≡ [f <= 0]（f==0 也走 w 分支，与 np.where 一致）
+        // 逐通道 wg = w*g（与参考实现同一个乘法），再 dx = wg*p + g*q：
+        //   两个乘积各有一个恒为 0/1 的因子（乘法精确），且和式里必有一项为 0（加法不产生舍入），
+        //   故 f>0 段 dx 恰为 g、f<=0 段 dx 恰为 fl(w*g)，与 golden 逐位一致。
+        // update = min(f,0)*g
+        LocalTensor<float> p = tTmp_;
+        LocalTensor<float> q = tB_;
+        LocalTensor<float> wg = tC_;
+        Maxs(q, fF, 0.0f, cnt);
+        Sign(p, q, cnt);              // p 落在 p（Sign 不能原地写）
+        Muls(q, p, -1.0f, cnt);
+        Adds(q, q, 1.0f, cnt);        // q = 1 - p
+        if (((ablMode_ & 2) == 0) && ((ablMode_ & 4) == 0)) {
+            int64_t relEnd = count;
+            while (relEnd > 0) {
+                int64_t segIdx = (pos + relEnd - 1) / chanSeg_;
+                int64_t segStart = segIdx * chanSeg_;
+                if (segStart < pos) {
+                    segStart = pos;
+                }
+                int64_t relStart = segStart - pos;
+                int64_t writeStart = relStart / ALIGN_COUNT * ALIGN_COUNT;
+                int64_t writeLen = relEnd - writeStart;
+                float wv = ((ablMode_ & 8) != 0) ? 1.0f : WeightScalar(segIdx % channelNum_);
+                Muls(wg[writeStart], gF[writeStart], wv, static_cast<int32_t>(writeLen));
+                relEnd = relStart;
+            }
+            Mul(wg, wg, q, cnt);      // 只留 f<=0 段（0/1 因子，乘积精确）
+            if constexpr (ELEMENT_BYTES == 4) {
+                Mul(dxO, gF, p, cnt); // f>0 段取 g
+                Add(dxO, dxO, wg, cnt);
+            } else {
+                Mul(p, gF, p, cnt);   // 复用作暂存：p = g*[f>0]
+                Add(p, p, wg, cnt);
+                Cast(dxO, p, RoundMode::CAST_RINT, cnt);
+            }
+        } else {
+            if constexpr (ELEMENT_BYTES == 4) {
+                Muls(dxO, gF, 1.0f, cnt);
+            } else {
+                Cast(dxO, gF, RoundMode::CAST_RINT, cnt);
+            }
+        }
+        Mins(q, fF, 0.0f, cnt);
+        if constexpr (ELEMENT_BYTES == 4) {
+            Mul(upO, q, gF, cnt);
+        } else {
+            Mul(q, q, gF, cnt);
+            Cast(upO, q, RoundMode::CAST_RINT, cnt);
+        }
+        queueOut_.EnQue(out);
+        queueIn_.FreeTensor(in);
+        return;
+    }
+
+    // ================= Select 路径（保留做对比） =================
+    // 显式 mask/repeat（Level 0）形式：count 版重载在非满 repeat 上有误
+    constexpr int64_t kElemsPerRepeat = 256 / ELEMENT_BYTES;
+    uint8_t reps = static_cast<uint8_t>((cnt + kElemsPerRepeat - 1) / kElemsPerRepeat);
+    int64_t tail = cnt - static_cast<int64_t>(reps - 1) * kElemsPerRepeat;
+    uint64_t vmask = (tail >= kElemsPerRepeat) ? (~0ULL) : ((1ULL << tail) - 1ULL);
+    uint64_t vmasks[2] = {vmask, vmask};
+    const UnaryRepeatParams urp{1, 1, 8, 8};
+    const BinaryRepeatParams brp{1, 1, 1, 8, 8, 8};
+
+    if ((ablMode_ & 16) == 0) {
+        Compares(tMask_, fF, 0.0f, CMPMODE::GT, vmasks, reps, urp);
+    }
+
+    LocalTensor<float> gw = tTmp_;
+    if ((ablMode_ & 2) == 0) {
+        int64_t relEnd = count;
+        while (relEnd > 0) {
+            int64_t segIdx = (pos + relEnd - 1) / chanSeg_;
+            int64_t segStart = segIdx * chanSeg_;
+            if (segStart < pos) {
+                segStart = pos;
+            }
+            int64_t relStart = segStart - pos;
+            int64_t writeStart = relStart / ALIGN_COUNT * ALIGN_COUNT;
+            int64_t writeLen = relEnd - writeStart;
+            float wv = ((ablMode_ & 8) != 0) ? 1.0f : WeightScalar(segIdx % channelNum_);
+            Muls(gw[writeStart], gF[writeStart], wv, static_cast<int32_t>(writeLen));
+            relEnd = relStart;
+        }
+    } else {
+        gw = gF;
+    }
+
+    if constexpr (ELEMENT_BYTES == 4) {
+        if ((ablMode_ & 4) == 0) {
+            Select(dxO, tMask_, gF, gw, SELMODE::VSEL_TENSOR_TENSOR_MODE, vmasks, reps, brp);
+        } else {
+            Muls(dxO, gF, 1.0f, cnt);
+        }
+        Mins(tB_, fF, 0.0f, cnt);
+        Mul(upO, tB_, gF, cnt);
+    } else {
+        if ((ablMode_ & 4) == 0) {
+            Select(tB_, tMask_, gF, gw, SELMODE::VSEL_TENSOR_TENSOR_MODE, vmasks, reps, brp);
+            Cast(dxO, tB_, RoundMode::CAST_RINT, cnt);
+        } else {
+            Cast(dxO, gF, RoundMode::CAST_RINT, cnt);
+        }
+        Mins(tB_, fF, 0.0f, cnt);
+        Mul(tB_, tB_, gF, cnt);
+        Cast(upO, tB_, RoundMode::CAST_RINT, cnt);
+    }
+
+    queueOut_.EnQue(out);
+    queueIn_.FreeTensor(in);
+}
+
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::CopyTileOut(int64_t pos, int64_t count)
+{
+    LocalTensor<T> out = queueOut_.DeQue<T>();
+    LocalTensor<T> dxU = out;
+    LocalTensor<T> upU = out[ubFactor_];
+
+    if constexpr (ELEMENT_BYTES == 2) {
+        GlobalTensor<uint16_t> dxDst;
+        dxDst.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(dxBase_ + pos));
+        GlobalTensor<uint16_t> upDst;
+        upDst.SetGlobalBuffer(reinterpret_cast<__gm__ uint16_t*>(upBase_ + pos));
+        if ((count % ALIGN_COUNT) == 0 && count <= 65535) {
+            uint16_t c16 = static_cast<uint16_t>(count);
+            DataCopy(dxDst, dxU.template ReinterpretCast<uint16_t>(), c16);
+            DataCopy(upDst, upU.template ReinterpretCast<uint16_t>(), c16);
+        } else {
+            DataCopyExtParams dcp{1, static_cast<uint32_t>(count * 2), 0, 0, 0};
+            DataCopyPad(dxDst, dxU.template ReinterpretCast<uint16_t>(), dcp);
+            DataCopyPad(upDst, upU.template ReinterpretCast<uint16_t>(), dcp);
+        }
+    } else {
+        GlobalTensor<T> dxDst;
+    dxDst.SetGlobalBuffer(dxBase_ + pos);
+    GlobalTensor<T> upDst;
+    upDst.SetGlobalBuffer(upBase_ + pos);
+    if ((count % ALIGN_COUNT) == 0 && count <= 65535) {
+        uint16_t copies = static_cast<uint16_t>(count);
+        DataCopy(dxDst, dxU, copies);
+        DataCopy(upDst, upU, copies);
+    } else {
+        DataCopyExtParams dcp{1, static_cast<uint32_t>(count * 4), 0, 0, 0};
+        DataCopyPad(dxDst, dxU, dcp);
+        DataCopyPad(upDst, upU, dcp);
+        }
+    }
+    queueOut_.FreeTensor(out);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::Process()
+{
+    if (ablMode_ == 48) { return; }  // 探针：纯 launch 地板
+    if (totalNum_ <= 0) {
+        return;
+    }
+    int64_t pos = static_cast<int64_t>(GetBlockIdx()) * blockFactor_;
+    if (pos >= totalNum_) {
+        return;
+    }
+    int64_t remain = totalNum_ - pos;
+    if (remain > blockFactor_) {
+        remain = blockFactor_;
+    }
+    if (wPreload_ != 0) {
+        PreloadWeights();
+    }
+    while (remain > 0) {
+        int64_t cnt = (remain > ubFactor_) ? ubFactor_ : remain;
+        CopyTileIn(pos, cnt);
+        ComputeTile(pos, cnt);
+        CopyTileOut(pos, cnt);
+        pos += cnt;
+        remain -= cnt;
+    }
+}
+
+} // namespace NsPReluGradUpdate
+#endif

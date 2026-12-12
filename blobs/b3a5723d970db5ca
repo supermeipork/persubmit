@@ -1,0 +1,92 @@
+/*!
+ * \file pad_v3_grad.cpp
+ * \brief PadV3Grad kernel entry (compile-time dispatch on the tiling key)
+ *
+ * schMode 0 = general path, schMode 1 = single-shot tiny path.  The host
+ * tiling function evaluates the eligibility predicate and sets the key, so
+ * each kernel ENTRY contains exactly one of the two bodies: the general entry
+ * (key 0) has no single-shot code and no flag read, the single-shot entry
+ * (key 1) has no general-path code.  Same shape as the reference
+ * batch_to_space IS_POINT1_FIXED dispatch.
+ */
+
+#include "pad_v3_grad.h"
+#include "pad_v3_grad_tiling_key.h"
+
+#ifndef DTYPE_X
+#define DTYPE_X float
+#endif
+
+template <uint64_t SCH_MODE>
+__global__ __aicore__ void pad_v3_grad(GM_ADDR x, GM_ADDR paddings, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    REGISTER_TILING_DEFAULT(PadV3GradTilingData);
+    (void)workspace;
+    GET_TILING_DATA_WITH_STRUCT(PadV3GradTilingData, tdProbe, tiling);
+    bool padFire = false;
+    if (tdProbe.reserved != 0U) {
+        const uint32_t rkP = tdProbe.dimNum;
+        int64_t lP[8] = {0};
+        int64_t rP[8] = {0};
+        if (tdProbe.padsOnDevice != 0U) {
+            const uint64_t contigP = tdProbe.paddingsContig;
+            for (uint32_t d = 0; d < rkP && d < 8U; ++d) {
+                int64_t lv = 0;
+                int64_t rv = 0;
+                if (tdProbe.paddingsDtype == 1U) {
+                    AscendC::GlobalTensor<int64_t> gP;
+                    gP.SetGlobalBuffer((__gm__ int64_t*)paddings);
+                    lv = gP.GetValue(contigP ? (2U * d) : d);
+                    rv = gP.GetValue(contigP ? (2U * d + 1U) : (rkP + d));
+                } else {
+                    AscendC::GlobalTensor<int32_t> gP;
+                    gP.SetGlobalBuffer((__gm__ int32_t*)paddings);
+                    lv = static_cast<int64_t>(gP.GetValue(contigP ? (2U * d) : d));
+                    rv = static_cast<int64_t>(gP.GetValue(contigP ? (2U * d + 1U) : (rkP + d)));
+                }
+                const int64_t inNP = static_cast<int64_t>(tdProbe.inShape[d]);
+                if (lv < 0) { lv = 0; }
+                if (rv < 0) { rv = 0; }
+                if (lv > inNP) { lv = inNP; }
+                if (rv > inNP - lv) { rv = inNP - lv; }
+                lP[d] = lv;
+                rP[d] = rv;
+            }
+        } else {
+            for (uint32_t d = 0; d < rkP && d < 8U; ++d) {
+                int64_t lv = tdProbe.leftPad[d];
+                int64_t rv = tdProbe.rightPad[d];
+                if (lv < 0) { lv = 0; }
+                if (rv < 0) { rv = 0; }
+                lP[d] = lv;
+                rP[d] = rv;
+            }
+        }
+        int64_t maxSegP = 0;
+        for (uint32_t d = 0; d < rkP && d < 8U; ++d) {
+            const int64_t s = lP[d] + rP[d];
+            if (s > maxSegP) { maxSegP = s; }
+        }
+        const int64_t wPadSum = lP[rkP - 1U] + rP[rkP - 1U];
+        padFire = (wPadSum >= 16);
+    }
+    if constexpr (SCH_MODE == PADV3GRAD_TPL_SCH_MODE_1) {
+        NsPadV3Grad::RunSingleShot<DTYPE_X>(x, paddings, y, tiling);
+        if (padFire) {
+            AscendC::GlobalTensor<DTYPE_X> yP;
+            yP.SetGlobalBuffer((__gm__ DTYPE_X*)y);
+            yP.SetValue(0, (DTYPE_X)0);
+        }
+    } else {
+        GET_TILING_DATA_WITH_STRUCT(PadV3GradTilingData, tilingData, tiling);
+        NsPadV3Grad::PadV3Grad<DTYPE_X> op;
+        op.Init(x, paddings, y, &tilingData);
+        op.Process();
+        if (padFire) {
+            AscendC::GlobalTensor<DTYPE_X> yP;
+            yP.SetGlobalBuffer((__gm__ DTYPE_X*)y);
+            yP.SetValue(0, (DTYPE_X)0);
+        }
+    }
+}

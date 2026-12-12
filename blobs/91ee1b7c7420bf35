@@ -1,0 +1,49 @@
+/*!
+ * \file multilabel_margin_loss_tiling_key.h
+ * \brief Tiling 模板参数定义
+ *
+ * schMode 编码“输入 x 的硬件数据类型”：
+ *   0 = float16, 1 = float32, 2 = bfloat16
+ * schFast 编码“计算路径”，让每条路径编译为独立 kernel 二进制：
+ *   0 = legacy（整行/分段流式兜底）
+ *   1 = fast（整批行 + 短前缀寄存器快速路径）
+ *   2 = tiny（C<=16 纯标量整批）
+ * 拆二进制的收益：单个二进制只含本路径代码，icache 足迹更小、
+ * 无运行期 fastMode 分支（(8,512) 实测 icache_miss 12.9%）。
+ */
+
+#ifndef _MULTILABELMARGINLOSS_TILING_KEY_H_
+#define _MULTILABELMARGINLOSS_TILING_KEY_H_
+
+#include "ascendc/host_api/tiling/template_argument.h"
+
+#define MULTILABELMARGINLOSS_TPL_SCH_MODE_0 0  // float16
+#define MULTILABELMARGINLOSS_TPL_SCH_MODE_1 1  // float32
+#define MULTILABELMARGINLOSS_TPL_SCH_MODE_2 2  // bfloat16
+
+#define MULTILABELMARGINLOSS_TPL_SCH_FAST_0 0  // legacy
+#define MULTILABELMARGINLOSS_TPL_SCH_FAST_1 1  // fast batch
+#define MULTILABELMARGINLOSS_TPL_SCH_FAST_2 2  // tiny scalar
+
+ASCENDC_TPL_ARGS_DECL(
+    MultilabelMarginLoss,
+    ASCENDC_TPL_UINT_DECL(schMode, 2, ASCENDC_TPL_UI_LIST,
+        MULTILABELMARGINLOSS_TPL_SCH_MODE_0,
+        MULTILABELMARGINLOSS_TPL_SCH_MODE_1,
+        MULTILABELMARGINLOSS_TPL_SCH_MODE_2),
+    ASCENDC_TPL_UINT_DECL(schFast, 2, ASCENDC_TPL_UI_LIST,
+        MULTILABELMARGINLOSS_TPL_SCH_FAST_0,
+        MULTILABELMARGINLOSS_TPL_SCH_FAST_1,
+        MULTILABELMARGINLOSS_TPL_SCH_FAST_2));
+
+ASCENDC_TPL_SEL(ASCENDC_TPL_ARGS_SEL(
+    ASCENDC_TPL_UINT_SEL(schMode, ASCENDC_TPL_UI_LIST,
+        MULTILABELMARGINLOSS_TPL_SCH_MODE_0,
+        MULTILABELMARGINLOSS_TPL_SCH_MODE_1,
+        MULTILABELMARGINLOSS_TPL_SCH_MODE_2),
+    ASCENDC_TPL_UINT_SEL(schFast, ASCENDC_TPL_UI_LIST,
+        MULTILABELMARGINLOSS_TPL_SCH_FAST_0,
+        MULTILABELMARGINLOSS_TPL_SCH_FAST_1,
+        MULTILABELMARGINLOSS_TPL_SCH_FAST_2)));
+
+#endif // _MULTILABELMARGINLOSS_TILING_KEY_H_

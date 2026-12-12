@@ -1,0 +1,69 @@
+// ctc_loss_v2_infershape.cpp : CtcLossV2 算子形状推导实现
+//
+// 输入：
+//   log_probs      (T, N, C)  float32
+//   targets        (N, S)     int32 / int64（一维 (S,) 仅在 N == 1 时等价于 (1, S)）
+//   input_lengths  (N,)
+//   target_lengths (N,)
+// 输出：
+//   neg_log_likelihood (N,)
+//   log_alpha          (N, T, 2*S + 1)，S = targets 的标签列数
+//   （与 samples/case.json 的 [1, 10, 17] 一致：S = 8）
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+
+using namespace ge;
+
+namespace ops {
+
+static ge::graphStatus InferShapeCtcLossV2(gert::InferShapeContext* context)
+{
+    const gert::Shape* log_probs_shape = context->GetInputShape(0);
+    const gert::Shape* targets_shape = context->GetInputShape(1);
+    if (log_probs_shape == nullptr || targets_shape == nullptr) {
+        return ge::GRAPH_PARAM_INVALID;
+    }
+    if (log_probs_shape->GetDimNum() != 3) {
+        return ge::GRAPH_PARAM_INVALID;
+    }
+    const int64_t frames_t = log_probs_shape->GetDim(0);
+    const int64_t batch_n = log_probs_shape->GetDim(1);
+
+    // targets 列数 S：二维取第 1 维，一维取第 0 维（此时 batch 必须为 1）
+    int64_t target_rows = 1;
+    int64_t max_labels_s = 0;
+    const size_t targets_dims = targets_shape->GetDimNum();
+    if (targets_dims == 2) {
+        target_rows = targets_shape->GetDim(0);
+        max_labels_s = targets_shape->GetDim(1);
+    } else if (targets_dims == 1) {
+        max_labels_s = targets_shape->GetDim(0);
+    } else {
+        return ge::GRAPH_PARAM_INVALID;
+    }
+    if (target_rows != batch_n) {
+        return ge::GRAPH_PARAM_INVALID;
+    }
+
+    gert::Shape* nll_shape = context->GetOutputShape(0);
+    gert::Shape* alpha_shape = context->GetOutputShape(1);
+    if (nll_shape == nullptr || alpha_shape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+
+    // neg_log_likelihood: (N,)
+    nll_shape->SetDimNum(1);
+    nll_shape->SetDim(0, batch_n);
+
+    // log_alpha: (N, T, 2*S + 1)
+    alpha_shape->SetDimNum(3);
+    alpha_shape->SetDim(0, batch_n);
+    alpha_shape->SetDim(1, frames_t);
+    alpha_shape->SetDim(2, 2 * max_labels_s + 1);
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(CtcLossV2).InferShape(InferShapeCtcLossV2);
+
+} // namespace ops

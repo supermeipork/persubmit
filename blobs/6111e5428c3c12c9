@@ -1,0 +1,57 @@
+/*!
+ * \file concat_d_tiling_data.h
+ * \brief ConcatD tiling data contract (shared by host and kernel)
+ *
+ * Design notes
+ * ------------
+ * Concat performs no arithmetic: it is a pure data-movement operator.
+ * Therefore the tiling data deliberately carries *no* dtype information.
+ * Every input is addressed as raw bytes and the transfer element type is
+ * selected once, from alignment, at tiling time.  A single compiled kernel
+ * therefore serves all supported dtypes bit-identically.
+ *
+ * The plan is expressed in the canonical rank-3 view of an N-D concat:
+ *
+ *      [ outerCount ] x [ axisRowBytes ] x [ innerBytes ]
+ *
+ *   outerCount     = prod(shape[0 .. axis-1])        (rows of the output)
+ *   innerBytes     = prod(shape[axis+1 .. rank-1]) * elementBytes
+ *   rowBytes[i]    = shape_i[axis] * innerBytes      (contiguous run per input)
+ *   outputRowBytes = sum_i rowBytes[i]
+ *
+ * The output is one dense contiguous buffer, so work is partitioned over
+ * *output byte ranges*, never over input tensors.  That keeps every core
+ * perfectly balanced regardless of how lopsided the inputs are.
+ */
+
+#ifndef _CONCATD_TILING_DATA_H_
+#define _CONCATD_TILING_DATA_H_
+
+constexpr int32_t CONCATD_MAX_INPUTS = 64;
+constexpr int32_t CONCATD_FLAG_FLAT = 1;  // outerCount == 1: pure contiguous concatenation
+
+struct ConcatDTilingData {
+    // Canonical rank-3 view.
+    int64_t outerCount = 0;      // number of output rows
+    int64_t outputRowBytes = 0;  // bytes per output row (== total when flat)
+    int64_t totalBytes = 0;      // outerCount * outputRowBytes
+
+    // Work partition.
+    int64_t tileBytes = 0;       // UB burst size (per core, per DMA request)
+    int64_t assemblyBytes = 0;   // 0 = stream per input; >0 = assemble rows in UB
+    int32_t blockDim = 1;        // number of AI vector cores actually used
+    int32_t tensorNum = 0;       // number of input tensors
+
+    // Fast axis lookup for the >CONCATD_MAX_INPUTS fallback path.
+    int64_t innerBytes = 0;      // bytes per element along the concat axis
+    int32_t axis = 0;            // normalised concat axis
+    int32_t rank = 0;            // input rank
+    int32_t flags = 0;           // CONCATD_FLAG_*
+
+    // Per-input contiguous run length, valid for the first CONCATD_MAX_INPUTS
+    // tensors.  Beyond that the kernel derives rowBytes from the runtime
+    // tensor descriptors, so arbitrarily many inputs are supported.
+    int64_t inputRowBytes[CONCATD_MAX_INPUTS] = {};
+};
+
+#endif  // _CONCATD_TILING_DATA_H_

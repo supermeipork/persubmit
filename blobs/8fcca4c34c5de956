@@ -1,0 +1,91 @@
+/*!
+ * \file quant_update_scatter_tiling.cpp
+ * \brief 【诊断探针 2 · MIN-PROBE · 本轮分数注定为 0】
+ *
+ * 与上一轮的空 kernel 探针配套，把「我们这侧仍可能打死进程」的最后一条通道也焊死：
+ * 上一版虽然去掉了所有 `return ge::GRAPH_FAILED`，但文件里还留着 3 处
+ * `OP_CHECK_NULL_WITH_CONTEXT`，这个宏在指针为空时**同样返回 GRAPH_FAILED**。
+ * 本函数因此做到：
+ *   - 不调用 GetPlatformInfo / 不读任何 shape、attr、desc；
+ *   - 任何一个指针拿到 null 都只是跳过，绝不返回失败；
+ *   - 无条件 SetBlockDim(1) + MODE_0 + GRAPH_SUCCESS。
+ * 配套的 op_kernel/quant_update_scatter.cpp 是空函数体（不碰 GM、不发 DMA）。
+ *
+ * 于是本轮只剩两种读法，且都没有第三种解释：
+ *   A) 报错文案变了（不再是 returncode=139，而是 tiling key / 内核找不到一类明确错误）
+ *      ⇒ 我们的构建产物确实在跑 ⇒ 今晚所有"改哪都不变"要另找解释，回到算子内部继续定位。
+ *   B) 仍然是**一字不差**的 returncode=139
+ *      ⇒ 我们这份 host 没被执行：内核二进制缓存没失效 / 提交落在别的快照。
+ *        ⇒ 这不是代码问题，带证据开问题单（本轮起三份文件都是"不可能崩"的形态）。
+ * 配套：op_kernel/quant_update_scatter.cpp 是空函数体；本轮只改 host 里 SetTilingKey 一行。
+ *
+ * 两个文件都很短（host 约 90 行、kernel 约 48 行），粘贴不可能出错；这就是刻意做小的原因。
+ * 全文没有任何 OP_CHECK_* 宏、没有任何 return 失败：唯一的返回语句就是 GRAPH_SUCCESS。
+ */
+
+#include "register/op_def_registry.h"
+#include "../op_kernel/quant_update_scatter_tiling_data.h"
+#include "../op_kernel/quant_update_scatter_tiling_key.h"
+
+namespace optiling {
+
+static ge::graphStatus QuantUpdateScatterTilingFunc(gert::TilingContext* context)
+{
+    // workspace：本算子无跨核规约。拿到指针就用，拿不到就直接放过。
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    if (currentWorkspace != nullptr) {
+        currentWorkspace[0] = 0U;
+    }
+
+    // tilingData：先按 sizeof 把**每一个 8 字节槽**清零，再写有名字的字段。
+    // 这样 14 / 15 / 17 字段的结构体版本都编得过（不用点名 flatAx0 这种跨代字段），
+    // 同时保证 kernel 读到的任何字段都是我们写进去的定义值 —— 「垃圾字段」这条通道一次焊死。
+    // 这里刻意不做任何"输入是否合法"的判断 —— 本轮要测的就是"tiling 永不失败"。
+    QuantUpdateScatterTilingData* tiling = context->GetTilingData<QuantUpdateScatterTilingData>();
+    if (tiling != nullptr) {
+        int64_t* slot = reinterpret_cast<int64_t*>(tiling);
+        const int64_t slotCount = static_cast<int64_t>(sizeof(QuantUpdateScatterTilingData) / sizeof(int64_t));
+        for (int64_t i = 0; i < slotCount; ++i) {
+            slot[i] = 0;
+        }
+        tiling->totalNum = 0;
+        tiling->blockFactor = 1;
+        tiling->ubFactor = 8192;
+        tiling->rowNum = 0;
+        tiling->rowWidth = 1;
+        tiling->axisLen = 1;
+        tiling->blockK = 0;
+        tiling->planeRest = 1;
+        tiling->idxNum = 0;
+        tiling->quantLen = 1;
+        tiling->quantStride = 1;
+        tiling->reciprocal = 0;
+        tiling->vecOk = 1;
+        tiling->hasZp = 0;
+        tiling->colChunk = 32;
+        tiling->idxIs64 = 0;
+    }
+
+    context->SetBlockDim(1U);
+    // 【探针 3】这里**故意**不用 GET_TPL_TILING_KEY，而是塞一个必然没有对应内核的裸值。
+    // tiling_key.h 只声明了 MODE_0/MODE_1，所以 987654321 在我们的构建产物里不存在。
+    //   - 若我们这份 host 真的被执行了 ⇒ 框架找不到内核 ⇒ 应该是明确报错（而非 139），
+    //     并且报错文案里应当出现 tiling key / kernel not found 一类字样；
+    //   - 若结果仍然是**一字不差的 139** ⇒ 我们的构建产物压根没被跑（内核二进制缓存没失效，
+    //     或提交到了别的快照），今晚所有"改哪都不变"的症状一并得到解释。
+    context->SetTilingKey(987654321ULL);
+    return ge::GRAPH_SUCCESS; // 无条件成功
+}
+
+static ge::graphStatus TilingParseForQuantUpdateScatter([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct QuantUpdateScatterCompileInfo {};
+
+IMPL_OP_OPTILING(QuantUpdateScatter)
+    .Tiling(QuantUpdateScatterTilingFunc)
+    .TilingParse<QuantUpdateScatterCompileInfo>(TilingParseForQuantUpdateScatter);
+
+} // namespace optiling

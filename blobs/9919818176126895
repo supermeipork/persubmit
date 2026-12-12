@@ -1,0 +1,35 @@
+/*!
+ * \file quant_update_scatter_infershape.cpp
+ * \brief QuantUpdateScatter 算子形状推导实现
+ *
+ * 输出 var_out 与输入 var（第 0 个输入）同 shape、同 dtype，原地散写的语义
+ * 由 kernel 保证（未写到的元素拷贝 var 原值）。
+ */
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+
+using namespace ge;
+
+namespace ops {
+
+static ge::graphStatus InferShapeQuantUpdateScatter(gert::InferShapeContext* context)
+{
+    if (context == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    const gert::Shape* varShape = context->GetInputShape(0);
+    if (varShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    gert::Shape* outShape = context->GetOutputShape(0);
+    if (outShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    *outShape = *varShape;
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(QuantUpdateScatter).InferShape(InferShapeQuantUpdateScatter);
+
+} // namespace ops

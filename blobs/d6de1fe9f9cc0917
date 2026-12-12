@@ -1,0 +1,85 @@
+/*!
+ * \file quant_update_scatter_tiling.cpp
+ * \brief 【诊断探针 2 · MIN-PROBE · 本轮分数注定为 0】
+ *
+ * 与上一轮的空 kernel 探针配套，把「我们这侧仍可能打死进程」的最后一条通道也焊死：
+ * 上一版虽然去掉了所有 `return ge::GRAPH_FAILED`，但文件里还留着 3 处
+ * `OP_CHECK_NULL_WITH_CONTEXT`，这个宏在指针为空时**同样返回 GRAPH_FAILED**。
+ * 本函数因此做到：
+ *   - 不调用 GetPlatformInfo / 不读任何 shape、attr、desc；
+ *   - 任何一个指针拿到 null 都只是跳过，绝不返回失败；
+ *   - 无条件 SetBlockDim(1) + MODE_0 + GRAPH_SUCCESS。
+ * 配套的 op_kernel/quant_update_scatter.cpp 是空函数体（不碰 GM、不发 DMA）。
+ *
+ * 于是本轮只剩两种读法，且都没有第三种解释：
+ *   A) 139 消失（变 WA，错误占比≈100%）
+ *      ⇒ 病根就是 tiling 返回 GRAPH_FAILED（那 3 处 NULL 检查之一在判题机上真的为空）。
+ *      ⇒ 这是重大发现：正式实现里所有硬校验都要改成"钳位/降级 + 返回成功"。
+ *   B) 仍然 139
+ *      ⇒ tiling 无条件成功 + kernel 空体，两个都不可能在算子代码里打死进程。
+ *        崩溃在算子之外（frozen 测试程序 / 构建产物 / 判题环境）⇒ 带着这两份文件开问题单。
+ *
+ * 两个文件都很短（host 约 90 行、kernel 约 48 行），粘贴不可能出错；这就是刻意做小的原因。
+ * 全文没有任何 OP_CHECK_* 宏、没有任何 return 失败：唯一的返回语句就是 GRAPH_SUCCESS。
+ */
+
+#include "register/op_def_registry.h"
+#include "../op_kernel/quant_update_scatter_tiling_data.h"
+#include "../op_kernel/quant_update_scatter_tiling_key.h"
+
+namespace optiling {
+
+static ge::graphStatus QuantUpdateScatterTilingFunc(gert::TilingContext* context)
+{
+    // workspace：本算子无跨核规约。拿到指针就用，拿不到就直接放过。
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    if (currentWorkspace != nullptr) {
+        currentWorkspace[0] = 0U;
+    }
+
+    // tilingData：先按 sizeof 把**每一个 8 字节槽**清零，再写有名字的字段。
+    // 这样 14 / 15 / 17 字段的结构体版本都编得过（不用点名 flatAx0 这种跨代字段），
+    // 同时保证 kernel 读到的任何字段都是我们写进去的定义值 —— 「垃圾字段」这条通道一次焊死。
+    // 这里刻意不做任何"输入是否合法"的判断 —— 本轮要测的就是"tiling 永不失败"。
+    QuantUpdateScatterTilingData* tiling = context->GetTilingData<QuantUpdateScatterTilingData>();
+    if (tiling != nullptr) {
+        int64_t* slot = reinterpret_cast<int64_t*>(tiling);
+        const int64_t slotCount = static_cast<int64_t>(sizeof(QuantUpdateScatterTilingData) / sizeof(int64_t));
+        for (int64_t i = 0; i < slotCount; ++i) {
+            slot[i] = 0;
+        }
+        tiling->totalNum = 0;
+        tiling->blockFactor = 1;
+        tiling->ubFactor = 8192;
+        tiling->rowNum = 0;
+        tiling->rowWidth = 1;
+        tiling->axisLen = 1;
+        tiling->blockK = 0;
+        tiling->planeRest = 1;
+        tiling->idxNum = 0;
+        tiling->quantLen = 1;
+        tiling->quantStride = 1;
+        tiling->reciprocal = 0;
+        tiling->vecOk = 1;
+        tiling->hasZp = 0;
+        tiling->colChunk = 32;
+        tiling->idxIs64 = 0;
+    }
+
+    context->SetBlockDim(1U);
+    context->SetTilingKey(GET_TPL_TILING_KEY(QUANTUPDATESCATTER_TPL_SCH_MODE_0));
+    return ge::GRAPH_SUCCESS; // 无条件成功
+}
+
+static ge::graphStatus TilingParseForQuantUpdateScatter([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct QuantUpdateScatterCompileInfo {};
+
+IMPL_OP_OPTILING(QuantUpdateScatter)
+    .Tiling(QuantUpdateScatterTilingFunc)
+    .TilingParse<QuantUpdateScatterCompileInfo>(TilingParseForQuantUpdateScatter);
+
+} // namespace optiling

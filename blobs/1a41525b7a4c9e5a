@@ -1,0 +1,537 @@
+
+
+
+
+#include "register/op_def_registry.h"
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "op_common/op_host/util/platform_util.h"
+#include "op_common/log/log.h"
+#include "../op_kernel/confusion_transpose_d_tiling_data.h"
+#include "../op_kernel/confusion_transpose_d_tiling_key.h"
+
+#include <algorithm>
+#include <cstdint>
+#include <cstring>
+#include <string>
+#include <vector>
+
+
+
+#ifndef CTD_USE_TILE_SPLIT
+#define CTD_USE_TILE_SPLIT 1
+#endif
+
+namespace optiling {
+
+namespace ctd_plan {
+
+constexpr int64_t kUbReserve = 2048;
+constexpr int64_t kDmaAlign = 32;
+constexpr int64_t kMinUb = 4096;
+
+inline bool Mul(int64_t a, int64_t b, int64_t& out)
+{
+    if (a < 0 || b < 0) {
+        return false;
+    }
+    if (a != 0 && b > std::numeric_limits<int64_t>::max() / a) {
+        return false;
+    }
+    out = a * b;
+    return true;
+}
+
+inline bool Prod(const std::vector<int64_t>& dims, int64_t& out)
+{
+    out = 1;
+    for (int64_t d : dims) {
+        if (!Mul(out, d, out)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool IsPermutation(const std::vector<int64_t>& perm, int64_t rank)
+{
+    if (static_cast<int64_t>(perm.size()) != rank) {
+        return false;
+    }
+    std::vector<bool> seen(static_cast<size_t>(rank), false);
+    for (int64_t v : perm) {
+        if (v < 0 || v >= rank || seen[static_cast<size_t>(v)]) {
+            return false;
+        }
+        seen[static_cast<size_t>(v)] = true;
+    }
+    return true;
+}
+
+
+
+inline bool InferOutShape(const std::vector<int64_t>& inShape,
+                          const std::vector<int64_t>& perm,
+                          const std::vector<int64_t>& shape,
+                          bool transposeFirst,
+                          std::vector<int64_t>& out,
+                          std::string& err)
+{
+    err.clear();
+    const int64_t rank = static_cast<int64_t>(perm.size());
+    if (rank < 1 || rank > CTD_MAX_RANK) {
+        err = "perm rank must be in [1, " + std::to_string(CTD_MAX_RANK) + "]";
+        return false;
+    }
+    if (!IsPermutation(perm, rank)) {
+        err = "perm is not a permutation of [0, rank)";
+        return false;
+    }
+    const std::vector<int64_t>& base = transposeFirst ? inShape : shape;
+    if (static_cast<int64_t>(base.size()) != rank) {
+        err = "perm length does not match the axis count of the operand being permuted";
+        return false;
+    }
+    if (!transposeFirst) {
+        out.resize(static_cast<size_t>(rank));
+        for (int64_t j = 0; j < rank; ++j) {
+            out[static_cast<size_t>(j)] = shape[static_cast<size_t>(perm[static_cast<size_t>(j)])];
+        }
+    } else {
+        out = shape;
+    }
+    for (int64_t d : out) {
+        if (d < -2) {
+            err = "invalid dimension in output shape";
+            return false;
+        }
+    }
+    
+
+    bool concrete = true;
+    for (int64_t d : inShape) concrete &= (d >= 0);
+    for (int64_t d : shape) concrete &= (d >= 0);
+    for (int64_t d : out) concrete &= (d >= 0);
+    if (concrete) {
+        int64_t nIn = 0, nOut = 0, nShape = 0;
+        if (!Prod(inShape, nIn) || !Prod(shape, nShape) || !Prod(out, nOut)) {
+            err = "shape product overflow";
+            return false;
+        }
+        if (nIn != nShape || nIn != nOut) {
+            err = "element count mismatch between x, shape and inferred y";
+            return false;
+        }
+    }
+    return true;
+}
+
+struct Plan {
+    ConfusionTransposeDTilingData td;
+    std::vector<int64_t> outShape;
+    int64_t blockDimByRow = 1;
+    int64_t blockDimByTile = 1;
+};
+
+
+inline bool Build(const std::vector<int64_t>& inShape,
+                  const std::vector<int64_t>& perm,
+                  const std::vector<int64_t>& shape,
+                  bool transposeFirst,
+                  int64_t elemSize,
+                  int64_t ubSize,
+                  int64_t coreNum,
+                  Plan& p,
+                  std::string& err)
+{
+    err.clear();
+    p = Plan();
+    if (elemSize != 1 && elemSize != 2 && elemSize != 4 && elemSize != 8) {
+        err = "unsupported element size";
+        return false;
+    }
+    if (coreNum < 1 || ubSize < kMinUb) {
+        err = "invalid platform info";
+        return false;
+    }
+    const int64_t rank = static_cast<int64_t>(perm.size());
+    if (rank < 1 || rank > CTD_MAX_RANK) {
+        err = "perm rank out of range";
+        return false;
+    }
+    if (!IsPermutation(perm, rank)) {
+        err = "perm is not a permutation";
+        return false;
+    }
+    const std::vector<int64_t>& base = transposeFirst ? inShape : shape;
+    if (static_cast<int64_t>(base.size()) != rank) {
+        err = "perm length mismatch";
+        return false;
+    }
+    for (int64_t d : inShape) if (d < 0) { err = "unknown input dim at runtime"; return false; }
+    for (int64_t d : shape) if (d < 0) { err = "unknown shape attr at runtime"; return false; }
+
+    std::vector<int64_t> baseStride(static_cast<size_t>(rank), 1);
+    for (int64_t j = rank - 2; j >= 0; --j) {
+        if (!Mul(baseStride[static_cast<size_t>(j + 1)], base[static_cast<size_t>(j + 1)],
+                 baseStride[static_cast<size_t>(j)])) {
+            err = "stride overflow";
+            return false;
+        }
+    }
+
+    ConfusionTransposeDTilingData& t = p.td;
+    t.elemSize = elemSize;
+    t.rank = rank;
+    int64_t total = 1;
+    for (int64_t j = 0; j < rank; ++j) {
+        const int64_t axis = perm[static_cast<size_t>(j)];
+        t.dims[j] = base[static_cast<size_t>(axis)];
+        t.inStride[j] = baseStride[static_cast<size_t>(axis)];
+        if (!Mul(total, t.dims[j], total)) {
+            err = "total element count overflow";
+            return false;
+        }
+    }
+    int64_t nShape = 0, nIn = 0;
+    if (!Prod(shape, nShape) || !Prod(inShape, nIn)) {
+        err = "element count overflow";
+        return false;
+    }
+    if (nShape != total || nIn != total) {
+        err = "reshape element count mismatch";
+        return false;
+    }
+    t.totalNum = total;
+
+    if (rank >= 2) {
+        t.rowStride[rank - 2] = 1;
+        for (int64_t j = rank - 3; j >= 0; --j) {
+            if (!Mul(t.rowStride[j + 1], t.dims[j + 1], t.rowStride[j])) {
+                err = "row stride overflow";
+                return false;
+            }
+        }
+    }
+    t.innerLen = t.dims[rank - 1];
+    t.innerStride = t.inStride[rank - 1];
+
+    if (!InferOutShape(inShape, perm, shape, transposeFirst, p.outShape, err)) {
+        return false;
+    }
+    int64_t nOut = 0;
+    if (!Prod(p.outShape, nOut) || nOut != total) {
+        err = "inferred output shape element count mismatch";
+        return false;
+    }
+
+    if (t.innerLen <= 0 || total == 0) {
+        
+
+        t.outerNum = 0;
+        t.srcSpan = 0;
+        t.mode = 1;
+        t.ubFactor = 0;
+        t.tileElems = 0;
+        p.blockDimByRow = 1;
+        p.blockDimByTile = 1;
+        return true;
+    }
+    t.outerNum = total / t.innerLen;
+
+    bool identity = (t.innerStride == 1);
+    if (identity) {
+        for (int64_t j = 0; j < rank - 1; ++j) {
+            int64_t expect = 0;
+            if (!Mul(t.rowStride[j], t.innerLen, expect) || t.inStride[j] != expect) {
+                identity = false;
+                break;
+            }
+        }
+    }
+    t.mode = identity ? 2 : (t.innerStride == 1 ? 1 : 0);
+
+    int64_t span = 0;
+    if (!Mul(t.innerLen - 1, t.innerStride, span) || span == std::numeric_limits<int64_t>::max() - 1) {
+        err = "source span overflow";
+        return false;
+    }
+    t.srcSpan = span + 1;
+
+    
+
+    
+
+    int64_t usable = ubSize - kUbReserve;
+    if (usable < kDmaAlign) {
+        err = "UB too small";
+        return false;
+    }
+    usable = usable / kDmaAlign * kDmaAlign;
+    const int64_t maxElems = usable / elemSize;
+    if (maxElems < 1) {
+        err = "UB too small for one element";
+        return false;
+    }
+    if (t.mode != 0) {
+        t.ubFactor = std::min(maxElems, t.innerLen);
+    } else {
+        const int64_t hi = std::min(maxElems, t.innerLen);
+        int64_t k = (maxElems + t.innerStride - 1) / (t.innerStride + 1);
+        k = std::max<int64_t>(1, std::min(k, hi));
+        auto need = [&](int64_t n) -> int64_t {
+            int64_t s = 0;
+            if (!Mul(n - 1, t.innerStride, s)) return std::numeric_limits<int64_t>::max();
+            if (s > std::numeric_limits<int64_t>::max() - n - 1) return std::numeric_limits<int64_t>::max();
+            return s + 1 + n;
+        };
+        while (k > 1 && need(k) > maxElems) --k;
+        t.ubFactor = need(k) <= maxElems ? k : 0;  
+
+    }
+
+    
+
+    int64_t targetTiles = 0;
+    if (!Mul(coreNum, 4, targetTiles) || targetTiles < 1) targetTiles = 1;
+    int64_t tile = (total + targetTiles - 1) / targetTiles;
+    if (tile < 1) tile = 1;
+    t.tileElems = tile;
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    
+
+    t.tileRows = 0;
+    t.tileCols = 0;
+    if (t.mode == 0 && t.tileElems > 0 && t.outerNum >= 2) {
+        const auto round32 = [](int64_t x) -> int64_t {
+            int64_t r = (x + 31) / 32 * 32;
+            return r < 32 ? 32 : r;
+        };
+        auto fits = [&](int64_t r, int64_t c) -> bool {
+            int64_t pitch = round32(c * elemSize);
+            int64_t sc = round32(r * elemSize);
+            return 2 * (r * pitch + sc) <= usable;
+        };
+        int64_t te = t.tileElems;  
+
+        int64_t tr = static_cast<int64_t>(std::sqrt(static_cast<double>(te)));
+        int64_t tk = te / tr;
+        if (tr < 1) tr = 1;
+        if (tk < 1) tk = 1;
+        tr = std::min(tr, t.outerNum);
+        tk = std::min(tk, t.innerLen);
+        
+
+        while (tr > 1 && !fits(tr, tk)) {
+            --tr;
+            tk = std::max<int64_t>(1, te / tr);
+            tk = std::min(tk, t.innerLen);
+        }
+        if (!fits(tr, tk)) {
+            tr = 0; tk = 0;   
+
+        }
+        t.tileRows = tr;
+        t.tileCols = tk;
+    }
+
+    int64_t tiles = (total + tile - 1) / tile;
+    p.blockDimByTile = std::max<int64_t>(1, std::min(coreNum, tiles));
+    p.blockDimByRow = std::max<int64_t>(1, std::min(coreNum, t.outerNum));
+    return true;
+}
+
+}
+
+
+static int64_t TypeBytes(ge::DataType t)
+{
+    switch (t) {
+        case ge::DT_INT8: case ge::DT_UINT8: return 1;
+        case ge::DT_FLOAT16: case ge::DT_BF16:
+        case ge::DT_INT16: case ge::DT_UINT16: return 2;
+        case ge::DT_FLOAT: case ge::DT_INT32: case ge::DT_UINT32: return 4;
+        case ge::DT_INT64: case ge::DT_UINT64: return 8;
+        default: return 0;
+    }
+}
+
+static bool ReadListInt(const gert::RuntimeAttrs* attrs, size_t index, std::vector<int64_t>& out)
+{
+    if (attrs == nullptr) {
+        return false;
+    }
+    const gert::ContinuousVector* vec = attrs->GetAttrPointer<gert::ContinuousVector>(index);
+    if (vec == nullptr || vec->GetData() == nullptr) {
+        return false;
+    }
+    const size_t n = vec->GetSize();
+    if (n == 0 || n > static_cast<size_t>(CTD_MAX_RANK)) {
+        return false;
+    }
+    const int64_t* data = static_cast<const int64_t*>(vec->GetData());
+    out.assign(data, data + n);
+    return true;
+}
+
+static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* context)
+{
+    if (context == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    const gert::RuntimeAttrs* attrs = context->GetAttrs();
+    auto inputDesc = context->GetInputDesc(0);
+    auto inputShape = context->GetInputShape(0);
+    auto outputDesc = context->GetOutputShape(0);
+    if (attrs == nullptr || inputDesc == nullptr || inputShape == nullptr || outputDesc == nullptr) {
+        OP_LOGE(context, "missing attrs or shape desc");
+        return ge::GRAPH_FAILED;
+    }
+    const int64_t elemSize = TypeBytes(inputDesc->GetDataType());
+    if (elemSize == 0) {
+        OP_LOGE(context, "unsupported input dtype");
+        return ge::GRAPH_FAILED;
+    }
+    std::vector<int64_t> perm;
+    std::vector<int64_t> shape;
+    if (!ReadListInt(attrs, 0, perm) || !ReadListInt(attrs, 1, shape)) {
+        OP_LOGE(context, "cannot read perm shape attributes");
+        return ge::GRAPH_FAILED;
+    }
+    const bool* transposeFirst = attrs->GetAttrPointer<bool>(2);
+    if (transposeFirst == nullptr) {
+        OP_LOGE(context, "cannot read transpose_first attribute");
+        return ge::GRAPH_FAILED;
+    }
+
+    const gert::Shape& inShape = inputShape->GetStorageShape();
+    std::vector<int64_t> xShape;
+    for (size_t i = 0; i < inShape.GetDimNum(); ++i) {
+        xShape.push_back(inShape.GetDim(i));
+    }
+    if (xShape.empty()) {
+        xShape.push_back(1);
+    }
+
+    
+
+    const gert::Shape& yShape = outputDesc->GetStorageShape();
+    std::vector<int64_t> runtimeOutShape;
+    for (size_t i = 0; i < yShape.GetDimNum(); ++i) {
+        runtimeOutShape.push_back(yShape.GetDim(i));
+    }
+
+    platform_ascendc::PlatformAscendC platform(context->GetPlatformInfo());
+    uint64_t ubSize = 0;
+    platform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    const int64_t coreNum = static_cast<int64_t>(platform.GetCoreNumAiv());
+    if (ubSize == 0 || coreNum <= 0) {
+        OP_LOGE(context, "invalid platform info");
+        return ge::GRAPH_FAILED;
+    }
+
+    ctd_plan::Plan plan;
+    std::string err;
+    if (!ctd_plan::Build(xShape, perm, shape, *transposeFirst, elemSize,
+                                 static_cast<int64_t>(ubSize) / 2, coreNum, plan, err)) {
+        OP_LOGE(context, "plan failed: %s", err.c_str());
+        return ge::GRAPH_FAILED;
+    }
+    if (runtimeOutShape != plan.outShape) {
+        OP_LOGE(context, "runtime output shape differs from inferred shape");
+        return ge::GRAPH_FAILED;
+    }
+
+    
+
+    
+
+    
+
+    int64_t tunedBlockDim = plan.blockDimByTile;
+    {
+        const int64_t align = 32 / elemSize;
+        int64_t tile = plan.td.tileElems > 0 ? plan.td.tileElems : align;
+        tile = ((tile + align - 1) / align) * align;
+        if (tile < align) {
+            tile = align;
+        }
+        plan.td.tileElems = tile;
+        const int64_t tiles = plan.td.totalNum > 0
+            ? (plan.td.totalNum + tile - 1) / tile : 1;
+        tunedBlockDim = std::max<int64_t>(1, std::min(coreNum, tiles));
+        if (plan.td.totalNum > 0 && plan.td.totalNum * elemSize < 4096) {
+            tunedBlockDim = 1;
+        }
+    }
+
+    auto raw = context->GetRawTilingData();
+    if (raw == nullptr || raw->GetCapacity() < sizeof(plan.td)) {
+        OP_LOGE(context, "tiling buffer too small");
+        return ge::GRAPH_FAILED;
+    }
+    std::memcpy(raw->GetData(), &plan.td, sizeof(plan.td));
+    raw->SetDataSize(sizeof(plan.td));
+
+    auto ws = context->GetWorkspaceSizes(1);
+    if (ws == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    ws[0] = 0;
+
+#if CTD_USE_TILE_SPLIT
+    context->SetBlockDim(static_cast<uint32_t>(tunedBlockDim));
+#else
+    context->SetBlockDim(static_cast<uint32_t>(plan.blockDimByRow));
+#endif
+
+    
+
+    const uint64_t tilingKey = (plan.td.mode == 0)
+        ? GET_TPL_TILING_KEY(CONFUSIONTRANSPOSED_TPL_SCH_MODE_0)
+        : GET_TPL_TILING_KEY(CONFUSIONTRANSPOSED_TPL_SCH_MODE_1);
+    context->SetTilingKey(tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForConfusionTransposeD([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct ConfusionTransposeDCompileInfo {};
+
+IMPL_OP_OPTILING(ConfusionTransposeD).Tiling(ConfusionTransposeDTilingFunc)
+    .TilingParse<ConfusionTransposeDCompileInfo>(TilingParseForConfusionTransposeD);
+
+} 
+

@@ -1,0 +1,50 @@
+/*!
+ * \file quant_update_scatter_tiling_data.h
+ * \brief tiling data struct
+ *
+ * 字段顺序冻结约定：kernel 与 host 共用本头文件，两边必须同版本。
+ *
+ * 【E15 2026-11-12】结构体从 16×int64=128B 压到 11×int32+flags=48B。
+ * 目的：GET_TILING_DATA 的 GM->UB->stack 两段拷贝按字节数计费（实测 128B 版
+ * 固定花 0.34µs），压到 48B 可省掉其中约 0.14µs；对可见五点（本体只有 0.6µs）
+ * 是纯利润。totalNum / ubFactor / flatAx0 三个字段 kernel 全文从未使用，直接删除；
+ * reciprocal / vecOk / hasZp / idxIs64 四个 0/1 标志合并进 flags 位域。
+ *
+ * 语义模型（与 samples/reference.py 完全一致）：
+ *   var     : [v0, v1, ..., v_{n-1}]  int8
+ *   updates : 与 var 同维；dim0 = P = indices 长度，axis 维 = K，其余维与 var 相同
+ *   写出    : var_out[p, ..., idx_p + k, ...] = q[p, ..., k, ...]，未写到的元素保留 var 原值
+ *   q       = rint(updates / scale + zero_point) 再夹到 [-128, 127]
+ *
+ * 把 var 的扁平下标按「平面(plane) - 行(row) - 列(col)」重排：
+ *   plane = dims[0..axis-1] 的扁平下标（含 dim0 的 p）
+ *   row   = 第 axis 维下标
+ *   col   = dims[axis+1..n-1] 的扁平下标
+ *   flat  = ((plane * axisLen) + row) * rowWidth + col
+ * 于是散写块就是「每个 plane 上从 idx_p 起的 K 行、每行 rowWidth 个连续元素」，
+ * 且每个输出元素最多被写一次（不同 p 落在不同 plane），天然可并行、无竞争。
+ */
+
+#ifndef _QUANTUPDATESCATTER_TILING_DATA_H_
+#define _QUANTUPDATESCATTER_TILING_DATA_H_
+
+struct QuantUpdateScatterTilingData {
+    int32_t blockFactor = 1;  // 每核负责的输出行数
+    int32_t rowNum = 0;       // 输出总行数 = prod(var) / rowWidth（唯一的「别干活」开关：0=空转）
+    int32_t rowWidth = 1;     // 列宽 L = prod(var[axis+1..n-1])，也是 updates 的行宽
+    int32_t axisLen = 1;      // axis 维长度 = var[axis]
+    int32_t blockK = 0;       // 散写块行数 K = updates[axis]
+    int32_t planeRest = 1;    // R = prod(var[1..axis-1])，plane 的下标余量
+    int32_t idxNum = 0;       // P = min(indices 元素数, updates dim0)
+    int32_t quantLen = 1;     // S = updates[quant_axis]（量化参数长度）
+    int32_t quantStride = 1;  // prod(updates[quant_axis+1..n-1])，量化参数跨步
+    int32_t colChunk = 32;    // 向量路径单次列块元素数（32B 对齐）
+    // bit0 reciprocal：1 => q = rint(u * scale + zp)；0 => rint(u / scale + zp)
+    // bit1 vecOk     ：1 => 走向量路径（要求 L%32==0 且 quant_axis 为最后一维）
+    // bit2 hasZp     ：1 => quant_zero_points 存在
+    // bit3 idxIs64   ：1 => indices 为 int64（只取低 32 位按 int32 读）
+    int32_t flags = 2;
+    int32_t reserved = 0;     // 保持 48B 对齐，恒为 0
+};
+
+#endif

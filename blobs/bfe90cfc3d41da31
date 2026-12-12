@@ -1,0 +1,68 @@
+/*!
+ * \file concat_d.cpp
+ * \brief ConcatD 算子 kernel 入口
+ */
+
+#include "concat_d.h"
+
+enum class ConcatDTilingKey : uint32_t
+{
+    TILING_KEY_CONCATD_MODE_0 = 0,
+    TILING_KEY_CONCATD_MODE_1 = 1,
+};
+
+template <uint32_t schMode>
+__global__ __aicore__ void concat_d(GM_ADDR input_values, GM_ADDR output_data, GM_ADDR workspace, GM_ADDR tiling)
+{
+    // 字节域实现：全部 dtype 共用一条通路，tilingKey 仅保留两档以兼容模板参数声明
+    static_assert(schMode <= static_cast<uint32_t>(ConcatDTilingKey::TILING_KEY_CONCATD_MODE_1),
+                  "ConcatD only supports schMode 0/1");
+    (void)workspace;
+
+    // 入口并发预取：极简路径需要的全部 tiling 标量一次性发出（地址全已知），
+    // 把「path → tiling 行 → 描述符行 → 数据行」的串行冷 HBM 依赖链压成 1 次往返。
+    NsConcatD::CdFastCtx ctx;
+    NsConcatD::FastPrefetchAll(tiling, input_values, ctx);
+    const int64_t path = ctx.t.path;
+    if (path == NsConcatD::CONCATD_PATH_SCALAR) {
+        NsConcatD::FastScalarPath(input_values, output_data, ctx);
+        return;
+    }
+    if (path == NsConcatD::CONCATD_PATH_DMA_FAST) {
+        NsConcatD::FastDmaPath(input_values, output_data, tiling, ctx);
+        return;
+    }
+    if (path == NsConcatD::CONCATD_PATH_FAST_N) {
+        NsConcatD::FastDmaPathN(input_values, output_data, tiling, ctx);
+        return;
+    }
+    if (path == NsConcatD::CONCATD_PATH_ROW_STRIPE) {
+        NsConcatD::FastRowStripe(input_values, output_data, tiling, ctx);
+        return;
+    }
+    if (path == NsConcatD::CONCATD_PATH_ROW_SCALAR) {
+        NsConcatD::FastRowScalarPath(input_values, output_data, tiling, ctx);
+        return;
+    }
+    if (path == NsConcatD::CONCATD_PATH_ROW_STRIPE_BIG) {
+        NsConcatD::FastRowStripeBig(input_values, output_data, tiling, ctx);
+        return;
+    }
+    if (path == NsConcatD::CONCATD_PATH_DIAG_IDLE) {
+        return;
+    }
+    if (path == NsConcatD::CONCATD_PATH_DIAG_TILING) {
+        NsConcatD::FastProbeTiling(output_data, tiling);
+        return;
+    }
+    if (path == NsConcatD::CONCATD_PATH_DIAG_INITBUF) {
+        NsConcatD::FastInitBufOnly(output_data, tiling);
+        return;
+    }
+
+    REGISTER_TILING_DEFAULT(ConcatDTilingData);
+    GET_TILING_DATA_WITH_STRUCT(ConcatDTilingData, tilingData, tiling);
+    NsConcatD::ConcatD op;
+    op.Init(input_values, output_data, &tilingData);
+    op.Process();
+}

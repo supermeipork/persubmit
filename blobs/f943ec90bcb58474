@@ -1,0 +1,49 @@
+/*!
+ * \file multilabel_margin_loss.cpp
+ * \brief MultilabelMarginLoss 算子 kernel 入口
+ *
+ * 双模板维度：<schMode(dtype), schFast(计算路径)>，共 3x3=9 个独立二进制。
+ * 每个二进制经 if constexpr 只保留自己的 dtype 与路径代码，
+ * 未引用的路径成员函数不会被实例化 -> 更小的 icache 足迹、零运行期路径分支。
+ */
+
+#include "multilabel_margin_loss.h"
+
+using namespace AscendC;
+
+template <uint32_t schFast, typename T>
+__aicore__ inline void RunMultilabelMarginLoss(NsMultilabelMarginLoss::MultilabelMarginLoss<T>& op,
+                                               GM_ADDR x, GM_ADDR target, GM_ADDR y, GM_ADDR is_target,
+                                               GM_ADDR workspace,
+                                               const MultilabelMarginLossTilingData& tilingData)
+{
+    op.Init(x, target, y, is_target, workspace, &tilingData);
+    if constexpr (schFast == MULTILABELMARGINLOSS_TPL_SCH_FAST_1) {
+        op.ProcessFast();
+    } else if constexpr (schFast == MULTILABELMARGINLOSS_TPL_SCH_FAST_2) {
+        op.ProcessTinyEntry();
+    } else {
+        op.ProcessLegacy();
+    }
+}
+
+template <uint32_t schMode, uint32_t schFast>
+__global__ __aicore__ void multilabel_margin_loss(GM_ADDR x, GM_ADDR target, GM_ADDR y, GM_ADDR is_target,
+                                                  GM_ADDR workspace, GM_ADDR tiling)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    REGISTER_TILING_DEFAULT(MultilabelMarginLossTilingData);
+    GET_TILING_DATA_WITH_STRUCT(MultilabelMarginLossTilingData, tilingData, tiling);
+    if constexpr (schMode == MULTILABELMARGINLOSS_TPL_SCH_MODE_0) {
+        NsMultilabelMarginLoss::MultilabelMarginLoss<half> op;
+        RunMultilabelMarginLoss<schFast>(op, x, target, y, is_target, workspace, tilingData);
+    }
+    if constexpr (schMode == MULTILABELMARGINLOSS_TPL_SCH_MODE_1) {
+        NsMultilabelMarginLoss::MultilabelMarginLoss<float> op;
+        RunMultilabelMarginLoss<schFast>(op, x, target, y, is_target, workspace, tilingData);
+    }
+    if constexpr (schMode == MULTILABELMARGINLOSS_TPL_SCH_MODE_2) {
+        NsMultilabelMarginLoss::MultilabelMarginLoss<bfloat16_t> op;
+        RunMultilabelMarginLoss<schFast>(op, x, target, y, is_target, workspace, tilingData);
+    }
+}

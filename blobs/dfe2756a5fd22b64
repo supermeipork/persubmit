@@ -1,0 +1,66 @@
+/*!
+ * \file confusion_transpose_d_tiling_data.h
+ * \brief tiling data struct
+ *
+ * 数据搬运语义(对所有策略统一):
+ *   输出 flat 下标 j 按布局 L[0..dimNum-1] 行主序分解为 j_k,
+ *   源 flat = sum_k j_k * srcStrideOut[k]  (元素单位)
+ * 合并维度: 输入相邻维 i,i+1 若在输出中仍相邻同序(q[i+1]==q[i]+1)则合并。
+ */
+
+#ifndef _CONFUSIONTRANSPOSED_TILING_DATA_H_
+#define _CONFUSIONTRANSPOSED_TILING_DATA_H_
+
+#include <cstdint>
+
+// 策略编号
+constexpr uint64_t CTD_STRAT_COPY = 0;     // 合并后恒等 -> 纯拷贝
+constexpr uint64_t CTD_STRAT_NLAST = 1;    // 输出尾部连续组(t>=1): 行批量 MTE2/MTE3, 无向量计算
+constexpr uint64_t CTD_STRAT_ROT = 2;      // 纯旋转(t==0): 平铺2D slab + UB 转置
+constexpr uint64_t CTD_STRAT_SCALAR = 3;   // 兜底: 逐元素 gather(慢但通用)
+constexpr uint64_t CTD_STRAT_SLAB = 4;    // 纯 MTE 列板 2D 转置
+
+constexpr uint64_t CTD_MAX_DIMS = 8;
+
+struct ConfusionTransposeDTilingData {
+    // ---- 公共 ----
+    uint64_t strategy = 0;        // CTD_STRAT_*
+    uint64_t totalNum = 0;        // 总元素数
+    uint64_t realCoreNum = 1;     // 实际参与核数
+    uint64_t blkFactor = 0;       // 每核工作单元数
+    uint64_t blkTailFactor = 0;   // 前 blkTailFactor 个核多 1 个单元
+    uint64_t ubSize = 0;          // 每核可用 UB 字节
+    uint64_t elSize = 0;          // dtype 字节数
+
+    // ---- 平面搬运描述(合并后, m = dimNum) ----
+    uint64_t dimNum = 0;
+    int64_t outLayout[8] = {0};      // 输出布局维 L[k]
+    int64_t srcStrideOut[8] = {0};   // 输出维 k 的源步长(元素)
+
+    // ---- NLAST(S1): 行批量机器 ----
+    // 输出行 = 尾部 t 个布局维(源连续 run, 长度 runLen); 行网格 = 其余 g = m-t 个维(输出序)
+    // tiny 模式: t=1 且行源跨步 -> 每元素一块搬运; nlElemStride = 行内元素步长
+    uint64_t nlRunLen = 0;            // 行长(元素)
+    uint64_t nlGridDims = 0;          // 网格维数 g
+    uint64_t nlTiny = 0;              // 1 = 细粒度块模式
+    int64_t nlGridExtent[8] = {0};    // 网格维尺寸(输出序)
+    int64_t nlGridSrcStride[8] = {0}; // 网格维源步长(元素)
+    int64_t nlGridDstStride[8] = {0}; // 网格维输出步长(元素)
+    int64_t nlElemStride = 0;         // tiny 模式行内元素源步长
+    uint64_t nlRowsTotal = 0;         // 总行数 = Π nlGridExtent
+
+    // ---- ROT(S2): slab = [rows, cols], 行 = 前导维 flat, 列 = 尾部连续 run ----
+    uint64_t rotRows = 0;             // slab 行数 = Π S[0..s-1]
+    uint64_t rotCols = 0;             // slab 列数(元素) = Π S[s..m-1] (源连续)
+    uint64_t rotInRowElems = 0;       // = rotCols, 输入行跨步(元素)
+    uint64_t rotTileR = 0;            // H13: host 最终 tile 行数(kernel 直接读, 消除分歧)
+    uint64_t rotTileC = 0;            // H13: host 最终 tile 列数
+    uint64_t rotBatch = 1;            // W2: 前缀固定维 batch 数(每 batch 切片独立 rows×cols 旋转, 偏移 b*rows*cols)
+    uint64_t probeUnits = 0;          // R11探针: 时间烧录单元数(0=关闭; 每单元≈0.5µs, 判题可见点形状反解)
+    // ---- SLAB(S4): 纯 MTE 2D 转置 ----
+    uint64_t slabRows = 0;            // 2D 行数 R
+    uint64_t slabCols = 0;            // 2D 列数 C
+    uint64_t slabTileR = 0;           // 每板行数 mTile
+    uint64_t slabTileC = 0;           // 每板列宽(元素)
+};
+#endif

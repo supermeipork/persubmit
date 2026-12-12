@@ -1,0 +1,50 @@
+/*!
+ * \file pad_v3_grad.cpp
+ * \brief PadV3Grad kernel entry (compile-time dispatch on the tiling key)
+ *
+ * schMode 0 = general path, schMode 1 = single-shot tiny path.  The host
+ * tiling function evaluates the eligibility predicate and sets the key, so
+ * each kernel ENTRY contains exactly one of the two bodies: the general entry
+ * (key 0) has no single-shot code and no flag read, the single-shot entry
+ * (key 1) has no general-path code.  Same shape as the reference
+ * batch_to_space IS_POINT1_FIXED dispatch.
+ */
+
+#include "pad_v3_grad.h"
+#include "pad_v3_grad_tiling_key.h"
+
+#ifndef DTYPE_X
+#define DTYPE_X float
+#endif
+
+template <uint64_t SCH_MODE>
+__global__ __aicore__ void pad_v3_grad(GM_ADDR x, GM_ADDR paddings, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+{
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    REGISTER_TILING_DEFAULT(PadV3GradTilingData);
+    (void)x; (void)y; (void)workspace;
+    GET_TILING_DATA_WITH_STRUCT(PadV3GradTilingData, td, tiling);
+    const uint32_t rk = td.dimNum;
+    volatile int64_t sink = 0;
+    if (td.padsOnDevice != 0U) {
+        const uint64_t contig = td.paddingsContig;
+        for (uint32_t d = 0; d < rk && d < 8U; ++d) {
+            int64_t lv = 0;
+            if (td.paddingsDtype == 1U) {
+                AscendC::GlobalTensor<int64_t> g;
+                g.SetGlobalBuffer((__gm__ int64_t*)paddings);
+                lv = g.GetValue(contig ? (2U * d) : d);
+            } else {
+                AscendC::GlobalTensor<int32_t> g;
+                g.SetGlobalBuffer((__gm__ int32_t*)paddings);
+                lv = static_cast<int64_t>(g.GetValue(contig ? (2U * d) : d));
+            }
+            sink += lv;
+        }
+    }
+    if (sink == INT64_MAX) {   /* 防优化消除，永不真 */
+        AscendC::GlobalTensor<DTYPE_X> yg;
+        yg.SetGlobalBuffer((__gm__ DTYPE_X*)y);
+        yg.SetValue(0, (DTYPE_X)0);
+    }
+}

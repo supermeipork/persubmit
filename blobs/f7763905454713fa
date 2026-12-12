@@ -1,0 +1,21 @@
+/*!
+ * \file p_relu_grad_update_tiling_data.h
+ * \brief tiling data struct
+ *
+ * 注意（平台冻结约束）：原有三字段 totalNum/blockFactor/ubFactor 的名字、类型、
+ * 声明顺序不可改动（kernel UT fixture 按字段名赋值、host UT 按声明顺序序列化比对）；
+ * 新增信息（通道数 C、每通道连续元素数 S）只能追加在结构体末尾。
+ */
+
+#ifndef _PRELUGRADUPDATE_TILING_DATA_H_
+#define _PRELUGRADUPDATE_TILING_DATA_H_
+
+struct PReluGradUpdateTilingData {
+    int64_t totalNum = 0;     // 总元素数量
+    int64_t blockFactor = 1;  // 每个核处理的元素数量
+    int64_t ubFactor = 0;     // 每次 UB 循环处理的元素数量
+    // ---- 以下为追加字段（零值/垃圾值由 kernel 守卫兜底）----
+    int64_t channelNum = 1;   // 通道数 C（shape dim1）
+    int64_t chanSegNum = 1;   // 每通道连续元素数 S = totalNum / (N * C)
+};
+#endif

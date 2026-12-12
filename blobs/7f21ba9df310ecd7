@@ -1,0 +1,740 @@
+/*!
+ * \file ctc_loss_v2.h
+ * \brief CtcLossV2 算子 kernel 类定义
+ *
+ * 朴素初稿（只求正确，不做任何性能优化）：
+ *   - 并行粒度 = 样本 n（核 c 处理 n = c, c + blockDim, ...），样本之间互不依赖；
+ *   - 递推两行（dst / src）驻留 UB（每核 2 * align8(U) * 4B，各占一个 TBuf），每个时间步按“状态块”计算，
+ *     整行从行缓冲起点一次 DMA 写出 log_alpha；loss 同样经 UB 缓冲用 DMA 写出；不使用 workspace；
+ *   - 逐状态标量处理，exp / ln 对一个状态块批量调用向量接口；
+ *   - 同步规则：凡消费 UB 的搬运 / 向量操作，前后都 PipeBarrier<PIPE_ALL>()。
+ * 语义逐条对应 samples/reference.py。
+ */
+
+#ifndef CTCLOSSV2_H
+#define CTCLOSSV2_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "ctc_loss_v2_tiling_data.h"
+#include "ctc_loss_v2_tiling_key.h"
+
+namespace NsCtcLossV2 {
+
+using namespace AscendC;
+
+constexpr int32_t CTC_ZERO_BUF_FLOATS = 2048;    // 清零缓冲：2048 float = 8KB
+constexpr int32_t CTC_WORK_SLOTS_PER_STATE = 7;  // 状态块临时区中每个状态槽占用的 float 数（见 InitUbBuffers）
+
+// 逐状态标志：低 2 位为结果类型，bit2/3/4 记录 l1/l2/l3 是否为 -inf
+constexpr int32_t CTC_FLAG_LOGADD = 0;   // 普通三路 logadd（走 exp / ln）
+constexpr int32_t CTC_FLAG_NAN = 1;      // 结果为 nan，最终值存于 lamaxBuf
+constexpr int32_t CTC_FLAG_NEG_INF = 2;  // 窗口外，结果 -inf
+constexpr int32_t CTC_FLAG_DIRECT = 3;   // 结果直接存于 lamaxBuf
+
+__aicore__ inline float CtcPosInf()
+{
+    return __builtin_huge_valf();
+}
+__aicore__ inline float CtcNegInf()
+{
+    return -__builtin_huge_valf();
+}
+__aicore__ inline float CtcNan()
+{
+    return __builtin_nanf("");
+}
+
+template <typename T>
+class CtcLossV2 {
+public:
+    __aicore__ inline CtcLossV2(){};
+
+    __aicore__ inline void Init(GM_ADDR log_probs, GM_ADDR targets, GM_ADDR input_lengths, GM_ADDR target_lengths, GM_ADDR neg_log_likelihood, GM_ADDR log_alpha, const CtcLossV2TilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline void Sync();
+    __aicore__ inline void InitUbBuffers(int64_t up, int64_t sPad8);
+    __aicore__ inline int64_t ReadLen(const GlobalTensor<int32_t>& gm32, const GlobalTensor<int64_t>& gm64, int64_t idx,
+                                      bool isInt64);
+    __aicore__ inline int32_t GetTarget(int64_t idx);
+    __aicore__ inline float ReadLogProb(int64_t n, int64_t t, int64_t c);
+    __aicore__ inline void FillZero(int64_t lo, int64_t hi);
+    __aicore__ inline void WriteLoss(int64_t n, float value);
+    __aicore__ inline void WriteRowBlock(int64_t rowStart, int64_t s0, int64_t s1, const LocalTensor<float>& data,
+                                         int64_t hiLimit, int64_t u, int64_t totalOut);
+    __aicore__ inline void LoadPrevBlock(const LocalTensor<float>& dstRow, int64_t k, int64_t s0);
+    __aicore__ inline float PrevValue(int32_t j);
+    __aicore__ inline int64_t CoverEnd(int64_t m, int64_t u, int64_t up, int64_t totalRef);
+    __aicore__ inline float LossFrom(float a, float b);
+    __aicore__ inline void Forward(int64_t n, int64_t ti, int64_t si, int64_t base, int64_t u, int64_t up, int64_t hiLimit,
+                                   int64_t totalOut, bool writeRows);
+    __aicore__ inline void ProcessSample(int64_t n, int64_t u, int64_t up, int64_t totalRef, int64_t totalOut);
+
+private:
+    TPipe pipe;
+    TBuf<QuePosition::VECCALC> zeroBuf_;
+    TBuf<QuePosition::VECCALC> tgtBuf_;
+    TBuf<QuePosition::VECCALC> incBuf_;
+    TBuf<QuePosition::VECCALC> workBuf_;
+    TBuf<QuePosition::VECCALC> dstRowBuf_;
+    TBuf<QuePosition::VECCALC> srcRowBuf_;
+    TBuf<QuePosition::VECCALC> nllBuf_;
+
+    LocalTensor<float> zero_;
+    LocalTensor<int64_t> tgt_;
+    LocalTensor<int32_t> tgt32_;
+    LocalTensor<int32_t> sInc_;
+    LocalTensor<int32_t> eInc_;
+    LocalTensor<float> dstRow_;        // 递推的上一行（驻留 UB，长度 up）
+    LocalTensor<float> srcRow_;        // 递推的当前行（驻留 UB，长度 up）
+    LocalTensor<float> nll_;           // loss 写出缓冲（32B 对齐，仅用第 1 个 float）
+    LocalTensor<float> rowPrevData_;   // 指向 dstRow[s0] 的视图：上一行的一个状态块（仅标量读取）
+    LocalTensor<float> rowPrevPred_;   // dst[s0-2] / dst[s0-1]（k == 0 时为 -inf），仅标量访问
+    LocalTensor<float> rowCur_;        // 指向 srcRow[s0] 的视图：当前行的一个状态块
+    LocalTensor<float> expBuf_;    // 3 段：l1-lamax / l2-lamax / l3-lamax
+    LocalTensor<float> lnBuf_;     // exp 之和，ln 的输入
+    LocalTensor<float> lamaxBuf_;  // lamax（或非 logadd 路径的最终值）
+    LocalTensor<float> clpBuf_;    // 当前状态的 log_prob
+    LocalTensor<int32_t> flagBuf_; // 逐状态标志
+
+    GlobalTensor<T> logProbsGm_;
+    GlobalTensor<int32_t> targetsGm32_;
+    GlobalTensor<int64_t> targetsGm64_;
+    GlobalTensor<int32_t> inLenGm32_;
+    GlobalTensor<int64_t> inLenGm64_;
+    GlobalTensor<int32_t> tgtLenGm32_;
+    GlobalTensor<int64_t> tgtLenGm64_;
+    GlobalTensor<float> nllGm_;
+    GlobalTensor<float> alphaGm_;
+
+    int64_t nDim_ = 0;
+    int64_t tDim_ = 0;
+    int64_t cDim_ = 0;
+    int64_t sDim_ = 0;
+    int64_t uPadMax_ = 0;
+    int64_t tileU_ = 0;
+    int64_t blank_ = 0;
+    bool zeroInfinity_ = false;
+    int64_t dtypeFlags_ = 0;
+};
+
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::Init(GM_ADDR log_probs, GM_ADDR targets, GM_ADDR input_lengths, GM_ADDR target_lengths, GM_ADDR neg_log_likelihood, GM_ADDR log_alpha, const CtcLossV2TilingData* tilingData)
+{
+    nDim_ = tilingData->batchN;
+    tDim_ = tilingData->timeT;
+    cDim_ = tilingData->classC;
+    sDim_ = tilingData->targetS;
+    uPadMax_ = tilingData->uPadMax;
+    tileU_ = tilingData->ubFactor;
+    blank_ = tilingData->blank;
+    zeroInfinity_ = (tilingData->zeroInfinity != 0);
+    dtypeFlags_ = tilingData->dtypeFlags;
+
+    logProbsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(log_probs));
+    targetsGm32_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(targets));
+    targetsGm64_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(targets));
+    inLenGm32_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(input_lengths));
+    inLenGm64_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(input_lengths));
+    tgtLenGm32_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(target_lengths));
+    tgtLenGm64_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(target_lengths));
+    nllGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(neg_log_likelihood));
+    alphaGm_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(log_alpha));
+}
+
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::Sync()
+{
+    PipeBarrier<PIPE_ALL>();
+}
+
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::InitUbBuffers(int64_t up, int64_t sPad8)
+{
+    // 布局（与 op_host tiling 的 UB 预算公式一致）：
+    //   zero : 8KB
+    //   tgt  : align8(S) * 8B
+    //   inc  : 2 * up * 4B（s_inc / e_inc）
+    //   rows : 2 * up * 4B（递推的 dst 行 / src 行，各占一个 TBuf）
+    //   work : (7 * tileU + 8) * 4B
+    //   nll  : 32B（loss 写出缓冲）
+    pipe.InitBuffer(zeroBuf_, static_cast<uint32_t>(CTC_ZERO_BUF_FLOATS * sizeof(float)));
+    pipe.InitBuffer(tgtBuf_, static_cast<uint32_t>(sPad8 * sizeof(int64_t)));
+    pipe.InitBuffer(incBuf_, static_cast<uint32_t>(2 * up * sizeof(int32_t)));
+    pipe.InitBuffer(dstRowBuf_, static_cast<uint32_t>(up * sizeof(float)));
+    pipe.InitBuffer(srcRowBuf_, static_cast<uint32_t>(up * sizeof(float)));
+    pipe.InitBuffer(workBuf_, static_cast<uint32_t>((CTC_WORK_SLOTS_PER_STATE * tileU_ + 8) * sizeof(float)));
+    pipe.InitBuffer(nllBuf_, static_cast<uint32_t>(32));
+
+    zero_ = zeroBuf_.Get<float>();
+    tgt_ = tgtBuf_.Get<int64_t>();
+    tgt32_ = tgt_.ReinterpretCast<int32_t>();
+    sInc_ = incBuf_.Get<int32_t>()[0];
+    eInc_ = incBuf_.Get<int32_t>()[static_cast<uint32_t>(up)];
+    dstRow_ = dstRowBuf_.Get<float>();
+    srcRow_ = srcRowBuf_.Get<float>();
+    nll_ = nllBuf_.Get<float>();
+
+    const LocalTensor<float> work = workBuf_.Get<float>();
+    rowPrevPred_ = work[0];                                // 2 个 float，预留 8 个 float
+    const LocalTensor<float> rest = work[static_cast<uint32_t>(8)];
+    expBuf_ = rest[0];                                     // 3 * tileU
+    lnBuf_ = rest[static_cast<uint32_t>(3 * tileU_)];      // tileU
+    lamaxBuf_ = rest[static_cast<uint32_t>(4 * tileU_)];   // tileU
+    clpBuf_ = rest[static_cast<uint32_t>(5 * tileU_)];     // tileU
+    flagBuf_ = rest[static_cast<uint32_t>(6 * tileU_)].ReinterpretCast<int32_t>();  // tileU
+}
+
+// 读 input_lengths / target_lengths 的第 idx 个元素（按 dtype 选择 int32 或 int64 视图）
+template <typename T>
+__aicore__ inline int64_t CtcLossV2<T>::ReadLen(const GlobalTensor<int32_t>& gm32, const GlobalTensor<int64_t>& gm64,
+                                               int64_t idx, bool isInt64)
+{
+    if (idx < 0) {
+        idx = 0;
+    }
+    if (idx >= nDim_) {
+        idx = nDim_ - 1;
+    }
+    if (isInt64) {
+        return gm64.GetValue(static_cast<uint64_t>(idx));
+    }
+    return static_cast<int64_t>(gm32.GetValue(static_cast<uint32_t>(idx)));
+}
+
+// 读当前样本 targets 的第 idx 个标签（tgt_ / tgt32_ 需已装入当前样本的数据）
+template <typename T>
+__aicore__ inline int32_t CtcLossV2<T>::GetTarget(int64_t idx)
+{
+    if (idx < 0) {
+        idx = 0;
+    }
+    if (idx >= sDim_) {
+        idx = sDim_ - 1;
+    }
+    if ((dtypeFlags_ & 1) != 0) {
+        return static_cast<int32_t>(tgt_.GetValue(static_cast<uint32_t>(idx)));
+    }
+    return tgt32_.GetValue(static_cast<uint32_t>(idx));
+}
+
+// log_probs[t, n, c]
+template <typename T>
+__aicore__ inline float CtcLossV2<T>::ReadLogProb(int64_t n, int64_t t, int64_t c)
+{
+    if (t < 0) {
+        t = 0;
+    }
+    if (t >= tDim_) {
+        t = tDim_ - 1;
+    }
+    if (c < 0) {
+        c = 0;
+    }
+    if (c >= cDim_) {
+        c = cDim_ - 1;
+    }
+    const int64_t offset = (t * nDim_ + n) * cDim_ + c;
+    return static_cast<float>(logProbsGm_.GetValue(static_cast<uint32_t>(offset)));
+}
+
+// 把 log_alpha 的 [lo, hi) 清零
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::FillZero(int64_t lo, int64_t hi)
+{
+    while (lo < hi) {
+        const int64_t remain = hi - lo;
+        const int64_t thisTime = (remain < CTC_ZERO_BUF_FLOATS) ? remain : static_cast<int64_t>(CTC_ZERO_BUF_FLOATS);
+        const int32_t cnt = static_cast<int32_t>(thisTime);
+        DataCopyExtParams extParams(1, static_cast<uint32_t>(cnt) * sizeof(float), 0, 0, 0);
+        Sync();
+        DataCopyPad(alphaGm_[static_cast<uint64_t>(lo)], zero_, extParams);
+        Sync();
+        lo += thisTime;
+    }
+}
+
+// 写出 neg_log_likelihood[n]：先放进 32B 对齐的 UB 缓冲，再用 DMA（MTE3）写到 GM
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::WriteLoss(int64_t n, float value)
+{
+    nll_.SetValue(0, value);
+    Sync();
+    DataCopyExtParams extParams(1, sizeof(float), 0, 0, 0);
+    DataCopyPad(nllGm_[static_cast<uint64_t>(n)], nll_, extParams);
+    Sync();
+}
+
+// 写出一行中 [s0, s1) 这一段到 log_alpha 的 rowStart + s0 处。
+// rowStart 为该行在 reference 缓冲中的起点；hiLimit 为写入上限（reference 的截断 / 被后续样本覆盖处）；
+// 行内只有前 u 个状态属于输出。
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::WriteRowBlock(int64_t rowStart, int64_t s0, int64_t s1, const LocalTensor<float>& data,
+                                                    int64_t hiLimit, int64_t u, int64_t totalOut)
+{
+    const int64_t dstOff = rowStart + s0;
+    if (dstOff < 0) {
+        return;
+    }
+    const int64_t last = (s1 < u) ? s1 : u;
+    int64_t cnt = last - s0;                       // 本块落在行内的部分
+    const int64_t avail = hiLimit - dstOff;        // reference: off >= size 则不写，否则写 take = min(U, size - off)
+    if (avail < cnt) {
+        cnt = avail;
+    }
+    if (cnt <= 0) {
+        return;
+    }
+    if (dstOff + cnt > totalOut) {                 // 永不越过声明输出
+        cnt = totalOut - dstOff;
+    }
+    if (cnt <= 0) {
+        return;
+    }
+    DataCopyExtParams extParams(1, static_cast<uint32_t>(cnt) * sizeof(float), 0, 0, 0);
+    Sync();
+    DataCopyPad(alphaGm_[static_cast<uint64_t>(dstOff)], data, extParams);
+    Sync();
+}
+
+// 让 rowPrevData_ 指向上一行 dstRow 的 [s0, s1) 块（仅供标量读取；DMA 写出一律以行缓冲起点为源），
+// 并把前两个状态 dst[s0-2] / dst[s0-1] 记到 rowPrevPred_（k == 0 时这两个状态不存在，记 -inf）。
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::LoadPrevBlock(const LocalTensor<float>& dstRow, int64_t k, int64_t s0)
+{
+    rowPrevData_ = dstRow[static_cast<uint32_t>(s0)];
+    if (k == 0) {
+        rowPrevPred_.SetValue(0, CtcNegInf());
+        rowPrevPred_.SetValue(1, CtcNegInf());
+        return;
+    }
+    rowPrevPred_.SetValue(0, dstRow.GetValue(static_cast<uint32_t>(s0 - 2)));
+    rowPrevPred_.SetValue(1, dstRow.GetValue(static_cast<uint32_t>(s0 - 1)));
+}
+
+// 上一行中相对本块起点偏移 j 的状态值：j >= 0 取数据区，j = -2 / -1 取前两个状态
+template <typename T>
+__aicore__ inline float CtcLossV2<T>::PrevValue(int32_t j)
+{
+    if (j >= 0) {
+        return rowPrevData_.GetValue(static_cast<uint32_t>(j));
+    }
+    return rowPrevPred_.GetValue(static_cast<uint32_t>(j + 2));
+}
+
+// 样本 m 写入区间的终点（不含）：t < s 时不写；否则 [base, base + t*U) 截断到 reference 缓冲末尾
+template <typename T>
+__aicore__ inline int64_t CtcLossV2<T>::CoverEnd(int64_t m, int64_t u, int64_t up, int64_t totalRef)
+{
+    const int64_t tm = ReadLen(inLenGm32_, inLenGm64_, m, (dtypeFlags_ & 2) != 0);
+    const int64_t sm = ReadLen(tgtLenGm32_, tgtLenGm64_, m, (dtypeFlags_ & 4) != 0);
+    const int64_t baseM = m * tDim_ * up;
+    if (tm < sm) {
+        return baseM;
+    }
+    int64_t te = tm;
+    if (te > tDim_) {
+        te = tDim_;
+    }
+    const int64_t hi = baseM + te * u;
+    return (hi < totalRef) ? hi : totalRef;
+}
+
+// 对应 reference._loss_from（含 -inf / nan / +inf 的特殊分支）
+template <typename T>
+__aicore__ inline float CtcLossV2<T>::LossFrom(float a, float b)
+{
+    float mx;
+    float u0;
+    float u1;
+    if (a > b) {
+        mx = a;
+        u0 = 0.0f;
+        u1 = b - a;
+    } else if (a == CtcNegInf() && b == CtcNegInf()) {
+        mx = 0.0f;
+        u0 = a;
+        u1 = b;
+    } else {
+        mx = b;
+        u0 = a - b;
+        u1 = 0.0f;
+    }
+    // lg = log(exp(u0) + exp(u1))；特殊值显式处理，向量 exp / ln 只接收有限输入
+    const bool nanIn = (u0 != u0) || (u1 != u1);
+    const bool inf0 = (u0 == CtcNegInf());
+    const bool inf1 = (u1 == CtcNegInf());
+    float lg;
+    if (nanIn) {
+        lg = CtcNan();
+    } else if (inf0 && inf1) {
+        lg = CtcNegInf();
+    } else if (u0 == CtcPosInf() || u1 == CtcPosInf()) {
+        lg = CtcPosInf();
+    } else {
+        lnBuf_.SetValue(0, inf0 ? 0.0f : u0);
+        lnBuf_.SetValue(1, inf1 ? 0.0f : u1);
+        Sync();
+        Exp(lnBuf_, lnBuf_, 2);
+        Sync();
+        const float e0 = inf0 ? 0.0f : lnBuf_.GetValue(0);
+        const float e1 = inf1 ? 0.0f : lnBuf_.GetValue(1);
+        const float sum = e0 + e1;
+        if (sum != sum) {
+            lg = CtcNan();
+        } else if (sum == 0.0f) {
+            lg = CtcNegInf();
+        } else {
+            lamaxBuf_.SetValue(0, sum);
+            Sync();
+            Ln(lamaxBuf_, lamaxBuf_, 1);
+            Sync();
+            lg = lamaxBuf_.GetValue(0);
+        }
+    }
+    const float val = (-lg) - mx;
+    const bool isNan = (val != val);
+    if (val < CtcPosInf() || !zeroInfinity_ || isNan) {
+        return val;
+    }
+    return 0.0f;
+}
+
+// 单个样本 t_i >= s_i 时的递推 + 写出 + loss
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::Forward(int64_t n, int64_t ti, int64_t si, int64_t base, int64_t u, int64_t up, int64_t hiLimit,
+                                             int64_t totalOut, bool writeRows)
+{
+    int64_t te = ti;
+    if (te > tDim_) {
+        te = tDim_;
+    }
+    // ---------- targets 搬入 UB（递推只会用到前 min(S, s_i) 个，至少 1 个）----------
+    int64_t sNeed = (si < sDim_) ? si : sDim_;
+    if (sNeed < 1) {
+        sNeed = 1;
+    }
+    {
+        const bool isInt64 = (dtypeFlags_ & 1) != 0;
+        DataCopyExtParams extParams(1, static_cast<uint32_t>(sNeed * (isInt64 ? 8 : 4)), 0, 0, 0);
+        if (isInt64) {
+            DataCopyPad(tgt_, targetsGm64_[static_cast<uint64_t>(n * sDim_)], extParams,
+                        DataCopyPadExtParams<int64_t>(false, 0, 0, static_cast<int64_t>(0)));
+        } else {
+            DataCopyPad(tgt32_, targetsGm32_[static_cast<uint64_t>(n * sDim_)], extParams,
+                        DataCopyPadExtParams<int32_t>(false, 0, 0, 0));
+        }
+        Sync();
+    }
+
+    // ---------- count_trace：s_inc / e_inc（int32 全 0 等价于 float 全 0.0）----------
+    Duplicate(sInc_.ReinterpretCast<float>(), 0.0f, static_cast<int32_t>(up));
+    Duplicate(eInc_.ReinterpretCast<float>(), 0.0f, static_cast<int32_t>(up));
+    Sync();
+    int64_t repeats = 0;
+    int64_t idxCounter = 1;
+    sInc_.SetValue(0, 1);
+    for (int64_t idx = 1; idx < si; idx++) {
+        const int32_t left = GetTarget(idx - 1);
+        const int32_t right = GetTarget(idx);
+        if (left == right) {
+            if (idxCounter + 1 >= up) {
+                break;
+            }
+            sInc_.SetValue(static_cast<uint32_t>(idxCounter), 1);
+            eInc_.SetValue(static_cast<uint32_t>(idxCounter - 1), 1);
+            sInc_.SetValue(static_cast<uint32_t>(idxCounter + 1), 1);
+            eInc_.SetValue(static_cast<uint32_t>(idxCounter), 1);
+            idxCounter += 2;
+            repeats += 1;
+        } else {
+            if (idxCounter >= up) {
+                break;
+            }
+            sInc_.SetValue(static_cast<uint32_t>(idxCounter), 2);
+            eInc_.SetValue(static_cast<uint32_t>(idxCounter - 1), 2);
+            idxCounter += 1;
+        }
+    }
+    eInc_.SetValue(static_cast<uint32_t>(idxCounter - 1), 1);
+    Sync();
+
+    // ---------- 递推用的两行驻留 UB：dstRow 为上一行，srcRow 为当前行 ----------
+    LocalTensor<float> dstRow = dstRow_;
+    LocalTensor<float> srcRow = srcRow_;
+    const int64_t tileU = tileU_;
+    const int64_t numBlocks = (up + tileU - 1) / tileU;
+
+    // ---------- 第 0 行：状态 0 / 1 直接取 log_probs，其余 -inf ----------
+    {
+        const float lpBlank0 = ReadLogProb(n, 0, blank_);
+        const int32_t ct0 = GetTarget(0);
+        const float lp1 = (ct0 >= 0) ? ReadLogProb(n, 0, ct0) : lpBlank0;
+        Duplicate(dstRow, CtcNegInf(), static_cast<int32_t>(up));
+        Sync();
+        dstRow.SetValue(0, lpBlank0);
+        dstRow.SetValue(1, lp1);
+        Sync();
+    }
+
+    // ---------- 时间递推 ----------
+    int64_t start = (repeats < te - si) ? 0 : 1;
+    int64_t end = 2;
+    for (int64_t t = 1; t < te; t++) {
+        const int64_t remain = si + repeats - te + t;
+        if (remain >= 0 && remain < up) {
+            start += sInc_.GetValue(static_cast<uint32_t>(remain));
+        }
+        const int64_t startLoop0 = start;
+        if (t <= si + repeats && t - 1 < up) {
+            end += eInc_.GetValue(static_cast<uint32_t>(t - 1));
+        }
+        // 写出第 t-1 行：整行从行缓冲起点一次搬出（DMA 源为 32B 对齐的缓冲区起点）
+        if (writeRows) {
+            WriteRowBlock(base + (t - 1) * u, 0, up, dstRow, hiLimit, u, totalOut);
+        }
+        const float lpBlank = ReadLogProb(n, t, blank_);
+        for (int64_t k = 0; k < numBlocks; k++) {
+            const int64_t s0 = k * tileU;
+            int64_t s1 = s0 + tileU;
+            if (s1 > up) {
+                s1 = up;
+            }
+            const int32_t cnt = static_cast<int32_t>(s1 - s0);
+            // rowPrevData_ 指向 dstRow[s0]，rowPrevPred_ 记录 dst[s0-2] / dst[s0-1]
+            LoadPrevBlock(dstRow, k, s0);
+            // 当前行块直接写进 srcRow 的视图（s0 是 tileU 的倍数，32B 对齐）
+            rowCur_ = srcRow[static_cast<uint32_t>(s0)];
+
+            // 逐状态：算 lamax，准备 exp 的输入（-inf 项与非 logadd 路径一律送 0）
+            for (int32_t j = 0; j < cnt; j++) {
+                const int64_t s = s0 + j;
+                int32_t flag = CTC_FLAG_NEG_INF;
+                float in1 = 0.0f;
+                float in2 = 0.0f;
+                float in3 = 0.0f;
+                float lamax = CtcNegInf();
+                float clp = 0.0f;
+                if (s >= startLoop0 && s < end) {
+                    if (startLoop0 == 0 && s == 0) {
+                        // src[0] = dst[0] + lp[t, blank]
+                        lamax = PrevValue(j) + lpBlank;
+                        flag = CTC_FLAG_DIRECT;
+                    } else {
+                        int32_t ct;
+                        if ((s & 1) == 0) {
+                            ct = static_cast<int32_t>(blank_);
+                        } else {
+                            ct = GetTarget(s / 2);
+                        }
+                        clp = (ct >= 0) ? ReadLogProb(n, t, ct) : ReadLogProb(n, t, 0);
+                        const float l1 = PrevValue(j);
+                        const float l2 = PrevValue(j - 1);
+                        float l3 = CtcNegInf();
+                        if ((s & 1) != 0 && s != 1) {
+                            const int32_t nt = GetTarget(s / 2 - 1);
+                            if (ct != nt) {
+                                l3 = PrevValue(j - 2);
+                            }
+                        }
+                        // 与 python 内置 max(l1, l2, l3) 相同的比较顺序
+                        lamax = l1;
+                        if (l2 > lamax) {
+                            lamax = l2;
+                        }
+                        if (l3 > lamax) {
+                            lamax = l3;
+                        }
+                        const bool hasNan = (l1 != l1) || (l2 != l2) || (l3 != l3) || (lamax != lamax);
+                        if (hasNan || lamax == CtcNegInf() || lamax == CtcPosInf()) {
+                            // 全 -inf（-inf - -inf = nan）或任一为 nan / +inf：结果 nan
+                            lamax = CtcNan();
+                            flag = CTC_FLAG_NAN;
+                        } else {
+                            flag = CTC_FLAG_LOGADD;
+                            if (l1 == CtcNegInf()) {
+                                flag |= 4;
+                            } else {
+                                in1 = l1 - lamax;
+                            }
+                            if (l2 == CtcNegInf()) {
+                                flag |= 8;
+                            } else {
+                                in2 = l2 - lamax;
+                            }
+                            if (l3 == CtcNegInf()) {
+                                flag |= 16;
+                            } else {
+                                in3 = l3 - lamax;
+                            }
+                        }
+                    }
+                }
+                expBuf_.SetValue(static_cast<uint32_t>(j), in1);
+                expBuf_.SetValue(static_cast<uint32_t>(cnt) + static_cast<uint32_t>(j), in2);
+                expBuf_.SetValue(static_cast<uint32_t>(2 * cnt) + static_cast<uint32_t>(j), in3);
+                lamaxBuf_.SetValue(static_cast<uint32_t>(j), lamax);
+                clpBuf_.SetValue(static_cast<uint32_t>(j), clp);
+                flagBuf_.SetValue(static_cast<uint32_t>(j), flag);
+            }
+            Sync();
+            Exp(expBuf_, expBuf_, 3 * cnt);
+            Sync();
+            // sum = (exp1 + exp2) + exp3，-inf 项精确取 0
+            for (int32_t j = 0; j < cnt; j++) {
+                float sum = 1.0f;
+                const int32_t flag = flagBuf_.GetValue(static_cast<uint32_t>(j));
+                if ((flag & 3) == CTC_FLAG_LOGADD) {
+                    const float e1 = (flag & 4) ? 0.0f : expBuf_.GetValue(static_cast<uint32_t>(j));
+                    const float e2 = (flag & 8) ? 0.0f : expBuf_.GetValue(static_cast<uint32_t>(cnt) + static_cast<uint32_t>(j));
+                    const float e3 = (flag & 16) ? 0.0f : expBuf_.GetValue(static_cast<uint32_t>(2 * cnt) + static_cast<uint32_t>(j));
+                    sum = (e1 + e2) + e3;
+                }
+                lnBuf_.SetValue(static_cast<uint32_t>(j), sum);
+            }
+            Sync();
+            Ln(lnBuf_, lnBuf_, cnt);
+            Sync();
+            // src[s] = (ln(sum) + lamax) + clp；非 logadd 路径的最终值已在 lamaxBuf 中
+            for (int32_t j = 0; j < cnt; j++) {
+                float value = lamaxBuf_.GetValue(static_cast<uint32_t>(j));
+                if ((flagBuf_.GetValue(static_cast<uint32_t>(j)) & 3) == CTC_FLAG_LOGADD) {
+                    value = (lnBuf_.GetValue(static_cast<uint32_t>(j)) + lamaxBuf_.GetValue(static_cast<uint32_t>(j))) +
+                            clpBuf_.GetValue(static_cast<uint32_t>(j));
+                }
+                rowCur_.SetValue(static_cast<uint32_t>(j), value);
+            }
+            Sync();
+        }
+        // 交换两行
+        const LocalTensor<float> swapTmp = dstRow;
+        dstRow = srcRow;
+        srcRow = swapTmp;
+    }
+
+    // ---------- 写出最后一行（written[t_i - 1]；t_i == 0 时行号 -1）----------
+    if (writeRows) {
+        const int64_t rowStart = base + (te - 1) * u;
+        WriteRowBlock(rowStart, 0, up, dstRow, hiLimit, u, totalOut);
+    }
+
+    // ---------- loss = loss_from(dst[2*s_i], dst[2*s_i - 1]) ----------
+    const float a = dstRow.GetValue(static_cast<uint32_t>(2 * si));
+    const float b = (si > 0) ? dstRow.GetValue(static_cast<uint32_t>(2 * si - 1)) : CtcNegInf();
+    WriteLoss(n, LossFrom(a, b));
+}
+
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::ProcessSample(int64_t n, int64_t u, int64_t up, int64_t totalRef, int64_t totalOut)
+{
+    const int64_t ti = ReadLen(inLenGm32_, inLenGm64_, n, (dtypeFlags_ & 2) != 0);
+    int64_t si = ReadLen(tgtLenGm32_, tgtLenGm64_, n, (dtypeFlags_ & 4) != 0);
+    if (si < 0) {
+        si = 0;
+    }
+    const int64_t base = n * tDim_ * up;  // reference: 每样本基址 n * T * align8(U)（布局错位点）
+
+    int64_t hi = base;            // 本样本写入区间的终点（不含）
+    int64_t writeStart = base;    // 本样本写入区间的起点
+    bool writeRows = true;
+    if (ti >= si) {
+        int64_t te = ti;
+        if (te > tDim_) {
+            te = tDim_;
+        }
+        const int64_t hiRaw = base + te * u;
+        hi = (hiRaw < totalRef) ? hiRaw : totalRef;
+        if (te == 0) {
+            // written[t_i - 1] = written[-1]：n >= 1 时落到前一样本尾部，n == 0 时切片为空
+            if (n == 0) {
+                writeRows = false;
+            } else {
+                writeStart = base - u;
+            }
+        }
+    }
+
+    // 写入区间之前的“空隙”没有任何样本会写，必须保持 0：由处理本样本的核清零。
+    // 上界截到 totalRef：reference 缓冲之外的部分由最后一个样本的尾部清零负责，二者不重叠。
+    const int64_t prevHi = (n == 0) ? 0 : CoverEnd(n - 1, u, up, totalRef);
+    int64_t gapEnd = writeStart;
+    if (gapEnd > totalRef) {
+        gapEnd = totalRef;
+    }
+    if (prevHi < gapEnd) {
+        FillZero(prevHi, gapEnd);
+    }
+
+    // 写入上限：后一个样本若 t == 0，会把它的第 0 行写到 base_{n+1} - U 处（reference 中后写覆盖先写）
+    int64_t hiLimit = hi;
+    if (ti >= 1 && n + 1 < nDim_) {
+        const int64_t tn1 = ReadLen(inLenGm32_, inLenGm64_, n + 1, (dtypeFlags_ & 2) != 0);
+        const int64_t sn1 = ReadLen(tgtLenGm32_, tgtLenGm64_, n + 1, (dtypeFlags_ & 4) != 0);
+        if (tn1 == 0 && sn1 <= 0) {
+            const int64_t nextStart = (n + 1) * tDim_ * up - u;
+            if (nextStart < hiLimit) {
+                hiLimit = nextStart;
+            }
+        }
+    }
+
+    if (ti < si) {
+        // 不写 log_alpha；loss = 0（zero_infinity）或 +inf
+        WriteLoss(n, zeroInfinity_ ? 0.0f : CtcPosInf());
+    } else {
+        Forward(n, ti, si, base, u, up, hiLimit, totalOut, writeRows);
+    }
+
+    // 最后一个样本写入区间之后的空隙由处理它的核清零（不写的样本 hi = base 可能超过 totalRef，需截断）
+    int64_t tailStart = hi;
+    if (tailStart > totalRef) {
+        tailStart = totalRef;
+    }
+    if (n == nDim_ - 1 && tailStart < totalOut) {
+        FillZero(tailStart, totalOut);
+    }
+}
+
+template <typename T>
+__aicore__ inline void CtcLossV2<T>::Process()
+{
+    if (nDim_ <= 0 || tDim_ <= 0 || cDim_ <= 0 || sDim_ <= 0 || uPadMax_ <= 0 || tileU_ <= 0) {
+        return;
+    }
+    // 1. s_max = max(target_lengths)：输出末维 U = 2*s_max + 1 由输入值决定，只能在 kernel 内求
+    int64_t smax = 0;
+    for (int64_t n = 0; n < nDim_; n++) {
+        const int64_t v = ReadLen(tgtLenGm32_, tgtLenGm64_, n, (dtypeFlags_ & 4) != 0);
+        if (v > smax) {
+            smax = v;
+        }
+    }
+    const int64_t u = 2 * smax + 1;
+    if (u > 2 * sDim_ + 1) {
+        return;  // 非法输入：target_lengths 超过 targets 的列数（UB / 输出均按 S 分配）
+    }
+    const int64_t up = (u + 7) / 8 * 8;
+    const int64_t sPad8 = (sDim_ + 7) / 8 * 8;
+
+    // 2. UB 缓冲 + 清零缓冲
+    InitUbBuffers(up, sPad8);
+    Duplicate(zero_, 0.0f, CTC_ZERO_BUF_FLOATS);
+    Sync();
+
+    const int64_t totalRef = nDim_ * tDim_ * u;                  // reference 缓冲大小 N*T*U
+    const int64_t totalOut = nDim_ * tDim_ * (2 * sDim_ + 1);    // 声明输出大小 N*T*(2S+1)
+    const int64_t coreId = GetBlockIdx();
+    const int64_t coreNum = GetBlockNum();
+
+    // 3. 每个核处理样本 n = coreId, coreId + coreNum, ...
+    for (int64_t n = coreId; n < nDim_; n += coreNum) {
+        ProcessSample(n, u, up, totalRef, totalOut);
+    }
+    // 退出前等待全部流水（含写 GM 的标量存储与 DMA）完成
+    Sync();
+}
+
+} // namespace NsCtcLossV2
+#endif // CTCLOSSV2_H

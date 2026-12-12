@@ -1,0 +1,47 @@
+/*!
+ * \file quant_update_scatter_tiling_data.h
+ * \brief tiling data struct
+ *
+ * 字段顺序冻结约定：原三字段 totalNum / blockFactor / ubFactor 的名字、类型、
+ * 声明顺序保持不动，新增信息只能追加在结构体末尾（kernel 与 host 共用本头文件，
+ * 两边必须同版本）。
+ *
+ * 语义模型（与 samples/reference.py 完全一致）：
+ *   var     : [v0, v1, ..., v_{n-1}]  int8
+ *   updates : 与 var 同维；dim0 = P = indices 长度，axis 维 = K，其余维与 var 相同
+ *   写出    : var_out[p, ..., idx_p + k, ...] = q[p, ..., k, ...]，未写到的元素保留 var 原值
+ *   q       = rint(updates / scale + zero_point) 再夹到 [-128, 127]
+ *
+ * 把 var 的扁平下标按「平面(plane) - 行(row) - 列(col)」重排：
+ *   plane = dims[0..axis-1] 的扁平下标（含 dim0 的 p）
+ *   row   = 第 axis 维下标
+ *   col   = dims[axis+1..n-1] 的扁平下标
+ *   flat  = ((plane * axisLen) + row) * rowWidth + col
+ * 于是散写块就是「每个 plane 上从 idx_p 起的 K 行、每行 rowWidth 个连续元素」，
+ * 且每个输出元素最多被写一次（不同 p 落在不同 plane），天然可并行、无竞争。
+ */
+
+#ifndef _QUANTUPDATESCATTER_TILING_DATA_H_
+#define _QUANTUPDATESCATTER_TILING_DATA_H_
+
+struct QuantUpdateScatterTilingData {
+    int64_t totalNum = 0;     // var 总元素数（遗留字段，保留语义）
+    int64_t blockFactor = 1;  // 每核负责的输出行数
+    int64_t ubFactor = 0;     // 单次 GM<->UB 拷贝元素数（int8 时字节数相等）
+    // ---- 以下为追加字段（0 / 哨兵值一律由 kernel 侧守卫兜底）----
+    int64_t rowNum = 0;       // 输出总行数 = prod(var) / rowWidth
+    int64_t rowWidth = 1;     // 列宽 L = prod(var[axis+1..n-1])，也是 updates 的行宽
+    int64_t axisLen = 1;      // axis 维长度 = var[axis]
+    int64_t blockK = 0;       // 散写块行数 K = updates[axis]
+    int64_t planeRest = 1;    // R = prod(var[1..axis-1])，plane 的下标余量
+    int64_t idxNum = 0;       // P = min(indices 元素数, updates dim0)
+    int64_t quantLen = 1;     // S = updates[quant_axis]（量化参数长度）
+    int64_t quantStride = 1;  // prod(updates[quant_axis+1..n-1])，量化参数跨步
+    int64_t reciprocal = 0;   // 1 => q = rint(u * scale + zp)；0 => rint(u / scale + zp)
+    int64_t vecOk = 1;        // 1 => 走向量路径（要求 L%32==0 且 quant_axis 为最后一维）
+    int64_t hasZp = 0;        // 1 => quant_zero_points 存在
+    int64_t colChunk = 32;    // 向量路径单次列块元素数（32B 对齐）
+    int64_t idxIs64 = 0;      // 1 => indices 为 int64（只取低 32 位按 int32 读）
+};
+
+#endif

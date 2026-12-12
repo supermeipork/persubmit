@@ -1,0 +1,51 @@
+/*!
+ * \file pad_v3_grad_infershape.cpp
+ * \brief PadV3Grad infershape 实现
+ *
+ * 说明：PadV3Grad 的输出 shape = 输入 shape 各维减去 front/back，而 front/back 来自
+ *       paddings 张量（aclnn 单算子模式下数据在 device 上，host 无法读取）。
+ *       因此这里在「调用方已给出与输入同 rank 且各维已知的输出 shape」时保持不变，
+ *       否则回退为沿用输入 shape（保证静态 shape 场景可执行，且不会产生越界写入）。
+ */
+
+#include "register/op_impl_registry.h"
+
+using namespace ge;
+
+namespace ops {
+
+static ge::graphStatus InferShapePadV3Grad(gert::InferShapeContext* context)
+{
+    if (context == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    const gert::Shape* xShape = context->GetInputShape(0);
+    gert::Shape* yShape = context->GetOutputShape(0);
+    if (xShape == nullptr || yShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    int32_t xDimNum = static_cast<int32_t>(xShape->GetDimNum());
+    int32_t yDimNum = static_cast<int32_t>(yShape->GetDimNum());
+    bool keep = (xDimNum > 0) && (yDimNum == xDimNum);
+    if (keep) {
+        for (int32_t d = 0; d < yDimNum; ++d) {
+            if (yShape->GetDim(d) <= 0) {
+                keep = false;
+                break;
+            }
+        }
+    }
+    if (keep) {
+        return ge::GRAPH_SUCCESS;
+    }
+    if (xDimNum > 0) {
+        *yShape = *xShape;
+    } else {
+        yShape->SetDimNum(0);
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(PadV3Grad).InferShape(InferShapePadV3Grad);
+
+}  // namespace ops
