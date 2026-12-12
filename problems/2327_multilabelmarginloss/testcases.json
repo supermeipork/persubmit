@@ -1,0 +1,101 @@
+{
+ "problem": {
+  "no": 2327,
+  "name": "multilabelmarginloss",
+  "pid": "6ad9a9933ff2fef7e80d562e"
+ },
+ "total_testcase_count": 50,
+ "visible": [
+  {
+   "_id": "6ad9a9933ff2fef7e80d5633",
+   "id": "6ad9a9933ff2fef7e80d5633",
+   "ID": 19262,
+   "baseline": null,
+   "tbest": 3.756666666666667,
+   "type": "default"
+  },
+  {
+   "_id": "6ad9a9933ff2fef7e80d5637",
+   "id": "6ad9a9933ff2fef7e80d5637",
+   "ID": 19263,
+   "baseline": null,
+   "tbest": 3.6966666666666668,
+   "type": "default"
+  },
+  {
+   "_id": "6ad9a9933ff2fef7e80d563b",
+   "id": "6ad9a9933ff2fef7e80d563b",
+   "ID": 19264,
+   "baseline": null,
+   "tbest": 3.8168333333333333,
+   "type": "default"
+  },
+  {
+   "_id": "6ad9a9933ff2fef7e80d563f",
+   "id": "6ad9a9933ff2fef7e80d563f",
+   "ID": 19265,
+   "baseline": null,
+   "tbest": 3.7603333333333335,
+   "type": "default"
+  },
+  {
+   "_id": "6ad9a9933ff2fef7e80d5643",
+   "id": "6ad9a9933ff2fef7e80d5643",
+   "ID": 19266,
+   "baseline": null,
+   "tbest": 3.8333333333333335,
+   "type": "default"
+  }
+ ],
+ "hidden_summary": {
+  "count": 45,
+  "note": "隐藏测点仅返回 {_id, hidden:true}，无 ID/tbest/type"
+ },
+ "hidden_ids": [
+  "6ad9a9933ff2fef7e80d5647",
+  "6ad9a9933ff2fef7e80d564b",
+  "6ad9a9933ff2fef7e80d564f",
+  "6ad9a9933ff2fef7e80d5653",
+  "6ad9a9933ff2fef7e80d5657",
+  "6ad9a9933ff2fef7e80d565b",
+  "6ad9a9933ff2fef7e80d565f",
+  "6ad9a9933ff2fef7e80d5663",
+  "6ad9a9933ff2fef7e80d5667",
+  "6ad9a9933ff2fef7e80d566b",
+  "6ad9a9933ff2fef7e80d566f",
+  "6ad9a9933ff2fef7e80d5673",
+  "6ad9a9933ff2fef7e80d5677",
+  "6ad9a9933ff2fef7e80d567e",
+  "6ad9a9933ff2fef7e80d5684",
+  "6ad9a9933ff2fef7e80d5688",
+  "6ad9a9933ff2fef7e80d568c",
+  "6ad9a9933ff2fef7e80d5690",
+  "6ad9a9933ff2fef7e80d5694",
+  "6ad9a9933ff2fef7e80d5698",
+  "6ad9a9933ff2fef7e80d569c",
+  "6ad9a9933ff2fef7e80d56a0",
+  "6ad9a9933ff2fef7e80d56a4",
+  "6ad9a9933ff2fef7e80d56a8",
+  "6ad9a9933ff2fef7e80d56ac",
+  "6ad9a9933ff2fef7e80d56b0",
+  "6ad9a9933ff2fef7e80d56b4",
+  "6ad9a9933ff2fef7e80d56b8",
+  "6ad9a9933ff2fef7e80d56bc",
+  "6ad9a9933ff2fef7e80d56c0",
+  "6ad9a9933ff2fef7e80d56c4",
+  "6ad9a9933ff2fef7e80d56c8",
+  "6ad9a9933ff2fef7e80d56cc",
+  "6ad9a9933ff2fef7e80d56d0",
+  "6ad9a9933ff2fef7e80d56d4",
+  "6ad9a9933ff2fef7e80d56d8",
+  "6ad9a9933ff2fef7e80d56dc",
+  "6ad9a9933ff2fef7e80d56e0",
+  "6ad9a9933ff2fef7e80d56e4",
+  "6ad9a9933ff2fef7e80d56e8",
+  "6ad9a9933ff2fef7e80d56ec",
+  "6ad9a9933ff2fef7e80d56f0",
+  "6ad9a9933ff2fef7e80d56f4",
+  "6ad9a9933ff2fef7e80d56f8",
+  "6ad9a9933ff2fef7e80d56fd"
+ ]
+}

@@ -122,3 +122,62 @@ result[50]  ← 逐测点完整记录
 
 隐藏点的 `time`/`precision_ratio`/`score` 在 160,965 条记录中 **100% 为 null**，
 `msg` 字段从未出现。**这是平台侧的硬白名单，不是抓取遗漏** —— 本仓库已取到 API 能给出的全部内容。
+
+## 榜面总分与 API 深挖结果
+
+### 1. 提交记录本身**不含**总分
+
+| 字段 | 取值 | 说明 |
+|---|---|---|
+| `meta.theory_score` | **3577/3577 全为 0** | 理论分恒为 0 |
+| `result[i].score` | 可见点 17,885 条**全为 0**；隐藏点 160,965 条全为 `null` | 逐测点分不开放 |
+
+**总分只存在于排行榜接口** `GET /api/problems/{pid}/ranking`。
+
+### 2. 排行榜 = 每队仅一行（最新提交）
+
+已拉取 10 道题完整榜单（共 6,847 行）：
+
+| 题号 | 榜单行数 | 我方账号 | 榜面分 | 对应提交 |
+|---|---|---|---|---|
+| 2322 | 871 | nanmeless | 59.92 | 6b0f151585ad43bbe0d6cf9d |
+| 2323 | 752 | meipork | 0.00 (Runtime Error) | 6b1bff0585ad43bbe08ba4ef |
+| 2325 | 691 | nanmeless | 35.14 | 6b1b7a6485ad43bbe0f7eb86 |
+| 2326 | 657 | nanmeless | 44.82 | 6b12efb685ad43bbe04ba797 |
+| 2327 | 638 | nanmeless | 37.78 | 6b0f0ce785ad43bbe0babe88 |
+| 2328 | 635 | meipork | 26.39 | 6b1c61d385ad43bbe0be1081 |
+| 2329 | 754 | lsssj | 59.53 | 6b1ab54685ad43bbe0c5a9c5 |
+| 2330 | 630 | lsssj | 58.92 | 6b1c3baa85ad43bbe04fb33d |
+| 2331 | 610 | lsssj | 53.59 | 6b1bc31585ad43bbe0d96aa7 |
+| 2332 | 609 | lsssj | 61.15 | 6b1ab8b185ad43bbe0d0d8cd |
+
+⇒ **3577 条提交中只有 10 条能对上官方总分**，其余 3567 条的总分平台不再保留
+（每次新提交会覆盖该队榜面行，实测：一次 Compile Error 提交就把 2328 的榜面分从
+26.60 覆盖成 0）。
+
+这些分数已写入对应 manifest 的 `leaderboard` 字段。
+
+### 3. API 里还挖到的额外信息
+
+**`ranking` 响应带 `testcases` 数组**（已导出为各题的 `testcases.json`）：
+
+| 测点类型 | 返回字段 |
+|---|---|
+| 可见点（5 个） | `_id, id, ID(内部编号), baseline, tbest(该点最优耗时), type` |
+| **隐藏点（45 个）** | **仅 `{_id, hidden: true}`** —— 无内部 ID、无 tbest、无 type |
+
+**完整榜单含全部参赛队的 `result[50]`**（6,847 行），可用于横向对比。
+
+### 4. 尝试过但平台不提供的（已确认无解）
+
+| 尝试 | 结果 |
+|---|---|
+| `?with_score=1` / `?fields=score` / `?include=score` 取单提交分 | 参数被忽略 |
+| `?at=` / `?snapshot=` / `?history=` 取历史榜单快照 | 参数被忽略，始终返回当前值 |
+| `/api/submissions/{sid}/result|detail|logs|stdout|cases|files` | 全部 404 |
+| `/api/problems/{pid}/testcases` `/testcases/all` | nginx 403（非 API 路由） |
+| `/api/testcases/{tid}` 取测点详情 | 404 |
+| `/api/contests/{id}/ranking` `/scoreboard` | 404 |
+
+**结论**：隐藏测点的 `time`/`precision_ratio`/`score`/`msg` 是服务端白名单硬屏蔽，
+API 层面已穷尽，不存在额外泄露通道。
