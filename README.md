@@ -78,3 +78,47 @@ persubmit/
 - 可见测点（前 5 个）带 `time` / `precision_ratio` / `best_time`。
 - 2323 题的历史归档（451 条，含 `by_phase` 分组）保留在
   `problems/2323_confusiontransposed/legacy/`。
+
+## 数据完整性
+
+### 1. 覆盖范围
+
+本赛题（`cannjudge.cn/public/ictcompetition`，第十一届华为 ICT 大赛决赛）在
+`/api/contests/{id}` 的 `problems` 字段中**恰好列出 10 道题**，与本仓库 10 个文件夹一一对应。
+
+3 个账号在**其它比赛/训练场**的提交（如 `cube1`/`conv2d`/`flashattention` 等）不属于本赛题，未收录。
+
+### 2. 准确性校验
+
+| 校验项 | 方法 | 结果 |
+|---|---|---|
+| 提交记录一致性 | 随机抽 8 条重新拉取，与归档做 JSON 全字段比对 | **8/8 完全一致** |
+| 源文件完整性 | 135,787 个文件引用逐个重算 `sha256` 比对 | **全部自洽，0 缺失** |
+| 源文件数量 | 每条提交的文件数 | 38 文件 3525 条、39 文件 43 条、40 文件 2 条、45 文件 7 条，无空提交 |
+| 判题结果完整性 | 每条提交的 `result` 长度 | **3577 条全部为 50**（5 可见 + 45 隐藏） |
+
+### 3. 参数完整度（平台上限）
+
+每条 manifest 现包含**平台 API 返回的全部字段**：
+
+```
+sid / problem / user / created / status / payload_hash
+meta{ ID, _id, problem_id, user_id, create_time, status, judge_revision,
+      judge_missing_cases, valid, public_once, theory_score,
+      total_testcase_count, can_view_code, contest, group, user }
+files[] { path, blob, size, sha256, lines }
+result[50]  ← 逐测点完整记录
+```
+
+> `host_cpp` / `kernel_cpp` / `tiling_key_*` / `tiling_h` 这几个顶层字段经抽样验证
+> **全部是 `files[]` 中某份源码的副本**，因此不重复存储。
+
+**逐测点字段的实际可见度（平台硬限制）：**
+
+| 测点类型 | 实际返回字段 | 条目数 |
+|---|---|---|
+| 可见点（前 5 个） | `testcase_id, testcase_status, time, precision_ratio, best_time, score, type`（失败时另有 `msg`，含判题 stdout） | 17,885 |
+| **隐藏点（后 45 个）** | **仅 `testcase_id` + `testcase_status`，`time` 与 `precision_ratio` 恒为 `null`** | **160,965** |
+
+隐藏点的 `time`/`precision_ratio`/`score` 在 160,965 条记录中 **100% 为 null**，
+`msg` 字段从未出现。**这是平台侧的硬白名单，不是抓取遗漏** —— 本仓库已取到 API 能给出的全部内容。
