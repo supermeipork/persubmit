@@ -1,0 +1,62 @@
+[
+ {
+  "pid": "6ad9857c3ff2fef7e8fd34ab",
+  "ID": 2322,
+  "name": "concatd",
+  "title": "ConcatD"
+ },
+ {
+  "pid": "6ad9878b3ff2fef7e8fe31c1",
+  "ID": 2323,
+  "name": "confusiontransposed",
+  "title": "ConfusionTransposeD"
+ },
+ {
+  "pid": "6ad9a6b63ff2fef7e80bf2ab",
+  "ID": 2325,
+  "name": "ctclossv2",
+  "title": "CTCLossV2"
+ },
+ {
+  "pid": "6ad9a82a3ff2fef7e80ca549",
+  "ID": 2326,
+  "name": "layernormv3",
+  "title": "LayerNormV3"
+ },
+ {
+  "pid": "6ad9a9933ff2fef7e80d562e",
+  "ID": 2327,
+  "name": "multilabelmarginloss",
+  "title": "MultilabelMarginLoss"
+ },
+ {
+  "pid": "6ad9ab403ff2fef7e80e2a1d",
+  "ID": 2328,
+  "name": "padv3grad",
+  "title": "PadV3Grad"
+ },
+ {
+  "pid": "6ad9acd63ff2fef7e80ed46e",
+  "ID": 2329,
+  "name": "prelugradupdate",
+  "title": "PReluGradUpdate"
+ },
+ {
+  "pid": "6ad9af1f3ff2fef7e80fec69",
+  "ID": 2330,
+  "name": "quantupdatescatter",
+  "title": "QuantUpdateScatter"
+ },
+ {
+  "pid": "6ad9b1783ff2fef7e81136f2",
+  "ID": 2331,
+  "name": "stridedslicegrad",
+  "title": "StridedSliceGrad"
+ },
+ {
+  "pid": "6ad9b33d3ff2fef7e8129852",
+  "ID": 2332,
+  "name": "syncbatchnormgatherstats",
+  "title": "SyncBatchNormGatherStats"
+ }
+]
