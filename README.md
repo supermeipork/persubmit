@@ -181,3 +181,29 @@ result[50]  ← 逐测点完整记录
 
 **结论**：隐藏测点的 `time`/`precision_ratio`/`score`/`msg` 是服务端白名单硬屏蔽，
 API 层面已穷尽，不存在额外泄露通道。
+
+## 赛题难度系数（平台 `difficulty` 字段）
+
+`GET /api/problems/{pid}` 返回每题的 `difficulty`（1–3），赛题评分规则为
+`scoring_rule = "difficulty_weighted"`，即按难度加权。
+
+| 题号 | 赛题 | 难度系数 |
+|---|---|---|
+| 2322 | concatd | **3** |
+| 2323 | confusiontransposed | **3** |
+| 2325 | ctclossv2 | 2 |
+| 2326 | layernormv3 | 2 |
+| 2327 | multilabelmarginloss | 2 |
+| 2328 | padv3grad | **3** |
+| 2329 | prelugradupdate | **1** |
+| 2330 | quantupdatescatter | 2 |
+| 2331 | stridedslicegrad | **3** |
+| 2332 | syncbatchnormgatherstats | 2 |
+
+分布：难度 3 共 4 题、难度 2 共 5 题、难度 1 共 1 题，Σd = 23。
+
+### 另一处关键配置
+
+10 道题的 `ranking_submission_mode` **全部为 `"latest"`** ——
+榜单只保留**最新一次**提交，而非历史最高分。因此任何一次失败的提交都会覆盖掉此前的高分
+（本队 2323 题即因一次 Runtime Error 被覆盖成 0 分）。

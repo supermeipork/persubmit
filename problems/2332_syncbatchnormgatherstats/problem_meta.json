@@ -1,0 +1,13 @@
+{
+ "no": 2332,
+ "name": "syncbatchnormgatherstats",
+ "title": "SyncBatchNormGatherStats",
+ "difficulty": 2,
+ "score_mode": 1,
+ "ranking_submission_mode": "latest",
+ "use_baseline": false,
+ "iterations": 5,
+ "testcase_count": 50,
+ "start": "2026-11-01T16:00:00.000Z",
+ "end": "2026-12-28T15:59:00.000Z"
+}
