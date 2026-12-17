@@ -1,0 +1,19 @@
+/*!
+ * \file sync_batch_norm_gather_stats_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _SYNCBATCHNORMGATHERSTATS_TILING_DATA_H_
+#define _SYNCBATCHNORMGATHERSTATS_TILING_DATA_H_
+
+// 结构体按 8 字节对齐排布：4 个 int64 + 2 个 float = 40 字节，无隐式填充，
+// 保证 host 侧 tiling 与 kernel 侧 GET_TILING_DATA 的内存布局一致。
+struct SyncBatchNormGatherStatsTilingData {
+    int64_t totalNum = 0;      // 待处理的通道数 C（即四个输出的元素总数）
+    int64_t blockFactor = 1;   // 每个核处理的通道数
+    int64_t ubFactor = 0;      // 每个核内单次 UB 循环处理的通道数
+    int64_t countIsInt64 = 0;  // sample_count 的实际 dtype：0=int32（f32 组合），1=int64（f16 组合）
+    float momentum = 0.1f;     // 算子属性 momentum
+    float eps = 1e-5f;         // 算子属性 eps
+};
+#endif

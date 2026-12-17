@@ -1,0 +1,425 @@
+/*!
+ * \file quant_update_scatter.h
+ * \brief QuantUpdateScatter 算子 kernel 类定义
+ */
+
+#ifndef QUANTUPDATESCATTER_H
+#define QUANTUPDATESCATTER_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "quant_update_scatter_tiling_data.h"
+#include "quant_update_scatter_tiling_key.h"
+
+namespace NsQuantUpdateScatter {
+
+using namespace AscendC;
+
+constexpr int64_t BUFFER_NUM = 2;
+// 32 个 int8 元素正好是一个 32B block，分核边界与切块长度都按它对齐
+constexpr int64_t ELEM_ALIGN = 32;
+
+// 数值语义（对齐内置 TBE / AscendC 实现，也与 samples/reference.py 一致）：
+//   out[p, ..., idx + k, ...] = int8(rint(fp32(upd[p, ..., k, ...]) / fp32(scale) + fp32(zp)))
+//   除法在 fp32 完成；取整为 CAST_RINT（就近取偶）；超出 int8 范围由硬件饱和到 [-128, 127]。
+//   下标按 indices 的扁平序列取：第 p 个值给 axis 偏移，且只作用在 var 的第 p 个 dim0 分片上。
+//
+// 分核与写策略（单趟、无跨核栅栏、无重复写）：
+//   输出按元素区间（32 元素对齐）连续切分给各核；每核遍历自己负责的行片段，
+//   把片段按更新块 [off*T, (off+B)*T) 切成 [纯拷贝] [量化覆盖] [纯拷贝] 三段。
+//   因此每个输出元素只由唯一一个核写一次，核间不存在写冲突；
+//   分核粒度到元素而非整行，axis 维很小时也能吃满所有核。
+template <typename UpdT, typename ScaleT, typename ZpT>
+class QuantUpdateScatter {
+public:
+    __aicore__ inline QuantUpdateScatter(){};
+
+    __aicore__ inline void Init(GM_ADDR var, GM_ADDR indices, GM_ADDR updates, GM_ADDR quant_scales,
+                                GM_ADDR quant_zero_points, GM_ADDR var_out,
+                                const QuantUpdateScatterTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline int64_t MinI(int64_t a, int64_t b) const { return a < b ? a : b; }
+    __aicore__ inline int64_t MaxI(int64_t a, int64_t b) const { return a > b ? a : b; }
+
+    // indices 条目数等于 updates.dim0，按条从 GM 标量读取，避免为它单独申请 UB 缓冲
+    __aicore__ inline int64_t ReadIndex(int64_t elemIdx) const;
+
+    // 把 src 的 [phase, phase + len) 段搬到 dst 的 [0, len)（非周期模式下的分段装载）
+    template <typename SrcT>
+    __aicore__ inline void LoadPattern(const GlobalTensor<SrcT>& srcGm, const LocalTensor<float>& dst,
+                                       TBuf<TPosition::VECCALC>& rawBuf, int64_t phase, int64_t len,
+                                       int64_t numel);
+
+    template <typename SrcT>
+    __aicore__ inline void ConvertToFp32(const LocalTensor<float>& dst, const LocalTensor<SrcT>& src, int64_t len);
+
+    // 周期模式下把 W 长的 scale/zero_point 展开成 tileElem 长的重复缓冲（每个核只做一次）
+    __aicore__ inline void PrepareRepeat();
+
+    __aicore__ inline void CopyRange(int64_t offset, int64_t len);
+    __aicore__ inline void DoUpdate(int64_t srcOffset, int64_t dstOffset, int64_t len, int64_t phase);
+    __aicore__ inline void DoUpdateRange(int64_t srcOffset, int64_t dstOffset, int64_t len);
+    __aicore__ inline void ProcessRow(int64_t row, int64_t elemLo, int64_t elemHi);
+
+private:
+    TPipe pipe_;
+    TQue<QuePosition::VECIN, BUFFER_NUM> copyInQue_;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> copyOutQue_;
+    TQue<QuePosition::VECIN, BUFFER_NUM> updInQue_;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> updOutQue_;
+    TBuf<TPosition::VECCALC> fp32Buf_;       // 量化中间结果 fp32
+    TBuf<TPosition::VECCALC> int32Buf_;      // fp32 -> int32（CAST_RINT）
+    TBuf<TPosition::VECCALC> halfBuf_;       // int32 -> fp32 -> half -> int8；纯拷贝时兼作 int8 -> half 中转
+    TBuf<TPosition::VECCALC> scaleRepBuf_;   // 展开后的 scale（fp32）
+    TBuf<TPosition::VECCALC> zpRepBuf_;      // 展开后的 zero_point（fp32）
+    TBuf<TPosition::VECCALC> rawScaleBuf_;   // scale 原始 dtype 的中转缓冲
+    TBuf<TPosition::VECCALC> rawZpBuf_;      // zero_point 原始 dtype 的中转缓冲
+
+    GlobalTensor<int8_t> varGm_;
+    GlobalTensor<int8_t> outGm_;
+    GlobalTensor<UpdT> updGm_;
+    GlobalTensor<ScaleT> scaleGm_;
+    GlobalTensor<ZpT> zpGm_;
+
+    GM_ADDR idxAddr_ = nullptr;
+    int64_t blockIdx_ = 0;
+    int64_t blockNum_ = 1;
+    int64_t totalRows_ = 0;
+    int64_t tailDim_ = 0;
+    int64_t periodDim_ = 0;
+    int64_t axisDim_ = 0;
+    int64_t headDim_ = 0;
+    int64_t updAxisDim_ = 0;
+    int64_t updFirstDim_ = 0;
+    int64_t tileElem_ = 0;
+    int64_t idxIs64_ = 0;
+    int64_t idxNum_ = 0;
+    int64_t mulMode_ = 0;      // reciprocal_scale：1 表示乘 scale，0 表示除 scale
+    int64_t updNumel_ = 0;     // updates 真实元素数，用于挡住越界读
+    int64_t scaleNumel_ = 0;   // quant_scales 真实元素数
+    int64_t zpNumel_ = 0;      // quant_zero_points 真实元素数
+    bool hasZp_ = false;
+    bool repeatMode_ = false;
+};
+
+template <typename UpdT, typename ScaleT, typename ZpT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZpT>::Init(
+    GM_ADDR var, GM_ADDR indices, GM_ADDR updates, GM_ADDR quant_scales, GM_ADDR quant_zero_points,
+    GM_ADDR var_out, const QuantUpdateScatterTilingData* tilingData)
+{
+    blockIdx_ = GetBlockIdx();
+    blockNum_ = GetBlockNum();
+    idxAddr_ = indices;
+    totalRows_ = tilingData->totalRows;
+    tailDim_ = tilingData->tailDim;
+    periodDim_ = tilingData->periodDim;
+    axisDim_ = tilingData->axisDim;
+    headDim_ = tilingData->headDim;
+    updAxisDim_ = tilingData->updAxisDim;
+    updFirstDim_ = tilingData->updFirstDim;
+    tileElem_ = tilingData->tileElem;
+    idxIs64_ = tilingData->idxIs64;
+    idxNum_ = tilingData->idxNum;
+    mulMode_ = tilingData->mulMode;
+    updNumel_ = tilingData->updNumel;
+    scaleNumel_ = tilingData->scaleNumel;
+    zpNumel_ = tilingData->zpNumel;
+    // 可选输入缺失时 GE 传入空指针
+    hasZp_ = (quant_zero_points != nullptr);
+
+    varGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(var));
+    outGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(var_out));
+    updGm_.SetGlobalBuffer(reinterpret_cast<__gm__ UpdT*>(updates));
+    scaleGm_.SetGlobalBuffer(reinterpret_cast<__gm__ ScaleT*>(quant_scales));
+    if (hasZp_) {
+        zpGm_.SetGlobalBuffer(reinterpret_cast<__gm__ ZpT*>(quant_zero_points));
+    }
+
+    pipe_.InitBuffer(copyInQue_, BUFFER_NUM, static_cast<uint32_t>(tileElem_));
+    pipe_.InitBuffer(copyOutQue_, BUFFER_NUM, static_cast<uint32_t>(tileElem_));
+    pipe_.InitBuffer(updInQue_, BUFFER_NUM, static_cast<uint32_t>(tileElem_ * static_cast<int64_t>(sizeof(UpdT))));
+    pipe_.InitBuffer(updOutQue_, BUFFER_NUM, static_cast<uint32_t>(tileElem_));
+    pipe_.InitBuffer(fp32Buf_, static_cast<uint32_t>(tileElem_ * static_cast<int64_t>(sizeof(float))));
+    pipe_.InitBuffer(int32Buf_, static_cast<uint32_t>(tileElem_ * static_cast<int64_t>(sizeof(int32_t))));
+    pipe_.InitBuffer(halfBuf_, static_cast<uint32_t>(tileElem_ * static_cast<int64_t>(sizeof(half))));
+    pipe_.InitBuffer(scaleRepBuf_, static_cast<uint32_t>(tileElem_ * static_cast<int64_t>(sizeof(float))));
+    pipe_.InitBuffer(zpRepBuf_, static_cast<uint32_t>(tileElem_ * static_cast<int64_t>(sizeof(float))));
+    pipe_.InitBuffer(rawScaleBuf_, static_cast<uint32_t>(tileElem_ * static_cast<int64_t>(sizeof(float))));
+    pipe_.InitBuffer(rawZpBuf_, static_cast<uint32_t>(tileElem_ * static_cast<int64_t>(sizeof(float))));
+}
+
+template <typename UpdT, typename ScaleT, typename ZpT>
+__aicore__ inline int64_t QuantUpdateScatter<UpdT, ScaleT, ZpT>::ReadIndex(int64_t elemIdx) const
+{
+    if (idxIs64_ != 0) {
+        __gm__ int64_t* ptr = reinterpret_cast<__gm__ int64_t*>(idxAddr_);
+        return static_cast<int64_t>(ptr[elemIdx]);
+    }
+    __gm__ int32_t* ptr = reinterpret_cast<__gm__ int32_t*>(idxAddr_);
+    return static_cast<int64_t>(ptr[elemIdx]);
+}
+
+template <typename UpdT, typename ScaleT, typename ZpT>
+template <typename SrcT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZpT>::ConvertToFp32(const LocalTensor<float>& dst,
+                                                                           const LocalTensor<SrcT>& src,
+                                                                           int64_t len)
+{
+    if constexpr (IsSameType<SrcT, float>::value) {
+        // 本身即 fp32：用 vector 加 0 完成拷贝，避免同类型 Cast
+        Adds(dst, src, 0.0f, static_cast<uint32_t>(len));
+    } else {
+        Cast(dst, src, RoundMode::CAST_NONE, static_cast<uint32_t>(len));
+    }
+}
+
+template <typename UpdT, typename ScaleT, typename ZpT>
+template <typename SrcT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZpT>::LoadPattern(const GlobalTensor<SrcT>& srcGm,
+                                                                         const LocalTensor<float>& dst,
+                                                                         TBuf<TPosition::VECCALC>& rawBuf,
+                                                                         int64_t phase, int64_t len,
+                                                                         int64_t numel)
+{
+    // 形状不合规时 scale 可能比 W 短，宁可少搬也不能越界读 GM
+    if (numel > 0 && phase + len > numel) {
+        len = numel - phase;
+    }
+    if (len <= 0) {
+        return;
+    }
+    LocalTensor<SrcT> raw = rawBuf.Get<SrcT>();
+    // TBuf 没有队列的自动同步：先等上一轮 V 读完，再让 MTE2 覆盖中转缓冲
+    event_t writeEventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_MTE2));
+    SetFlag<HardEvent::V_MTE2>(writeEventId);
+    WaitFlag<HardEvent::V_MTE2>(writeEventId);
+    DataCopy(raw, srcGm[phase], static_cast<uint32_t>(len));
+    event_t readEventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+    SetFlag<HardEvent::MTE2_V>(readEventId);
+    WaitFlag<HardEvent::MTE2_V>(readEventId);
+    ConvertToFp32(dst, raw, len);
+}
+
+template <typename UpdT, typename ScaleT, typename ZpT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZpT>::PrepareRepeat()
+{
+    // scale 的广播周期取 min(W, scale 实际元素数)，形状不合规时只会退化，不会越界读 GM
+    int64_t patternLen = periodDim_;
+    if (scaleNumel_ > 0 && patternLen > scaleNumel_) {
+        patternLen = scaleNumel_ / ELEM_ALIGN * ELEM_ALIGN;
+    }
+    if (patternLen > 0) {
+        LocalTensor<float> scaleRep = scaleRepBuf_.Get<float>();
+        LocalTensor<ScaleT> rawScale = rawScaleBuf_.Get<ScaleT>();
+        DataCopy(rawScale, scaleGm_, static_cast<uint32_t>(patternLen));
+        event_t eventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+        SetFlag<HardEvent::MTE2_V>(eventId);
+        WaitFlag<HardEvent::MTE2_V>(eventId);
+        ConvertToFp32(scaleRep, rawScale, patternLen);
+
+        // 按 patternLen 周期把 scale 展开到整个 tile，后续每轮直接按 [0, len) 取值
+        for (int64_t i = patternLen; i < tileElem_; i += patternLen) {
+            int64_t count = MinI(patternLen, tileElem_ - i);
+            Adds(scaleRep[i], scaleRep, 0.0f, static_cast<uint32_t>(count));
+        }
+    }
+
+    if (!hasZp_) {
+        return;
+    }
+    int64_t zpPattern = periodDim_;
+    if (zpNumel_ > 0 && zpPattern > zpNumel_) {
+        zpPattern = zpNumel_ / ELEM_ALIGN * ELEM_ALIGN;
+    }
+    if (zpPattern > 0) {
+        LocalTensor<float> zpRep = zpRepBuf_.Get<float>();
+        LocalTensor<ZpT> rawZp = rawZpBuf_.Get<ZpT>();
+        DataCopy(rawZp, zpGm_, static_cast<uint32_t>(zpPattern));
+        event_t zpEventId = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+        SetFlag<HardEvent::MTE2_V>(zpEventId);
+        WaitFlag<HardEvent::MTE2_V>(zpEventId);
+        ConvertToFp32(zpRep, rawZp, zpPattern);
+        for (int64_t i = zpPattern; i < tileElem_; i += zpPattern) {
+            int64_t count = MinI(zpPattern, tileElem_ - i);
+            Adds(zpRep[i], zpRep, 0.0f, static_cast<uint32_t>(count));
+        }
+    }
+}
+
+template <typename UpdT, typename ScaleT, typename ZpT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZpT>::CopyRange(int64_t offset, int64_t len)
+{
+    int64_t done = 0;
+    while (done < len) {
+        int64_t cur = MinI(len - done, tileElem_);
+        int64_t pos = offset + done;
+        LocalTensor<int8_t> inTensor = copyInQue_.AllocTensor<int8_t>();
+        DataCopy(inTensor, varGm_[pos], static_cast<uint32_t>(cur));
+        copyInQue_.EnQue(inTensor);
+        LocalTensor<int8_t> srcTensor = copyInQue_.DeQue<int8_t>();
+        // int8 -> half -> int8 逐位无损，借用 vector 通路完成 UB 内中转
+        LocalTensor<half> halfTensor = halfBuf_.Get<half>();
+        Cast(halfTensor, srcTensor, RoundMode::CAST_NONE, static_cast<uint32_t>(cur));
+        LocalTensor<int8_t> outTensor = copyOutQue_.AllocTensor<int8_t>();
+        Cast(outTensor, halfTensor, RoundMode::CAST_RINT, static_cast<uint32_t>(cur));
+        copyOutQue_.EnQue(outTensor);
+        LocalTensor<int8_t> doneTensor = copyOutQue_.DeQue<int8_t>();
+        DataCopy(outGm_[pos], doneTensor, static_cast<uint32_t>(cur));
+        copyOutQue_.FreeTensor(doneTensor);
+        copyInQue_.FreeTensor(srcTensor);
+        done += cur;
+    }
+}
+
+template <typename UpdT, typename ScaleT, typename ZpT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZpT>::DoUpdate(int64_t srcOffset, int64_t dstOffset,
+                                                                      int64_t len, int64_t phase)
+{
+    LocalTensor<UpdT> inTensor = updInQue_.AllocTensor<UpdT>();
+    DataCopy(inTensor, updGm_[srcOffset], static_cast<uint32_t>(len));
+    updInQue_.EnQue(inTensor);
+    LocalTensor<UpdT> updTensor = updInQue_.DeQue<UpdT>();
+
+    LocalTensor<float> scaleRep = scaleRepBuf_.Get<float>();
+    LocalTensor<float> scaleOp = scaleRep;
+    if (repeatMode_) {
+        // 展开缓冲是 W 周期序列，按本轮相位取起点；相位为 0 时偏移为 0，行为与之前一致
+        scaleOp = scaleRep[phase];
+    } else {
+        // 量化轴长度大于单轮 tile 时无法预先展开，按需装载 [phase, phase + len)
+        LoadPattern(scaleGm_, scaleRep, rawScaleBuf_, phase, len, scaleNumel_);
+    }
+
+    LocalTensor<float> fp32Tensor = fp32Buf_.Get<float>();
+    Cast(fp32Tensor, updTensor, RoundMode::CAST_NONE, static_cast<uint32_t>(len));
+    // reciprocal_scale 决定走 MUL 还是 DIV，对应内置算子的 DivMode 分支
+    if (mulMode_ != 0) {
+        Mul(fp32Tensor, fp32Tensor, scaleOp, static_cast<uint32_t>(len));
+    } else {
+        Div(fp32Tensor, fp32Tensor, scaleOp, static_cast<uint32_t>(len));
+    }
+    if (hasZp_) {
+        LocalTensor<float> zpRep = zpRepBuf_.Get<float>();
+        LocalTensor<float> zpOp = zpRep;
+        if (repeatMode_) {
+            zpOp = zpRep[phase];
+        } else {
+            LoadPattern(zpGm_, zpRep, rawZpBuf_, phase, len, zpNumel_);
+        }
+        Add(fp32Tensor, fp32Tensor, zpOp, static_cast<uint32_t>(len));
+    }
+
+    // fp32 -> int32（就近取偶）-> fp32 -> half -> int8：
+    // 走整数中转，既避开 fp32 直接转 fp16 在 0.5 边界上的二次舍入误差，
+    // 也避开 int32 -> half 的 deq 通路（该通路要求 deq scale，跨芯片版本行为不一致）。
+    LocalTensor<int32_t> int32Tensor = int32Buf_.Get<int32_t>();
+    Cast(int32Tensor, fp32Tensor, RoundMode::CAST_RINT, static_cast<uint32_t>(len));
+    Cast(fp32Tensor, int32Tensor, RoundMode::CAST_NONE, static_cast<uint32_t>(len));
+    LocalTensor<half> halfTensor = halfBuf_.Get<half>();
+    Cast(halfTensor, fp32Tensor, RoundMode::CAST_RINT, static_cast<uint32_t>(len));
+    LocalTensor<int8_t> outTensor = updOutQue_.AllocTensor<int8_t>();
+    Cast(outTensor, halfTensor, RoundMode::CAST_RINT, static_cast<uint32_t>(len));
+    updOutQue_.EnQue(outTensor);
+    LocalTensor<int8_t> doneTensor = updOutQue_.DeQue<int8_t>();
+    DataCopy(outGm_[dstOffset], doneTensor, static_cast<uint32_t>(len));
+    updOutQue_.FreeTensor(doneTensor);
+    updInQue_.FreeTensor(updTensor);
+}
+
+template <typename UpdT, typename ScaleT, typename ZpT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZpT>::DoUpdateRange(int64_t srcOffset, int64_t dstOffset,
+                                                                           int64_t len)
+{
+    int64_t done = 0;
+    while (done < len) {
+        // scale 按 W 周期广播；分核边界可能切在行内，本轮起点相位（不是 0）必须带下去
+        int64_t phase = (dstOffset + done) % periodDim_;
+        int64_t cur = MinI(len - done, tileElem_);
+        if (repeatMode_) {
+            // 展开缓冲长度为 tileElem_，按相位夹紧保证 phase + cur <= tileElem_
+            cur = MinI(cur, tileElem_ - phase);
+        } else {
+            // 非周期模式下块内不能跨越 W 边界，否则 scale 需要回绕
+            cur = MinI(cur, periodDim_ - phase);
+        }
+        DoUpdate(srcOffset + done, dstOffset + done, cur, phase);
+        done += cur;
+    }
+}
+
+template <typename UpdT, typename ScaleT, typename ZpT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZpT>::ProcessRow(int64_t row, int64_t elemLo,
+                                                                        int64_t elemHi)
+{
+    if (elemHi <= elemLo) {
+        return;
+    }
+    int64_t base = row * tailDim_;
+    int64_t sliceIdx = row / axisDim_;
+    int64_t axisRow = row - sliceIdx * axisDim_;
+    int64_t p = sliceIdx / headDim_;
+    int64_t m = sliceIdx - p * headDim_;
+
+    // 更新块在 axis 轴上只覆盖连续的一段行 [axisOffset, axisOffset + B)，
+    // 因此单行要么整行命中更新块，要么整行保持原值，按行二分类即可；
+    // 元素区间只决定这一行内部处理哪一段（分核可能切在行中间）。
+    if (p < updFirstDim_ && p < idxNum_) {
+        int64_t axisOffset = ReadIndex(p);
+        axisOffset = (axisOffset < 0) ? 0 : axisOffset;
+        axisOffset = (axisOffset > axisDim_) ? axisDim_ : axisOffset;
+        int64_t updRows = MinI(updAxisDim_, axisDim_ - axisOffset);
+        if (axisRow >= axisOffset && axisRow < axisOffset + updRows) {
+            int64_t srcRow = (p * headDim_ + m) * updAxisDim_ + (axisRow - axisOffset);
+            int64_t srcElem = srcRow * tailDim_ + elemLo;
+            int64_t segLen = elemHi - elemLo;
+            // updates 形状不合规时源区间可能越界，此时退化为拷贝，避免越界读触发异常
+            if (srcElem >= 0 && (updNumel_ <= 0 || srcElem + segLen <= updNumel_)) {
+                DoUpdateRange(srcElem, base + elemLo, segLen);
+                return;
+            }
+        }
+    }
+    CopyRange(base + elemLo, elemHi - elemLo);
+}
+
+template <typename UpdT, typename ScaleT, typename ZpT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZpT>::Process()
+{
+    if (totalRows_ <= 0 || tailDim_ <= 0 || tileElem_ <= 0 || blockNum_ <= 0 || axisDim_ <= 0 ||
+        periodDim_ <= 0) {
+        return;
+    }
+    // tile 是 W 的整数倍时，scale 的重复模式可一次性展开并复用给所有轮次
+    repeatMode_ = (tileElem_ % periodDim_ == 0);
+    if (repeatMode_) {
+        PrepareRepeat();
+    }
+
+    // 按元素区间连续分核（32 元素对齐，T 与 totalElem 都是 32 的整数倍），
+    // 每个核只写自己负责的元素，核间无写冲突，因此不需要跨核同步；
+    // 分核粒度到元素（而非整行）可以让 axis 维很小时也吃满所有核。
+    int64_t totalElem = totalRows_ * tailDim_;
+    int64_t perCore = (totalElem + blockNum_ - 1) / blockNum_;
+    perCore = (perCore + ELEM_ALIGN - 1) / ELEM_ALIGN * ELEM_ALIGN;
+    int64_t elemBegin = blockIdx_ * perCore;
+    if (elemBegin >= totalElem) {
+        return;
+    }
+    int64_t elemEnd = MinI(totalElem, elemBegin + perCore);
+
+    int64_t rowBegin = elemBegin / tailDim_;
+    int64_t rowEnd = (elemEnd - 1) / tailDim_;
+    for (int64_t row = rowBegin; row <= rowEnd; ++row) {
+        int64_t base = row * tailDim_;
+        int64_t elemLo = MaxI(elemBegin - base, 0);
+        int64_t elemHi = MinI(elemEnd - base, tailDim_);
+        ProcessRow(row, elemLo, elemHi);
+    }
+}
+
+} // namespace NsQuantUpdateScatter
+#endif // QUANTUPDATESCATTER_H
+
+

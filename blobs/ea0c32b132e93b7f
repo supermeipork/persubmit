@@ -1,0 +1,41 @@
+/*!
+ * \file p_relu_grad_update_infershape.cpp
+ * \brief PReluGradUpdate 算子形状推导实现
+ *
+ * dx 与 update 均与 features 同形：
+ *   dx     = features > 0 ? grads : weights_bc * grads
+ *   update = features > 0 ? 0     : features * grads
+ * grads / features 形状相同，weights 为 [C]，不参与输出形状推导。
+ */
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+
+using namespace ge;
+
+namespace ops {
+
+static ge::graphStatus InferShapePReluGradUpdate(gert::InferShapeContext* context)
+{
+    // features 是 input 1；grads 与 features 同形，作为兜底
+    const gert::Shape* featureShape = context->GetInputShape(1);
+    if (featureShape == nullptr) {
+        featureShape = context->GetInputShape(0);
+    }
+    if (featureShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+
+    for (size_t i = 0; i < 2; i++) {
+        gert::Shape* outputShape = context->GetOutputShape(i);
+        if (outputShape == nullptr) {
+            return ge::GRAPH_FAILED;
+        }
+        *outputShape = *featureShape;
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(PReluGradUpdate).InferShape(InferShapePReluGradUpdate);
+
+} // namespace ops

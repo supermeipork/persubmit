@@ -1,0 +1,254 @@
+/*!
+ * \file strided_slice_grad_tiling.cpp
+ * \brief StridedSliceGrad 算子 Tiling 实现
+ */
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/strided_slice_grad_tiling_data.h"
+#include "../op_kernel/strided_slice_grad_tiling_key.h"
+
+namespace optiling {
+
+using Ops::Base::CeilDiv;
+
+constexpr uint32_t WS_SYS_SIZE = 0U;
+// UB 预留：TQue 元数据 / 对齐 / 系统开销，避免恰好打满 UB_SIZE
+constexpr int64_t UB_RESERVED_SIZE = 8192;
+// kernel 侧共 2 个 TQue（dy 输入、y 输出），每个 TQue 双缓冲
+constexpr int64_t TQUE_NUM = 2;
+constexpr int64_t BUFFER_NUM = 2;
+// ubFactor 的元素粒度对齐：既保证每份 buffer 32B 对齐，也保证 kernel 侧 UB->UB 拷贝按 32B
+// 向上取整后不越过 buffer 边界（32B == 8 个 fp32 / 16 个 fp16，64 是二者的公倍数）
+constexpr int64_t TILE_ELEM_ALIGN = 64;
+// kernel 侧数组上限，与 op_kernel/strided_slice_grad.h 的 MAX_RANK 保持一致
+constexpr int64_t MAX_RANK = 8;
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    // 本算子各核写不相交的 y 区间、不做跨核同步，因此只需要系统 workspace
+    currentWorkspace[0] = WS_SYS_SIZE;
+    return ge::GRAPH_SUCCESS;
+}
+
+/*!
+ * \brief schMode -> tilingKey（与 op_kernel/strided_slice_grad_tiling_key.h 的模板参数一一对应）
+ *
+ * 用常量展开而不是把运行期变量塞进 GET_TPL_TILING_KEY，避免不同 CANN 版本宏展开差异。
+ */
+static uint64_t GetTilingKeyByMode(uint32_t schMode)
+{
+    switch (schMode) {
+        case 0U:
+            return GET_TPL_TILING_KEY(STRIDEDSLICEGRAD_TPL_SCH_MODE_0);
+        case 1U:
+            return GET_TPL_TILING_KEY(STRIDEDSLICEGRAD_TPL_SCH_MODE_1);
+        case 2U:
+            return GET_TPL_TILING_KEY(STRIDEDSLICEGRAD_TPL_SCH_MODE_2);
+        case 3U:
+            return GET_TPL_TILING_KEY(STRIDEDSLICEGRAD_TPL_SCH_MODE_3);
+        case 4U:
+            return GET_TPL_TILING_KEY(STRIDEDSLICEGRAD_TPL_SCH_MODE_4);
+        default:
+            return GET_TPL_TILING_KEY(STRIDEDSLICEGRAD_TPL_SCH_MODE_5);
+    }
+}
+
+static ge::graphStatus StridedSliceGradTilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize;
+    int64_t coreNum;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+
+    OP_CHECK_IF(
+        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    StridedSliceGradTilingData* tiling = context->GetTilingData<StridedSliceGradTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+
+    // ---- y 的元素总数：形状由 infershape 从 shape 输入的值推出，tiling 直接取用 ----
+    auto yShapePtr = context->GetOutputShape(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, yShapePtr);
+    const auto& yShape = yShapePtr->GetStorageShape();
+    int64_t rank = static_cast<int64_t>(yShape.GetDimNum());
+    int64_t totalNum = 1;
+    if (rank > MAX_RANK) {
+        // TF 的 grad 只处理 rank<=8（更高 rank 结果本身无定义），这里按空 tensor 处理而不是报错，
+        // 避免把一次“无定义输入”升级成整个算子失败
+        OP_LOGW(context, "rank %ld exceeds supported %ld, treat as empty tensor", rank, MAX_RANK);
+        rank = MAX_RANK;
+        totalNum = 0;
+    } else {
+        for (int64_t i = 0; i < rank; ++i) {
+            int64_t dim = yShape.GetDim(static_cast<size_t>(i));
+            if (dim <= 0) {
+                // 空 tensor 或运行时动态维（-1）：按空 tensor 处理，kernel 侧直接返回
+                totalNum = 0;
+                break;
+            }
+            totalNum *= dim;
+        }
+    }
+
+    // 兜底：infershape 没拿到 shape 的值时，输出 shape 会是未知 rank，此时 tiling 再试一次
+    // 直接读 shape 输入（只有 GE 该输入是常量/已声明数据依赖时才拿得到主机地址，拿不到就跳过）
+    if (rank <= 0) {
+        auto shapeTensor = context->GetInputTensor(0);
+        if (shapeTensor != nullptr) {
+            // 同上：GetData 是模板函数，按 dtype 取指针后判空
+            const int64_t r = static_cast<int64_t>(shapeTensor->GetShapeSize());
+            const bool isInt64 = (shapeTensor->GetDataType() == ge::DT_INT64);
+            const int64_t* dims64 = isInt64 ? shapeTensor->GetData<int64_t>() : nullptr;
+            const int32_t* dims32 = isInt64 ? nullptr : shapeTensor->GetData<int32_t>();
+            if (r > 0 && r <= MAX_RANK && (dims64 != nullptr || dims32 != nullptr)) {
+                totalNum = 1;
+                for (int64_t i = 0; i < r; ++i) {
+                    const int64_t dim = isInt64 ? dims64[i] : static_cast<int64_t>(dims32[i]);
+                    if (dim <= 0) {
+                        totalNum = 0;
+                        break;
+                    }
+                    totalNum *= dim;
+                }
+                rank = r;
+            }
+        }
+    }
+
+    // ---- slice spec 长度 = begin 输入的元素个数 ----
+    auto beginShapePtr = context->GetInputShape(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, beginShapePtr);
+    const auto& beginShape = beginShapePtr->GetStorageShape();
+    int64_t specLen = (beginShape.GetDimNum() > 0) ? beginShape.GetDim(0) : 0;
+
+    // ---- 5 个 mask 属性（属性不会下发到 kernel，必须随 tiling 传）----
+    int64_t beginMask = 0;
+    int64_t endMask = 0;
+    int64_t ellipsisMask = 0;
+    int64_t newAxisMask = 0;
+    int64_t shrinkAxisMask = 0;
+    auto attrs = context->GetAttrs();
+    if (attrs != nullptr) {
+        const int64_t* v = attrs->GetInt(0);
+        if (v != nullptr) {
+            beginMask = *v;
+        }
+        v = attrs->GetInt(1);
+        if (v != nullptr) {
+            endMask = *v;
+        }
+        v = attrs->GetInt(2);
+        if (v != nullptr) {
+            ellipsisMask = *v;
+        }
+        v = attrs->GetInt(3);
+        if (v != nullptr) {
+            newAxisMask = *v;
+        }
+        v = attrs->GetInt(4);
+        if (v != nullptr) {
+            shrinkAxisMask = *v;
+        }
+    }
+
+    // ---- dtype -> schMode：数据宽度决定 UB 预算，索引宽度决定 kernel 实例 ----
+    auto dyDesc = context->GetInputDesc(4);
+    auto idxDesc = context->GetInputDesc(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, dyDesc);
+    OP_CHECK_NULL_WITH_CONTEXT(context, idxDesc);
+    const ge::DataType dataType = dyDesc->GetDataType();
+    const ge::DataType indexType = idxDesc->GetDataType();
+
+    uint32_t schMode = 1U; // 默认按 fp32 + int32
+    int64_t typeSize = 4;
+    if (dataType == ge::DT_FLOAT16) {
+        schMode = 0U;
+        typeSize = 2;
+    } else if (dataType == ge::DT_BF16) {
+        schMode = 2U;
+        typeSize = 2;
+    }
+    if (indexType == ge::DT_INT64) {
+        schMode += 3U;
+    }
+    const uint64_t tilingKey = GetTilingKeyByMode(schMode);
+
+    tiling->rank = rank;
+    tiling->specLen = specLen;
+    tiling->beginMask = beginMask;
+    tiling->endMask = endMask;
+    tiling->ellipsisMask = ellipsisMask;
+    tiling->newAxisMask = newAxisMask;
+    tiling->shrinkAxisMask = shrinkAxisMask;
+
+    if (totalNum <= 0) {
+        tiling->totalNum = 0;
+        tiling->blockFactor = 0;
+        tiling->ubFactor = 0;
+        context->SetBlockDim(1);
+        context->SetTilingKey(tilingKey);
+        return ge::GRAPH_SUCCESS;
+    }
+
+    // ---- ubFactor：每元素 UB 占用 = 2 个 TQue × 双缓冲 × dtype 字节 ----
+    const int64_t bytesPerElem = TQUE_NUM * BUFFER_NUM * typeSize;
+    const int64_t availUb = static_cast<int64_t>(ubSize) - UB_RESERVED_SIZE;
+    int64_t ubFactor = availUb / bytesPerElem;
+    ubFactor = ubFactor / TILE_ELEM_ALIGN * TILE_ELEM_ALIGN;
+    if (ubFactor < TILE_ELEM_ALIGN) {
+        ubFactor = TILE_ELEM_ALIGN;
+    }
+
+    // ---- 多核切分：按元素均分，kernel 侧再按行边界对齐（行边界依赖 begin/end/strides 的值，
+    //       host 读不到设备数据，所以这里只能按元素切，对齐留给 kernel）----
+    int64_t blockFactor = CeilDiv(totalNum, coreNum);
+    int64_t blockDim = CeilDiv(totalNum, blockFactor);
+    if (blockDim < 1) {
+        blockDim = 1;
+    }
+    if (blockDim > coreNum) {
+        blockDim = coreNum;
+    }
+
+    tiling->totalNum = totalNum;
+    tiling->blockFactor = blockFactor;
+    tiling->ubFactor = ubFactor;
+
+    context->SetBlockDim(static_cast<uint32_t>(blockDim));
+    context->SetTilingKey(tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForStridedSliceGrad([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct StridedSliceGradCompileInfo {};
+
+IMPL_OP_OPTILING(StridedSliceGrad).Tiling(StridedSliceGradTilingFunc).TilingParse<StridedSliceGradCompileInfo>(TilingParseForStridedSliceGrad);
+
+} // namespace optiling
+
+

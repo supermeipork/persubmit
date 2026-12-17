@@ -1,0 +1,85 @@
+#include "confusion_transpose_d.h"
+using namespace AscendC;
+
+template <uint32_t kBytes, uint32_t kElems, uint32_t kElem, bool kAligned>
+__aicore__ inline void RunFastGather(GM_ADDR x, GM_ADDR y, GM_ADDR tiling) {
+    // Bank-group conflict-free UB offsets: in=+0 (BG0), out=+768 (+256 mod 512, BG1), off=+1536 (BG0, read with in via Gather)
+    LocalTensor<uint8_t> in(TPosition::VECIN, 0U, 512U);
+    LocalTensor<uint8_t> out(TPosition::VECOUT, 768U, 512U);
+    LocalTensor<uint32_t> off(TPosition::VECIN, 1536U, 128U);
+    GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x, kBytes);
+    GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y, kBytes);
+    GlobalTensor<uint32_t> gt; gt.SetGlobalBuffer((__gm__ uint32_t*)tiling, kElems);
+    if constexpr (kAligned) {
+        DataCopyParams cpIn{1, static_cast<uint16_t>(kBytes / 32U), 0, 0};
+        DataCopyParams cpTb{1, static_cast<uint16_t>((kElems * 4U + 31U) / 32U), 0, 0};
+        DataCopy(in, gx, cpIn);
+        DataCopy(off, gt, cpTb);
+    } else {
+        DataCopyExtParams pIn{1, kBytes, 0, 0, 0};
+        DataCopyPadExtParams<uint8_t> pad{false, 0, 0, 0};
+        DataCopyPad(in, gx, pIn, pad);
+        DataCopyParams cpTb{1, static_cast<uint16_t>((kElems * 4U + 31U) / 32U), 0, 0};
+        DataCopy(off, gt, cpTb);
+    }
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    if constexpr (kElem == 2U) {
+        Gather(out.ReinterpretCast<uint16_t>(), in.ReinterpretCast<uint16_t>(), off, 0, kElems);
+    } else {
+        Gather(out.ReinterpretCast<uint32_t>(), in.ReinterpretCast<uint32_t>(), off, 0, kElems);
+    }
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID1);
+    WaitFlag<HardEvent::V_MTE3>(EVENT_ID1);
+    if constexpr (kAligned) {
+        DataCopyParams cpOut{1, static_cast<uint16_t>(kBytes / 32U), 0, 0};
+        DataCopy(gy, out, cpOut);
+    } else {
+        DataCopyExtParams pOut{1, kBytes, 0, 0, 0};
+        DataCopyPad(gy, out, pOut);
+    }
+}
+
+template <uint32_t schMode>
+__global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling) {
+    REGISTER_TILING_DEFAULT(ConfusionTransposeDTilingData);
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    (void)workspace;
+    if constexpr (schMode == 0U) {
+        RunFastGather<480U, 120U, 4U, true>(x, y, tiling);
+    } else if constexpr (schMode == 1U) {
+        RunFastGather<256U, 128U, 2U, true>(x, y, tiling);
+    } else if constexpr (schMode == 2U) {
+        RunFastGather<48U, 24U, 2U, false>(x, y, tiling);
+    } else if constexpr (schMode == 3U) {
+        GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x);
+        GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y);
+        LocalTensor<uint8_t> uIn(TPosition::VECIN, 0U, 128U);
+        LocalTensor<uint8_t> uOut(TPosition::VECOUT, 256U, 128U);
+        DataCopyParams cp{1, 4, 0, 0};
+        DataCopy(uIn, gx[0], cp);
+        SetFlag<HardEvent::MTE2_S>(EVENT_ID0); WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+        const __ubuf__ uint64_t* __restrict__ qIn = (const __ubuf__ uint64_t*)uIn.GetPhyAddr();
+        __ubuf__ uint64_t* __restrict__ pOut64 = (__ubuf__ uint64_t*)uOut.GetPhyAddr();
+        uint64_t w0=qIn[0],w1=qIn[1],w2=qIn[2],w3=qIn[3],w4=qIn[4],w5=qIn[5],w6=qIn[6],w7=qIn[7];
+        uint64_t w8=qIn[8],w9=qIn[9],wa=qIn[10],wb=qIn[11],wc=qIn[12],wd=qIn[13],we=qIn[14],wf=qIn[15];
+        #define SW(A,B,SH,M) do{uint64_t xx=(((A)>>(SH))^(B))&(M);(A)^=(xx<<(SH));(B)^=xx;}while(0)
+        #define T88(I0,I1,I2,I3,I4,I5,I6,I7,OK) do{ \
+            SW(I0,I1,8,0x00FF00FF00FF00FFULL); SW(I2,I3,8,0x00FF00FF00FF00FFULL); \
+            SW(I4,I5,8,0x00FF00FF00FF00FFULL); SW(I6,I7,8,0x00FF00FF00FF00FFULL); \
+            SW(I0,I2,16,0x0000FFFF0000FFFFULL); SW(I1,I3,16,0x0000FFFF0000FFFFULL); \
+            SW(I4,I6,16,0x0000FFFF0000FFFFULL); SW(I5,I7,16,0x0000FFFF0000FFFFULL); \
+            SW(I0,I4,32,0x00000000FFFFFFFFULL); SW(I1,I5,32,0x00000000FFFFFFFFULL); \
+            SW(I2,I6,32,0x00000000FFFFFFFFULL); SW(I3,I7,32,0x00000000FFFFFFFFULL); \
+            pOut64[0*2+(OK)]=I0; pOut64[1*2+(OK)]=I1; pOut64[2*2+(OK)]=I2; pOut64[3*2+(OK)]=I3; \
+            pOut64[4*2+(OK)]=I4; pOut64[5*2+(OK)]=I5; pOut64[6*2+(OK)]=I6; pOut64[7*2+(OK)]=I7; \
+        }while(0)
+        T88(w0,w1,w2,w3,w4,w5,w6,w7,0); T88(w8,w9,wa,wb,wc,wd,we,wf,1);
+        #undef T88
+        #undef SW
+        SetFlag<HardEvent::S_MTE3>(EVENT_ID0); WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+        DataCopy(gy[0], uOut, cp);
+    } else if constexpr (schMode == 4U) {
+        RunFastGather<70U, 35U, 2U, false>(x, y, tiling);
+    }
+}

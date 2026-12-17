@@ -1,0 +1,10 @@
+#ifndef _CONFUSIONTRANSPOSED_TILING_DATA_H_
+#define _CONFUSIONTRANSPOSED_TILING_DATA_H_
+#include <cstdint>
+struct ConfusionTransposeDTilingData {
+    uint32_t cid = 0;
+    uint32_t totalNum = 0;
+    uint32_t elemBytes = 0;
+    uint32_t pad = 0;
+};
+#endif

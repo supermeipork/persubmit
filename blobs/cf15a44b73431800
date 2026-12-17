@@ -1,0 +1,351 @@
+/*!
+ * \file multilabel_margin_loss.h
+ * \brief MultilabelMarginLoss 算子 kernel 类定义
+ *
+ * 语义对齐 910B 内置 TBE 版 MultilabelMarginLoss（见 samples/reference.py）：
+ *   1) cnt[j] = target 行中"首个负值之前"、取值落在 [0, C) 的 j 的出现次数；
+ *      is_target 输出即为 cnt（int32，出现次数，而不是 0/1 标记）。
+ *   2) loss_i = 1/C * sum_{j: cnt[j]==0} sum_{l: cnt[l]>0} cnt[l] * max(0, 1 + x[j] - x[l])
+ *      （与"按 target 位置逐个展开"完全等价，只是用出现次数做了加权合并）。
+ *   3) 比较方式统一为逻辑值比较（max(0, ...) / 掩码），不使用位运算比较。
+ *
+ * 实现要点：
+ *   - 每行 x、cnt 常驻 UB，类别维度按 chunkSize 分块做向量双重视循环：
+ *       acc[j] = sum_{l: cnt[l]>0} cnt[l] * max(0, 1 + x[j] - x[l])
+ *     分块结束后乘"非目标类掩码"再规约，得到该行 loss。
+ *   - 规约采用 32B 对齐的分级 Add（最后 8 个元素标量求合），避免非对齐向量起始地址，
+ *     同时保持接近树形求和的精度。
+ *   - 所有 GM 搬运使用 DataCopyPad，天然支持非 32B 对齐的行首地址。
+ */
+
+#ifndef MULTILABELMARGINLOSS_H
+#define MULTILABELMARGINLOSS_H
+
+#include <type_traits>
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "multilabel_margin_loss_tiling_data.h"
+/* 必须包含 tiling_key.h：工具链在 TPL_PRE 阶段扫描本编译单元内的 ASCENDC_TPL_* 声明来生成
+ * TEMPLATE_PARAMS；一旦缺失，kernel 入口会被当作普通函数调用（模板实参无法推导），编译失败。 */
+#include "multilabel_margin_loss_tiling_key.h"
+
+namespace NsMultilabelMarginLoss {
+using namespace AscendC;
+
+constexpr int32_t MML_RED_NONE = 0;
+constexpr int32_t MML_RED_MEAN = 1;
+constexpr int32_t MML_RED_SUM = 2;
+
+__aicore__ inline int64_t MmlAlignUp(int64_t value, int64_t align)
+{
+    return (value + align - 1) / align * align;
+}
+
+template <typename T>
+class MultilabelMarginLoss {
+public:
+    __aicore__ inline MultilabelMarginLoss(){};
+
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR target, GM_ADDR y, GM_ADDR is_target,
+                                const MultilabelMarginLossTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline void LoadXRow(uint32_t rowBase);
+    __aicore__ inline void BuildCounts(uint32_t row);
+    __aicore__ inline float ProcessChunk(uint32_t rowBase, int64_t base, int32_t len);
+    __aicore__ inline float ReduceAcc(int32_t padLen);
+    __aicore__ inline float ProcessRow(uint32_t row);
+    __aicore__ inline void WriteY(uint32_t index, float value);
+
+private:
+    TPipe pipe_;
+
+    TBuf<TPosition::VECCALC> xBuf_;      /* 本行 x（float32） */
+    TBuf<TPosition::VECCALC> cntBuf_;    /* 本行各类别出现次数（float32） */
+    TBuf<TPosition::VECCALC> accBuf_;    /* 分块累加器 */
+    TBuf<TPosition::VECCALC> tmpBuf_;    /* 内层临时 */
+    TBuf<TPosition::VECCALC> maskBuf_;   /* 非目标类掩码 / is_target 输出复用（不同时使用） */
+    TBuf<TPosition::VECCALC> tgtBuf_;    /* target 行分块 */
+    TBuf<TPosition::VECCALC> stageBuf_;  /* fp16/bf16 搬运暂存 */
+    TBuf<TPosition::VECCALC> yBuf_;      /* 标量输出暂存 */
+
+    GlobalTensor<T> xGm_;
+    GlobalTensor<int32_t> tgtGm_;
+    GlobalTensor<T> yGm_;
+    GlobalTensor<int32_t> isTargetGm_;
+
+    LocalTensor<float> xLocal_;
+    LocalTensor<float> cntLocal_;
+    LocalTensor<float> accLocal_;
+    LocalTensor<float> tmpLocal_;
+    LocalTensor<float> maskLocal_;
+    LocalTensor<int32_t> outLocal_;
+    LocalTensor<int32_t> tgtLocal_;
+    LocalTensor<float> yStage_;
+    LocalTensor<T> yOut_;
+
+    int64_t totalRows_ = 0;
+    int64_t classNum_ = 0;
+    int64_t targetNum_ = 0;
+    int64_t chunkSize_ = 0;
+    int64_t targetChunk_ = 0;
+    int64_t classAlign_ = 0;
+    int64_t xStageLen_ = 0;
+    int32_t reduction_ = MML_RED_MEAN;
+    int64_t rowStart_ = 0;
+    int64_t rowEnd_ = 0;
+};
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::Init(GM_ADDR x, GM_ADDR target, GM_ADDR y, GM_ADDR is_target,
+                                                     const MultilabelMarginLossTilingData* tilingData)
+{
+    totalRows_ = tilingData->totalRows;
+    classNum_ = tilingData->classNum;
+    targetNum_ = tilingData->targetNum;
+    chunkSize_ = tilingData->chunkSize;
+    targetChunk_ = tilingData->targetChunk;
+    reduction_ = static_cast<int32_t>(tilingData->reduction);
+
+    xGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(x));
+    tgtGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(target));
+    yGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(y));
+    isTargetGm_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(is_target));
+
+    int64_t blockIdx = static_cast<int64_t>(GetBlockIdx());
+    rowStart_ = blockIdx * tilingData->rowsPerCore;
+    rowEnd_ = rowStart_ + tilingData->rowsPerCore;
+    if (rowStart_ > totalRows_) {
+        rowStart_ = totalRows_;
+    }
+    if (rowEnd_ > totalRows_) {
+        rowEnd_ = totalRows_;
+    }
+
+    classAlign_ = MmlAlignUp((classNum_ < MML_ALIGN_ELEM) ? MML_ALIGN_ELEM : classNum_, MML_ALIGN_ELEM);
+    xStageLen_ = (classNum_ < MML_MAX_TGT_CHUNK) ? classNum_ : MML_MAX_TGT_CHUNK;
+    xStageLen_ = MmlAlignUp((xStageLen_ < MML_ALIGN_ELEM) ? MML_ALIGN_ELEM : xStageLen_, MML_ALIGN_ELEM);
+
+    pipe_.InitBuffer(xBuf_, static_cast<uint32_t>(classAlign_ * 4));
+    pipe_.InitBuffer(cntBuf_, static_cast<uint32_t>(classAlign_ * 4));
+    pipe_.InitBuffer(accBuf_, static_cast<uint32_t>(chunkSize_ * 4));
+    pipe_.InitBuffer(tmpBuf_, static_cast<uint32_t>(chunkSize_ * 4));
+    pipe_.InitBuffer(maskBuf_, static_cast<uint32_t>(chunkSize_ * 4));
+    pipe_.InitBuffer(tgtBuf_, static_cast<uint32_t>(MmlAlignUp(targetChunk_ * 4, 32)));
+    pipe_.InitBuffer(yBuf_, 64);
+    if constexpr (!std::is_same<T, float>::value) {
+        pipe_.InitBuffer(stageBuf_, static_cast<uint32_t>(MmlAlignUp(xStageLen_ * sizeof(T), 32)));
+    }
+
+    xLocal_ = xBuf_.Get<float>();
+    cntLocal_ = cntBuf_.Get<float>();
+    accLocal_ = accBuf_.Get<float>();
+    tmpLocal_ = tmpBuf_.Get<float>();
+    maskLocal_ = maskBuf_.Get<float>();
+    outLocal_ = maskBuf_.Get<int32_t>();
+    tgtLocal_ = tgtBuf_.Get<int32_t>();
+    yStage_ = yBuf_.Get<float>();
+    /* 标量输出暂存：强制放在 32B 偏移处，既满足 DataCopyPad 的 UB 32B 对齐要求，
+     * 也避免与 yStage_（占前 32B）在同一向量指令内重叠 */
+    yOut_ = yBuf_.Get<T>()[static_cast<uint32_t>(32 / sizeof(T))];
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::Process()
+{
+    const float classNumF = static_cast<float>(classNum_);
+    float total = 0.0f;
+    for (int64_t row = rowStart_; row < rowEnd_; ++row) {
+        float rowLoss = ProcessRow(static_cast<uint32_t>(row));
+        if (reduction_ == MML_RED_NONE) {
+            /* loss = rowSum / C */
+            WriteY(static_cast<uint32_t>(row), rowLoss / classNumF);
+        } else {
+            total += rowLoss;
+        }
+    }
+
+    if (reduction_ == MML_RED_MEAN) {
+        /* mean = (sum_i rowSum_i) / (C * N)；N==0 时与 np.mean(空) 一致地得到 nan */
+        if (GetBlockIdx() == 0) {
+            WriteY(0U, total / (classNumF * static_cast<float>(totalRows_)));
+        }
+    } else if (reduction_ == MML_RED_SUM) {
+        /* sum = (sum_i rowSum_i) / C */
+        if (GetBlockIdx() == 0) {
+            WriteY(0U, total / classNumF);
+        }
+    }
+}
+
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::LoadXRow(uint32_t rowBase)
+{
+    if constexpr (std::is_same<T, float>::value) {
+        /* 数据量单位为 Byte，DataCopyPad 允许非 32B 整数倍长度 */
+        DataCopyExtParams cpIn{1, static_cast<uint32_t>(classNum_) * static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
+        DataCopyPadExtParams<float> padIn{false, 0, 0, 0};
+        DataCopyPad(xLocal_, xGm_[rowBase], cpIn, padIn);
+        PipeBarrier<PIPE_ALL>();
+    } else {
+        LocalTensor<T> stage = stageBuf_.Get<T>();
+        int64_t copied = 0;
+        while (copied < classNum_) {
+            int64_t len = classNum_ - copied;
+            if (len > xStageLen_) {
+                len = xStageLen_;
+            }
+            uint32_t copyLen = static_cast<uint32_t>(len);
+            DataCopyExtParams cpIn{1, copyLen * static_cast<uint32_t>(sizeof(T)), 0, 0, 0};
+            DataCopyPadExtParams<T> padIn{false, 0, 0, 0};
+            DataCopyPad(stage, xGm_[rowBase + static_cast<uint32_t>(copied)], cpIn, padIn);
+            PipeBarrier<PIPE_ALL>();
+            Cast(xLocal_[static_cast<uint32_t>(copied)], stage, RoundMode::CAST_NONE, static_cast<int32_t>(len));
+            PipeBarrier<PIPE_ALL>();
+            copied += len;
+        }
+    }
+}
+
+/* 统计 target 行前缀（首个负值之前）中各类别出现次数，写入 cntLocal_ */
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::BuildCounts(uint32_t row)
+{
+    uint32_t rowBase = row * static_cast<uint32_t>(targetNum_);
+    bool stopped = false;
+    for (int64_t base = 0; base < targetNum_ && !stopped; base += targetChunk_) {
+        int64_t len = targetNum_ - base;
+        if (len > targetChunk_) {
+            len = targetChunk_;
+        }
+        int32_t copyLen = static_cast<int32_t>(len);
+        DataCopyExtParams cpTgt{1, static_cast<uint32_t>(copyLen) * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
+        DataCopyPadExtParams<int32_t> padTgt{false, 0, 0, 0};
+        DataCopyPad(tgtLocal_, tgtGm_[rowBase + static_cast<uint32_t>(base)], cpTgt, padTgt);
+        PipeBarrier<PIPE_ALL>();
+
+        for (int32_t i = 0; i < copyLen; ++i) {
+            int32_t label = tgtLocal_.GetValue(static_cast<uint32_t>(i));
+            if (label < 0) {
+                stopped = true;
+                break;
+            }
+            if (static_cast<int64_t>(label) < classNum_) {
+                uint32_t idx = static_cast<uint32_t>(label);
+                cntLocal_.SetValue(idx, cntLocal_.GetValue(idx) + 1.0f);
+            }
+        }
+        PipeBarrier<PIPE_ALL>();
+    }
+}
+
+/* 单个类别分块的双重视循环 + 掩码规约 + is_target 输出，返回该分块对 loss 的贡献 */
+template <typename T>
+__aicore__ inline float MultilabelMarginLoss<T>::ProcessChunk(uint32_t rowBase, int64_t base, int32_t len)
+{
+    uint32_t baseOff = static_cast<uint32_t>(base);
+    LocalTensor<float> xBase = xLocal_[baseOff];
+
+    /* 非目标类掩码：cnt==0 -> 1.0，否则 0.0（逻辑值比较） */
+    Mins(maskLocal_, cntLocal_[baseOff], 1.0f, len);
+    Muls(maskLocal_, maskLocal_, -1.0f, len);
+    Adds(maskLocal_, maskLocal_, 1.0f, len);
+
+    int32_t padLen = 8;
+    while (padLen < len) {
+        padLen <<= 1;
+    }
+    /* 补齐段一并清零，规约时可直接参与计算 */
+    Duplicate(accLocal_, 0.0f, padLen);
+
+    for (int64_t l = 0; l < classNum_; ++l) {
+        float weight = cntLocal_.GetValue(static_cast<uint32_t>(l));
+        if (!(weight > 0.0f)) {
+            continue;
+        }
+        float xl = xLocal_.GetValue(static_cast<uint32_t>(l));
+        Adds(tmpLocal_, xBase, 1.0f - xl, len);
+        Maxs(tmpLocal_, tmpLocal_, 0.0f, len);
+        Muls(tmpLocal_, tmpLocal_, weight, len);
+        Add(accLocal_, accLocal_, tmpLocal_, len);
+    }
+    Mul(accLocal_, accLocal_, maskLocal_, len);
+
+    float part = ReduceAcc(padLen);
+
+    /* is_target 输出：maskBuf_ 中的 float 掩码已被 Mul 消费，可复用为 int32 输出缓冲 */
+    for (int32_t i = 0; i < len; ++i) {
+        outLocal_.SetValue(static_cast<uint32_t>(i),
+                           static_cast<int32_t>(cntLocal_.GetValue(baseOff + static_cast<uint32_t>(i))));
+    }
+    PipeBarrier<PIPE_ALL>();
+    DataCopyExtParams cpOut{1, static_cast<uint32_t>(len) * static_cast<uint32_t>(sizeof(int32_t)), 0, 0, 0};
+    DataCopyPad(isTargetGm_[rowBase + baseOff], outLocal_, cpOut);
+    PipeBarrier<PIPE_ALL>();
+    return part;
+}
+
+/* 32B 对齐的分级求和：最后 8 个元素用标量累加 */
+template <typename T>
+__aicore__ inline float MultilabelMarginLoss<T>::ReduceAcc(int32_t padLen)
+{
+    int32_t n = padLen;
+    while (n > 8) {
+        int32_t half = n >> 1;
+        Add(accLocal_, accLocal_, accLocal_[static_cast<uint32_t>(half)], half);
+        n = half;
+    }
+    PipeBarrier<PIPE_ALL>();
+    float sum = 0.0f;
+    for (int32_t i = 0; i < 8; ++i) {
+        sum += accLocal_.GetValue(static_cast<uint32_t>(i));
+    }
+    return sum;
+}
+
+template <typename T>
+__aicore__ inline float MultilabelMarginLoss<T>::ProcessRow(uint32_t row)
+{
+    uint32_t rowBase = row * static_cast<uint32_t>(classNum_);
+
+    Duplicate(cntLocal_, 0.0f, static_cast<int32_t>(classAlign_));
+    LoadXRow(rowBase);
+    BuildCounts(row);
+    PipeBarrier<PIPE_ALL>();
+
+    float rowLoss = 0.0f;
+    for (int64_t base = 0; base < classNum_; base += chunkSize_) {
+        int64_t len = classNum_ - base;
+        if (len > chunkSize_) {
+            len = chunkSize_;
+        }
+        rowLoss += ProcessChunk(rowBase, base, static_cast<int32_t>(len));
+    }
+    return rowLoss;
+}
+
+/* 标量输出：none 为每行一个，mean/sum 为单元素 */
+template <typename T>
+__aicore__ inline void MultilabelMarginLoss<T>::WriteY(uint32_t index, float value)
+{
+    yStage_.SetValue(0U, value);
+    PipeBarrier<PIPE_ALL>();
+    if constexpr (std::is_same<T, float>::value) {
+        DataCopyExtParams cpY{1, static_cast<uint32_t>(sizeof(float)), 0, 0, 0};
+        DataCopyPad(yGm_[index], yStage_, cpY);
+    } else {
+        if constexpr (std::is_same<T, bfloat16_t>::value) {
+            Cast(yOut_, yStage_, RoundMode::CAST_RINT, 1);
+        } else {
+            Cast(yOut_, yStage_, RoundMode::CAST_NONE, 1);
+        }
+        PipeBarrier<PIPE_ALL>();
+        DataCopyExtParams cpY{1, static_cast<uint32_t>(sizeof(T)), 0, 0, 0};
+        DataCopyPad(yGm_[index], yOut_, cpY);
+    }
+    PipeBarrier<PIPE_ALL>();
+}
+
+} // namespace NsMultilabelMarginLoss
+#endif // MULTILABELMARGINLOSS_H

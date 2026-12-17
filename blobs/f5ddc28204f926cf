@@ -1,0 +1,29 @@
+/*!
+ * \file p_relu_grad_update_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _PRELUGRADUPDATE_TILING_DATA_H_
+#define _PRELUGRADUPDATE_TILING_DATA_H_
+
+// kernel 侧调度模式：weights 按 [1, C, 1, ...] 沿通道维广播，kernel 需要知道每个 UB tile 内
+// 权重是常量还是随元素变化的周期模板，两种情形的切分方式与向量指令用法完全不同。
+constexpr int64_t PRELUGRADUPDATE_MODE_ROW = 0;     // 一个 tile 落在单个通道块内，权重退化为标量，Muls 即可
+constexpr int64_t PRELUGRADUPDATE_MODE_PATTERN = 1; // 通道块很小，按 C*inner 周期预构造 fp32 权重模板，tile 内按周期向量乘
+
+// 数据类型编码：tilingKey 只区分 half 系 / float 系，bfloat16 与 half 共用 tilingKey，
+// 由该字段在 kernel 入口做一次运行时分派，避免改动 tilingKey 的模板参数声明。
+constexpr int64_t PRELUGRADUPDATE_DTYPE_FP16 = 0;
+constexpr int64_t PRELUGRADUPDATE_DTYPE_FP32 = 1;
+constexpr int64_t PRELUGRADUPDATE_DTYPE_BF16 = 2;
+
+struct PReluGradUpdateTilingData {
+    int64_t totalNum = 0;     // 总元素数量
+    int64_t blockFactor = 1;  // 每个核处理的元素数量
+    int64_t ubFactor = 0;     // 每次 UB 循环处理的元素数量
+    int64_t channelNum = 1;   // 通道数（features 的第 1 维），即 weights 长度
+    int64_t innerSize = 1;    // 单个通道块元素数（features 第 2 维及之后各维乘积）
+    int64_t dataType = 1;     // 见 PRELUGRADUPDATE_DTYPE_*
+    int64_t mode = 0;         // 见 PRELUGRADUPDATE_MODE_*
+};
+#endif

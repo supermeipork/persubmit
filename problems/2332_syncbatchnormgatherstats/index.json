@@ -1,5 +1,65 @@
 [
  {
+  "sid": "6ae87ccb1dac5d235b524e85",
+  "user": "6adb01d03ff2fef7e8affa38",
+  "created": "2026-11-02T12:06:35.529Z",
+  "status": "Runtime Error",
+  "payload_hash": "9392ad1922237ee5",
+  "nfiles": 38,
+  "vis_time": [
+   7.3,
+   8.32,
+   0,
+   0,
+   0
+  ]
+ },
+ {
+  "sid": "6ae8805b1dac5d235b5a285c",
+  "user": "6adb01d03ff2fef7e8affa38",
+  "created": "2026-11-02T12:21:47.499Z",
+  "status": "Runtime Error",
+  "payload_hash": "ca0e696a6995f0d9",
+  "nfiles": 38,
+  "vis_time": [
+   7.22,
+   8.21,
+   0,
+   0,
+   0
+  ]
+ },
+ {
+  "sid": "6ae885731dac5d235b65090e",
+  "user": "6adb01d03ff2fef7e8affa38",
+  "created": "2026-11-02T12:43:31.847Z",
+  "status": "Wrong Answer",
+  "payload_hash": "726a85b919fa2bf2",
+  "nfiles": 38,
+  "vis_time": [
+   7.49,
+   8.18,
+   8.88,
+   10.1,
+   8.69
+  ]
+ },
+ {
+  "sid": "6ae886a91dac5d235b67781d",
+  "user": "6adb01d03ff2fef7e8affa38",
+  "created": "2026-11-02T12:48:41.288Z",
+  "status": "Wrong Answer",
+  "payload_hash": "9bce6ad10d386c6a",
+  "nfiles": 38,
+  "vis_time": [
+   7.55,
+   8.5,
+   8.31,
+   8.58,
+   8.64
+  ]
+ },
+ {
   "sid": "6ae8943f1dac5d235b83c4c5",
   "user": "6ae546be1dac5d235b3a6c76",
   "created": "2026-11-02T13:46:39.382Z",
@@ -90,6 +150,51 @@
   ]
  },
  {
+  "sid": "6ae8bd521dac5d235bd6dc4c",
+  "user": "6aa565792d3dd2c5ae29b004",
+  "created": "2026-11-02T16:41:54.716Z",
+  "status": "Compile Error",
+  "payload_hash": "fe52b7b9d9a64a3d",
+  "nfiles": 38,
+  "vis_time": [
+   0,
+   0,
+   0,
+   0,
+   0
+  ]
+ },
+ {
+  "sid": "6ae93d651dac5d235bb15cb9",
+  "user": "6adb01d03ff2fef7e8affa38",
+  "created": "2026-11-03T01:48:21.754Z",
+  "status": "Wrong Answer",
+  "payload_hash": "d83fcbe870155788",
+  "nfiles": 38,
+  "vis_time": [
+   7.14,
+   8.13,
+   8.18,
+   8.55,
+   8.37
+  ]
+ },
+ {
+  "sid": "6ae94eb81dac5d235bd45dcb",
+  "user": "6adb01d03ff2fef7e8affa38",
+  "created": "2026-11-03T03:02:16.040Z",
+  "status": "Runtime Error",
+  "payload_hash": "021feb30f3bee112",
+  "nfiles": 38,
+  "vis_time": [
+   5.25,
+   5.18,
+   0,
+   0,
+   0
+  ]
+ },
+ {
   "sid": "6ae974cc1dac5d235b253126",
   "user": "6ae546be1dac5d235b3a6c76",
   "created": "2026-11-03T05:44:44.167Z",
@@ -165,6 +270,21 @@
   ]
  },
  {
+  "sid": "6ae97e9b1dac5d235b3c0d63",
+  "user": "6adb01d03ff2fef7e8affa38",
+  "created": "2026-11-03T06:26:35.299Z",
+  "status": "Wrong Answer",
+  "payload_hash": "cab86518281f1d24",
+  "nfiles": 38,
+  "vis_time": [
+   5.32,
+   5.22,
+   4.99,
+   5,
+   5.38
+  ]
+ },
+ {
   "sid": "6ae980e31dac5d235b4149a4",
   "user": "6ae546be1dac5d235b3a6c76",
   "created": "2026-11-03T06:36:19.517Z",
@@ -237,6 +357,21 @@
    0,
    0,
    0
+  ]
+ },
+ {
+  "sid": "6ae988901dac5d235b52b75a",
+  "user": "6adb01d03ff2fef7e8affa38",
+  "created": "2026-11-03T07:09:04.972Z",
+  "status": "Wrong Answer",
+  "payload_hash": "4c063000ad84a4f7",
+  "nfiles": 38,
+  "vis_time": [
+   5.3,
+   5.25,
+   5.23,
+   5.23,
+   5.5
   ]
  },
  {
@@ -507,6 +642,51 @@
    5.39,
    5.43,
    5.5
+  ]
+ },
+ {
+  "sid": "6aea9fff1dac5d235b698f4d",
+  "user": "6adb01d03ff2fef7e8affa38",
+  "created": "2026-11-04T03:01:19.381Z",
+  "status": "Compile Error",
+  "payload_hash": "204457cbd9ee517b",
+  "nfiles": 38,
+  "vis_time": [
+   0,
+   0,
+   0,
+   0,
+   0
+  ]
+ },
+ {
+  "sid": "6aeaa3381dac5d235b708d74",
+  "user": "6adb01d03ff2fef7e8affa38",
+  "created": "2026-11-04T03:15:04.531Z",
+  "status": "Wrong Answer",
+  "payload_hash": "768a78d1040496c0",
+  "nfiles": 38,
+  "vis_time": [
+   5.38,
+   5.46,
+   5.28,
+   5.23,
+   5.4
+  ]
+ },
+ {
+  "sid": "6aeaad911dac5d235b8cb04e",
+  "user": "6adb01d03ff2fef7e8affa38",
+  "created": "2026-11-04T03:59:13.976Z",
+  "status": "Wrong Answer",
+  "payload_hash": "8d542fa912570dc8",
+  "nfiles": 38,
+  "vis_time": [
+   5.37,
+   5.35,
+   5.23,
+   5.32,
+   5.65
   ]
  },
  {
@@ -810,6 +990,21 @@
   ]
  },
  {
+  "sid": "6aec00641dac5d235b1d545a",
+  "user": "6adb01d03ff2fef7e8affa38",
+  "created": "2026-11-05T04:04:52.729Z",
+  "status": "Wrong Answer",
+  "payload_hash": "8d542fa912570dc8",
+  "nfiles": 38,
+  "vis_time": [
+   5.6,
+   5.33,
+   5.22,
+   5.16,
+   5.58
+  ]
+ },
+ {
   "sid": "6aec0b8c1dac5d235b316407",
   "user": "6ae546be1dac5d235b3a6c76",
   "created": "2026-11-05T04:52:28.158Z",
@@ -852,6 +1047,21 @@
    5.24,
    5.21,
    5.38
+  ]
+ },
+ {
+  "sid": "6aec12611dac5d235b3e0747",
+  "user": "6adb01d03ff2fef7e8affa38",
+  "created": "2026-11-05T05:21:37.583Z",
+  "status": "Wrong Answer",
+  "payload_hash": "5f32f0ad878b83e7",
+  "nfiles": 38,
+  "vis_time": [
+   5.44,
+   5.22,
+   5.28,
+   5.16,
+   5.45
   ]
  },
  {
@@ -2007,6 +2217,156 @@
    4.396833333333333,
    4.376833333333333,
    4.4605
+  ]
+ },
+ {
+  "sid": "6b1dafc685ad43bbe00c0714",
+  "user": "6ae546be1dac5d235b3a6c76",
+  "created": "2026-12-12T20:34:14.373Z",
+  "status": "Pass",
+  "payload_hash": "f2b8a7207edbc1d8",
+  "nfiles": 38,
+  "vis_time": [
+   4.413333333333333,
+   4.346666666666667,
+   4.26,
+   4.27,
+   4.32
+  ]
+ },
+ {
+  "sid": "6b1e6bcc85ad43bbe04ee4d6",
+  "user": "6ae546be1dac5d235b3a6c76",
+  "created": "2026-12-13T09:56:28.893Z",
+  "status": "Pass",
+  "payload_hash": "66f9f6e7631a8d9f",
+  "nfiles": 38,
+  "vis_time": [
+   4.167,
+   4.106833333333333,
+   4.1305,
+   4.0568333333333335,
+   4.117
+  ]
+ },
+ {
+  "sid": "6b1eb49485ad43bbe0343b62",
+  "user": "6ae546be1dac5d235b3a6c76",
+  "created": "2026-12-13T15:07:00.595Z",
+  "status": "Pass",
+  "payload_hash": "55b1caa41615f09f",
+  "nfiles": 38,
+  "vis_time": [
+   4.256666666666667,
+   4.07,
+   4.14,
+   4.236666666666666,
+   4.283333333333333
+  ]
+ },
+ {
+  "sid": "6b1fd41085ad43bbe0835a74",
+  "user": "6ae546be1dac5d235b3a6c76",
+  "created": "2026-12-14T11:33:36.845Z",
+  "status": "Pass",
+  "payload_hash": "165b4def02ddabf6",
+  "nfiles": 38,
+  "vis_time": [
+   4.283333333333333,
+   4.213333333333333,
+   4.346666666666667,
+   4.363333333333333,
+   4.243333333333333
+  ]
+ },
+ {
+  "sid": "6b1fd54485ad43bbe0873c6b",
+  "user": "6ae546be1dac5d235b3a6c76",
+  "created": "2026-12-14T11:38:44.375Z",
+  "status": "Time Limit Exceeded",
+  "payload_hash": "55b1caa41615f09f",
+  "nfiles": 38,
+  "vis_time": [
+   4.396833333333333,
+   4.347,
+   4.367,
+   4.46,
+   4.363666666666667
+  ]
+ },
+ {
+  "sid": "6b1fd63685ad43bbe08a5a7d",
+  "user": "6ae546be1dac5d235b3a6c76",
+  "created": "2026-12-14T11:42:46.433Z",
+  "status": "Pass",
+  "payload_hash": "55b1caa41615f09f",
+  "nfiles": 38,
+  "vis_time": [
+   4.1866666666666665,
+   4.153333333333333,
+   4.136666666666667,
+   4.086666666666667,
+   4.113333333333333
+  ]
+ },
+ {
+  "sid": "6b20129a85ad43bbe05043e1",
+  "user": "6ae546be1dac5d235b3a6c76",
+  "created": "2026-12-14T16:00:26.554Z",
+  "status": "Pass",
+  "payload_hash": "cb48ffcfd67368c9",
+  "nfiles": 38,
+  "vis_time": [
+   5.136666666666667,
+   5.033333333333333,
+   5.173333333333333,
+   5.156666666666666,
+   5.15
+  ]
+ },
+ {
+  "sid": "6b20135885ad43bbe052c7f5",
+  "user": "6ae546be1dac5d235b3a6c76",
+  "created": "2026-12-14T16:03:36.695Z",
+  "status": "Pass",
+  "payload_hash": "cfc6c3920c507aca",
+  "nfiles": 38,
+  "vis_time": [
+   39.894666666666666,
+   39.57516666666667,
+   39.601166666666664,
+   39.431333333333335,
+   39.5215
+  ]
+ },
+ {
+  "sid": "6b20141785ad43bbe0557003",
+  "user": "6ae546be1dac5d235b3a6c76",
+  "created": "2026-12-14T16:06:48.003Z",
+  "status": "Pass",
+  "payload_hash": "18edc263e1989b0b",
+  "nfiles": 38,
+  "vis_time": [
+   178.30333333333334,
+   178.10666666666665,
+   178.02,
+   178.01333333333332,
+   178.10333333333332
+  ]
+ },
+ {
+  "sid": "6b2014d585ad43bbe057e757",
+  "user": "6ae546be1dac5d235b3a6c76",
+  "created": "2026-12-14T16:09:57.601Z",
+  "status": "Pass",
+  "payload_hash": "605088789dc7f2ad",
+  "nfiles": 38,
+  "vis_time": [
+   697.964,
+   697.787,
+   697.7906666666667,
+   697.7473333333334,
+   697.8073333333333
   ]
  }
 ]

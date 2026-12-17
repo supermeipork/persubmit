@@ -1,0 +1,128 @@
+#include "confusion_transpose_d.h"
+using namespace AscendC;
+template <uint32_t schMode>
+__global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling) {
+    REGISTER_TILING_DEFAULT(ConfusionTransposeDTilingData);
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    (void)workspace; (void)tiling;
+    constexpr event_t EVT = EVENT_ID0;
+    if constexpr (schMode == 0U) {
+        GlobalTensor<int32_t> gx; gx.SetGlobalBuffer((__gm__ int32_t*)x);
+        GlobalTensor<int32_t> gy; gy.SetGlobalBuffer((__gm__ int32_t*)y);
+        LocalTensor<int32_t> uIn(TPosition::VECIN, 0U, 128U);
+        LocalTensor<int32_t> uOut(TPosition::VECOUT, 768U, 128U);
+        DataCopyParams cp{1, 15, 0, 0};
+        DataCopy(uIn, gx[0], cp);
+        SetFlag<HardEvent::MTE2_S>(EVT); WaitFlag<HardEvent::MTE2_S>(EVT);
+        __ubuf__ const int32_t* __restrict__ pIn = (__ubuf__ const int32_t*)uIn.GetPhyAddr();
+        __ubuf__ int32_t* __restrict__ pDst = (__ubuf__ int32_t*)uOut.GetPhyAddr();
+        #pragma unroll
+        for (uint32_t b = 0; b < 2U; ++b) {
+            __ubuf__ const int32_t* __restrict__ pb = pIn + b * 60U;
+            #pragma unroll
+            for (uint32_t j = 0; j < 4U; ++j) {
+                __ubuf__ const int32_t* __restrict__ pj = pb + j * 5U;
+                int32_t v0=pj[0],v1=pj[1],v2=pj[2],v3=pj[3],v4=pj[4];
+                int32_t v5=pj[20],v6=pj[21],v7=pj[22],v8=pj[23],v9=pj[24];
+                int32_t va=pj[40],vb=pj[41],vc=pj[42],vd=pj[43],ve=pj[44];
+                pDst[0]=v0;pDst[1]=v1;pDst[2]=v2;pDst[3]=v3;pDst[4]=v4;
+                pDst[5]=v5;pDst[6]=v6;pDst[7]=v7;pDst[8]=v8;pDst[9]=v9;
+                pDst[10]=va;pDst[11]=vb;pDst[12]=vc;pDst[13]=vd;pDst[14]=ve;
+                pDst += 15;
+            }
+        }
+        SetFlag<HardEvent::S_MTE3>(EVT); WaitFlag<HardEvent::S_MTE3>(EVT);
+        DataCopy(gy[0], uOut, cp);
+    } else if constexpr (schMode == 1U) {
+        GlobalTensor<uint16_t> gx; gx.SetGlobalBuffer((__gm__ uint16_t*)x);
+        GlobalTensor<uint16_t> gy; gy.SetGlobalBuffer((__gm__ uint16_t*)y);
+        LocalTensor<uint16_t> uIn(TPosition::VECIN, 0U, 128U);
+        LocalTensor<uint16_t> uOut(TPosition::VECOUT, 256U, 128U);
+        DataCopyParams cp{1, 8, 0, 0};
+        DataCopy(uIn, gx[0], cp);
+        SetFlag<HardEvent::MTE2_S>(EVT); WaitFlag<HardEvent::MTE2_S>(EVT);
+        const __ubuf__ uint64_t* __restrict__ qIn = (const __ubuf__ uint64_t*)uIn.GetPhyAddr();
+        __ubuf__ uint64_t* __restrict__ pOut64 = (__ubuf__ uint64_t*)uOut.GetPhyAddr();
+        constexpr uint64_t mask16 = 0x0000FFFF0000FFFFULL;
+        constexpr uint64_t mask32 = 0x00000000FFFFFFFFULL;
+        #define T44(Q, R0, R1, R2, R3, OK) do { \
+            uint64_t a0=qIn[(R0)*4+(Q)], a1=qIn[(R1)*4+(Q)], a2=qIn[(R2)*4+(Q)], a3=qIn[(R3)*4+(Q)]; \
+            uint64_t t=((a0>>16)^a1)&mask16; a0^=(t<<16); a1^=t; \
+            t=((a2>>16)^a3)&mask16; a2^=(t<<16); a3^=t; \
+            uint64_t s=((a0>>32)^a2)&mask32; a0^=(s<<32); a2^=s; \
+            s=((a1>>32)^a3)&mask32; a1^=(s<<32); a3^=s; \
+            pOut64[2*(4*(Q)+0)+(OK)]=a0; pOut64[2*(4*(Q)+1)+(OK)]=a1; \
+            pOut64[2*(4*(Q)+2)+(OK)]=a2; pOut64[2*(4*(Q)+3)+(OK)]=a3; \
+        } while(0)
+        T44(0,0,1,2,3,0); T44(0,4,5,6,7,1); T44(1,0,1,2,3,0); T44(1,4,5,6,7,1);
+        T44(2,0,1,2,3,0); T44(2,4,5,6,7,1); T44(3,0,1,2,3,0); T44(3,4,5,6,7,1);
+        #undef T44
+        SetFlag<HardEvent::S_MTE3>(EVT); WaitFlag<HardEvent::S_MTE3>(EVT);
+        DataCopy(gy[0], uOut, cp);
+    } else if constexpr (schMode == 2U) {
+        GlobalTensor<uint16_t> gx; gx.SetGlobalBuffer((__gm__ uint16_t*)x);
+        GlobalTensor<uint16_t> gy; gy.SetGlobalBuffer((__gm__ uint16_t*)y);
+        LocalTensor<uint16_t> uIn(TPosition::VECIN, 0U, 32U);
+        LocalTensor<uint16_t> uOut(TPosition::VECOUT, 256U, 32U);
+        DataCopyExtParams cp{1, 48U, 0, 0, 0};
+        DataCopyPadExtParams<uint16_t> pad{false, 0, 0, 0};
+        DataCopyPad(uIn, gx[0], cp, pad);
+        SetFlag<HardEvent::MTE2_S>(EVT); WaitFlag<HardEvent::MTE2_S>(EVT);
+        const __ubuf__ uint16_t* __restrict__ pIn16 = (const __ubuf__ uint16_t*)uIn.GetPhyAddr();
+        __ubuf__ uint64_t* __restrict__ pOut64 = (__ubuf__ uint64_t*)uOut.GetPhyAddr();
+        pOut64[0] = (uint64_t)pIn16[0] | ((uint64_t)pIn16[3]<<16) | ((uint64_t)pIn16[6]<<32) | ((uint64_t)pIn16[9]<<48);
+        pOut64[1] = (uint64_t)pIn16[12] | ((uint64_t)pIn16[15]<<16) | ((uint64_t)pIn16[18]<<32) | ((uint64_t)pIn16[21]<<48);
+        pOut64[2] = (uint64_t)pIn16[1] | ((uint64_t)pIn16[4]<<16) | ((uint64_t)pIn16[7]<<32) | ((uint64_t)pIn16[10]<<48);
+        pOut64[3] = (uint64_t)pIn16[13] | ((uint64_t)pIn16[16]<<16) | ((uint64_t)pIn16[19]<<32) | ((uint64_t)pIn16[22]<<48);
+        pOut64[4] = (uint64_t)pIn16[2] | ((uint64_t)pIn16[5]<<16) | ((uint64_t)pIn16[8]<<32) | ((uint64_t)pIn16[11]<<48);
+        pOut64[5] = (uint64_t)pIn16[14] | ((uint64_t)pIn16[17]<<16) | ((uint64_t)pIn16[20]<<32) | ((uint64_t)pIn16[23]<<48);
+        SetFlag<HardEvent::S_MTE3>(EVT); WaitFlag<HardEvent::S_MTE3>(EVT);
+        DataCopyPad(gy[0], uOut, cp);
+    } else if constexpr (schMode == 3U) {
+        GlobalTensor<uint8_t> gx; gx.SetGlobalBuffer((__gm__ uint8_t*)x);
+        GlobalTensor<uint8_t> gy; gy.SetGlobalBuffer((__gm__ uint8_t*)y);
+        LocalTensor<uint8_t> uIn(TPosition::VECIN, 0U, 128U);
+        LocalTensor<uint8_t> uOut(TPosition::VECOUT, 256U, 128U);
+        DataCopyParams cp{1, 4, 0, 0};
+        DataCopy(uIn, gx[0], cp);
+        SetFlag<HardEvent::MTE2_S>(EVT); WaitFlag<HardEvent::MTE2_S>(EVT);
+        const __ubuf__ uint64_t* __restrict__ qIn = (const __ubuf__ uint64_t*)uIn.GetPhyAddr();
+        __ubuf__ uint64_t* __restrict__ pOut64 = (__ubuf__ uint64_t*)uOut.GetPhyAddr();
+        uint64_t w0=qIn[0],w1=qIn[1],w2=qIn[2],w3=qIn[3],w4=qIn[4],w5=qIn[5],w6=qIn[6],w7=qIn[7];
+        uint64_t w8=qIn[8],w9=qIn[9],wa=qIn[10],wb=qIn[11],wc=qIn[12],wd=qIn[13],we=qIn[14],wf=qIn[15];
+        #define SW(A,B,SH,M) do{uint64_t xx=(((A)>>(SH))^(B))&(M);(A)^=(xx<<(SH));(B)^=xx;}while(0)
+        #define T88(I0,I1,I2,I3,I4,I5,I6,I7,OK) do{ \
+            SW(I0,I1,8,0x00FF00FF00FF00FFULL); SW(I2,I3,8,0x00FF00FF00FF00FFULL); \
+            SW(I4,I5,8,0x00FF00FF00FF00FFULL); SW(I6,I7,8,0x00FF00FF00FF00FFULL); \
+            SW(I0,I2,16,0x0000FFFF0000FFFFULL); SW(I1,I3,16,0x0000FFFF0000FFFFULL); \
+            SW(I4,I6,16,0x0000FFFF0000FFFFULL); SW(I5,I7,16,0x0000FFFF0000FFFFULL); \
+            SW(I0,I4,32,0x00000000FFFFFFFFULL); SW(I1,I5,32,0x00000000FFFFFFFFULL); \
+            SW(I2,I6,32,0x00000000FFFFFFFFULL); SW(I3,I7,32,0x00000000FFFFFFFFULL); \
+            pOut64[0*2+(OK)]=I0; pOut64[1*2+(OK)]=I1; pOut64[2*2+(OK)]=I2; pOut64[3*2+(OK)]=I3; \
+            pOut64[4*2+(OK)]=I4; pOut64[5*2+(OK)]=I5; pOut64[6*2+(OK)]=I6; pOut64[7*2+(OK)]=I7; \
+        }while(0)
+        T88(w0,w1,w2,w3,w4,w5,w6,w7,0); T88(w8,w9,wa,wb,wc,wd,we,wf,1);
+        #undef T88
+        #undef SW
+        SetFlag<HardEvent::S_MTE3>(EVT); WaitFlag<HardEvent::S_MTE3>(EVT);
+        DataCopy(gy[0], uOut, cp);
+    } else if constexpr (schMode == 4U) {
+        GlobalTensor<uint16_t> gx; gx.SetGlobalBuffer((__gm__ uint16_t*)x);
+        GlobalTensor<uint16_t> gy; gy.SetGlobalBuffer((__gm__ uint16_t*)y);
+        LocalTensor<uint16_t> uIn(TPosition::VECIN, 0U, 48U);
+        LocalTensor<uint16_t> uOut(TPosition::VECOUT, 256U, 48U);
+        DataCopyExtParams cp{1, 70U, 0, 0, 0};
+        DataCopyPadExtParams<uint16_t> pad{false, 0, 0, 0};
+        DataCopyPad(uIn, gx[0], cp, pad);
+        SetFlag<HardEvent::MTE2_S>(EVT); WaitFlag<HardEvent::MTE2_S>(EVT);
+        const __ubuf__ uint16_t* __restrict__ pIn16 = (const __ubuf__ uint16_t*)uIn.GetPhyAddr();
+        __ubuf__ uint16_t* __restrict__ pOut16 = (__ubuf__ uint16_t*)uOut.GetPhyAddr();
+        #pragma unroll
+        for (uint32_t r = 0; r < 5U; ++r) {
+            uint16_t v0=pIn16[0*5+r],v1=pIn16[1*5+r],v2=pIn16[2*5+r],v3=pIn16[3*5+r],v4=pIn16[4*5+r],v5=pIn16[5*5+r],v6=pIn16[6*5+r];
+            pOut16[r*7+0]=v0;pOut16[r*7+1]=v1;pOut16[r*7+2]=v2;pOut16[r*7+3]=v3;pOut16[r*7+4]=v4;pOut16[r*7+5]=v5;pOut16[r*7+6]=v6;
+        }
+        SetFlag<HardEvent::S_MTE3>(EVT); WaitFlag<HardEvent::S_MTE3>(EVT);
+        DataCopyPad(gy[0], uOut, cp);
+    }
+}

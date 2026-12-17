@@ -1,0 +1,44 @@
+/*!
+ * \file strided_slice_grad.cpp
+ * \brief StridedSliceGrad 算子 kernel 入口
+ *
+ * tilingKey 与 dy 的 dtype 分组一一对应（与 op_host/strided_slice_grad_def.cpp 的 DataType 列表一致）：
+ *   MODE_0：dy = fp16 / bf16 —— 16bit 通路，用 tiling 的 isBf16 在运行期二选一，
+ *           避免 bf16 单独占一个 tilingKey 组合；
+ *   MODE_1：dy = fp32。
+ * 索引张量（shape/begin/end/strides）的 int32 / int64 不参与模板实例化，
+ * 由 tiling 的 idxIsInt64 标志在运行期区分，同样避免组合爆炸。
+ */
+
+#include "strided_slice_grad.h"
+
+enum class StridedSliceGradTilingKey : uint32_t
+{
+    TILING_KEY_STRIDEDSLICEGRAD_MODE_0 = 0,
+    TILING_KEY_STRIDEDSLICEGRAD_MODE_1 = 1,
+};
+
+template <uint32_t schMode>
+__global__ __aicore__ void strided_slice_grad(GM_ADDR shape, GM_ADDR begin, GM_ADDR end, GM_ADDR strides, GM_ADDR dy, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+{
+    REGISTER_TILING_DEFAULT(StridedSliceGradTilingData);
+    GET_TILING_DATA_WITH_STRUCT(StridedSliceGradTilingData, tilingData, tiling);
+    if constexpr (schMode == static_cast<uint32_t>(StridedSliceGradTilingKey::TILING_KEY_STRIDEDSLICEGRAD_MODE_0)) {
+        if (tilingData.isBf16 == 1) {
+            NsStridedSliceGrad::StridedSliceGrad<bfloat16_t> op;
+            op.Init(shape, begin, end, strides, dy, y, &tilingData);
+            op.Process();
+        } else {
+            NsStridedSliceGrad::StridedSliceGrad<half> op;
+            op.Init(shape, begin, end, strides, dy, y, &tilingData);
+            op.Process();
+        }
+    }
+    if constexpr (schMode == static_cast<uint32_t>(StridedSliceGradTilingKey::TILING_KEY_STRIDEDSLICEGRAD_MODE_1)) {
+        NsStridedSliceGrad::StridedSliceGrad<float> op;
+        op.Init(shape, begin, end, strides, dy, y, &tilingData);
+        op.Process();
+    }
+}
+
+

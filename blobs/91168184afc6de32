@@ -1,0 +1,44 @@
+/*!
+ * \file sync_batch_norm_gather_stats_infershape.cpp
+ * \brief SyncBatchNormGatherStats 算子形状推导实现
+ */
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+
+using namespace ge;
+
+namespace ops {
+
+static ge::graphStatus InferShapeSyncBatchNormGatherStats(gert::InferShapeContext* context)
+{
+    // 四个输出都是逐通道的一维张量 [C]，与 mean / variance 的形状一致。
+    // 注意不能直接继承 total_sum 的形状：[world_size, C] 比输出多一维设备维，
+    // 内置 TBE 算子的输出也只保留通道维。
+    const gert::Shape* meanShape = context->GetInputShape(3);
+    const gert::Shape* sumShape = context->GetInputShape(0);
+
+    gert::Shape outShape;
+    if (meanShape != nullptr && meanShape->GetDimNum() >= 1) {
+        outShape = *meanShape;
+    } else if (sumShape != nullptr && sumShape->GetDimNum() >= 1) {
+        // mean 形状未知（动态 shape）时退化为 total_sum 的最后一维
+        outShape = gert::Shape({sumShape->GetDim(sumShape->GetDimNum() - 1)});
+    } else {
+        outShape = gert::Shape({1});
+    }
+
+    for (size_t i = 0; i < 4; i++) {
+        gert::Shape* outputShape = context->GetOutputShape(i);
+        if (outputShape == nullptr) {
+            return ge::GRAPH_FAILED;
+        }
+        *outputShape = outShape;
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(SyncBatchNormGatherStats).InferShape(InferShapeSyncBatchNormGatherStats);
+
+} // namespace ops
+

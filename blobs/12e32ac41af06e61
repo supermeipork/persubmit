@@ -1,0 +1,87 @@
+#ifndef _CONFUSIONTRANSPOSED_TILING_DATA_H_
+#define _CONFUSIONTRANSPOSED_TILING_DATA_H_
+
+#include <cstdint>
+
+constexpr uint32_t CTD_RAW_TABLE_MAX = 128U;
+constexpr uint32_t CTD_HDR_U32 = 8U;
+constexpr uint32_t CTD_HDR_BYTES = CTD_HDR_U32 * sizeof(uint32_t);
+constexpr uint32_t CTD_TABLE_MAX = CTD_RAW_TABLE_MAX - CTD_HDR_U32;
+
+// For a dynamic reorder, the first 32 bytes contain the mode and sizes.
+// The rest holds either byte offsets or the output dimensions and strides.
+struct ConfusionTransposeDTilingData {
+    uint32_t table[CTD_RAW_TABLE_MAX];
+};
+
+static_assert(sizeof(ConfusionTransposeDTilingData) == 512U, "Unexpected tiling buffer size");
+
+// The same key space is reused across element widths. Reorders are bitwise.
+// Only the two dynamic schedules need a header in global memory.
+namespace Ctd {
+enum Common : uint32_t { SMALL_COPY, GENERIC, FIRST_FIXED };
+namespace Word {
+enum Schedule : uint32_t {
+    COPY4 = FIRST_FIXED,
+    COPY32,
+    COPY60,
+    COPY64,
+    COPY96,
+    COPY480,
+    COPY2048,
+    SWAP_2_3,
+    SWAP_3_4,
+    SWAP_4_6,
+    SWAP_4_7,
+    SWAP_4_8,
+    SWAP_6_4,
+    SWAP_24_5,
+    BATCH_3_4_5,
+    BATCH_3_7_5,
+    BATCH_8_3_5,
+    SWAP_2_3_X8,
+    SWAP_2_3_4_5,
+    PAIR_2_3_4_5,
+    SWAP_16_31,
+    SWAP_8_60,
+    SWAP_63_32,
+    SWAP_1008_4,
+    SWAP_4_7_8_3,
+    REVERSE_2_3_4_5_6,
+    SWAP_128_128,
+    SWAP_32_32768,
+};
+}
+namespace HalfWord {
+enum Schedule : uint32_t {
+    SWAP_8_16 = FIRST_FIXED,
+    SWAP_8_8,
+    SWAP_256_128,
+    BATCH_64_256_64,
+    SWAP_8_3,
+    SWAP_4_8,
+    SWAP_7_5,
+    SWAP_9_4,
+};
+}
+namespace Byte {
+enum Schedule : uint32_t {
+    SWAP_16_8 = FIRST_FIXED,
+    SWAP_32_64,
+    SWAP_128_16384,
+    BATCH_3_2_5,
+    SWAP_128_64,
+};
+}
+namespace DoubleWord {
+enum Schedule : uint32_t {
+    REVERSE_3_4_5 = FIRST_FIXED,
+    SWAP_2_6,
+};
+}
+// Keep the per-width selection bounds in the template declaration in sync.
+static_assert(Word::SWAP_32_32768 == 29 && HalfWord::SWAP_9_4 == 9 &&
+              Byte::SWAP_128_64 == 6 && DoubleWord::SWAP_2_6 == 3, "Tiling key range mismatch");
+} // namespace Ctd
+
+#endif

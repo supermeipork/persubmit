@@ -1,0 +1,53 @@
+/*!
+ * \file p_relu_grad_update_def.cpp
+ * \brief PReluGradUpdate 算子定义
+ *
+ * 输入：grads / features / weights([C])，输出：dx / update，均与 features 同形
+ * 支持数据类型：float16、float32、bfloat16（三者在 tiling 中映射到不同的 tilingKey）
+ * 支持数据格式：ND（AutoContiguous 保证非连续输入先转连续）
+ */
+#include "register/op_def_registry.h"
+
+namespace ops {
+class PReluGradUpdate : public OpDef {
+public:
+    explicit PReluGradUpdate(const char* name) : OpDef(name)
+    {
+        this->Input("grads")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_BF16})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        this->Input("features")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_BF16})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        this->Input("weights")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_BF16})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        this->Output("dx")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_BF16})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+        this->Output("update")
+            .ParamType(REQUIRED)
+            .DataType({ge::DT_FLOAT16, ge::DT_FLOAT, ge::DT_BF16})
+            .Format({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .UnknownShapeFormat({ge::FORMAT_ND, ge::FORMAT_ND, ge::FORMAT_ND})
+            .AutoContiguous();
+
+        // 与 build.sh 的 COMPUTE_UNIT 保持一致；若要在 910_93 上运行，在此追加
+        // AddConfig("ascend910_93")，并用 -DASCEND_COMPUTE_UNIT=ascend910_93 构建。
+        this->AICore().AddConfig("ascend910b");
+    }
+};
+OP_ADD(PReluGradUpdate);
+} // namespace ops

@@ -1,0 +1,95 @@
+/*!
+ * \file strided_slice_grad_infershape.cpp
+ * \brief StridedSliceGrad 算子形状推导实现
+ *
+ * 输出 y 的 shape 等于输入 shape（数据）的数值，属于"值依赖"的形状推导：
+ *   1. 图模式下 shape 通常是常量输入，GE 会把它的数值拷到 host 侧，这里直接读取并构造输出 shape；
+ *   2. 拿不到数值时（运行期才确定）退化为"维数已知、各维未知"的动态 shape，
+ *      既不直接失败，也不会访问非法的数据地址；
+ *   3. 对读到的数值做合法性校验（必须落在 [0, 2^31) 内），异常时同样退化为动态 shape。
+ * y 的维数本身是静态可知的：它等于 shape 输入（一维向量）的长度。
+ */
+
+#include <cstdint>
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+
+using namespace ge;
+
+namespace ops {
+
+constexpr int64_t INFER_MAX_DIM_NUM = 16;
+constexpr int64_t MAX_VALID_DIM_VALUE = 0x7FFFFFFF;
+constexpr int64_t UNKNOWN_DIM_VALUE = -1;
+
+static ge::graphStatus InferShapeStridedSliceGrad(gert::InferShapeContext* context)
+{
+    gert::Shape* outputShape = context->GetOutputShape(0);
+    if (outputShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+
+    // y 的维数 = shape 输入（一维向量）的长度，属于静态信息
+    const gert::Shape* rankShape = context->GetInputShape(0);
+    int64_t rank = 0;
+    if (rankShape != nullptr && rankShape->GetDimNum() >= 1) {
+        rank = rankShape->GetDim(0);
+    }
+    if (rank < 0) {
+        rank = 0;
+    }
+    if (rank > INFER_MAX_DIM_NUM) {
+        rank = INFER_MAX_DIM_NUM;
+    }
+
+    // 尝试读取 shape 的具体数值
+    // 注意：GetInputDesc 返回的是编译期描述（CompileTimeTensorDesc），
+    //       Tensor 取裸地址用 GetAddr()（GetData<T>() 需要编译期已知 T）
+    const gert::Tensor* shapeTensor = context->GetInputTensor(0);
+    const auto* shapeDesc = context->GetInputDesc(0);
+    const void* data = (shapeTensor != nullptr) ? shapeTensor->GetAddr() : nullptr;
+    if (data != nullptr && shapeDesc != nullptr && rank > 0) {
+        int64_t dims[INFER_MAX_DIM_NUM] = {0};
+        bool valid = true;
+        for (int64_t i = 0; i < rank; ++i) {
+            int64_t value = 0;
+            if (shapeDesc->GetDataType() == ge::DT_INT32) {
+                value = static_cast<int64_t>(static_cast<const int32_t*>(data)[i]);
+            } else if (shapeDesc->GetDataType() == ge::DT_INT64) {
+                value = static_cast<const int64_t*>(data)[i];
+            } else {
+                valid = false;
+                break;
+            }
+            if (value < 0 || value > MAX_VALID_DIM_VALUE) {
+                valid = false;
+                break;
+            }
+            dims[i] = value;
+        }
+        if (valid) {
+            outputShape->SetDimNum(static_cast<size_t>(rank));
+            for (int64_t i = 0; i < rank; ++i) {
+                outputShape->SetDim(static_cast<size_t>(i), dims[i]);
+            }
+            return ge::GRAPH_SUCCESS;
+        }
+    }
+
+    // 取不到数值：保持维数，各维标记为未知
+    outputShape->SetDimNum(static_cast<size_t>(rank));
+    for (int64_t i = 0; i < rank; ++i) {
+        outputShape->SetDim(static_cast<size_t>(i), UNKNOWN_DIM_VALUE);
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(StridedSliceGrad).InferShape(InferShapeStridedSliceGrad);
+
+} // namespace ops
+
+
+
+
+

@@ -1,0 +1,197 @@
+/*!
+ * \file multilabel_margin_loss_tiling.cpp
+ * \brief MultilabelMarginLoss 算子 Tiling 实现
+ *
+ * 计算量估计：每行是 O(T * C) 的双重视循环（T 为目标类个数），
+ * 因此 tiling 只负责
+ *   1) 解析 shape / reduction；
+ *   2) 依据 UB 预算选定类别分块 chunkSize（2 的幂，>= 8）；
+ *   3) 分配每核样本数（reduction=none 时多核并行；mean/sum 需要跨行归约，单核处理）。
+ */
+
+#include <cstring>
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/multilabel_margin_loss_tiling_data.h"
+#include "../op_kernel/multilabel_margin_loss_tiling_key.h"
+
+namespace optiling {
+
+constexpr uint32_t WS_SYS_SIZE = 0U;
+constexpr int64_t MIN_CHUNK = 8;
+
+static inline int64_t AlignUpInt(int64_t value, int64_t align)
+{
+    return (value + align - 1) / align * align;
+}
+
+static inline int64_t CeilDivInt(int64_t x, int64_t y)
+{
+    return (y == 0) ? x : ((x + y - 1) / y);
+}
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    if (coreNum <= 0) {
+        coreNum = 1;
+    }
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    if (ubSize == 0) {
+        OP_LOGE(context, "ubSize is 0");
+        return ge::GRAPH_FAILED;
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    currentWorkspace[0] = WS_SYS_SIZE;
+    return ge::GRAPH_SUCCESS;
+}
+
+/* reduction 属性为字符串："none" / "mean" / "sum"，非法值按默认 mean 处理 */
+static int64_t ParseReduction(gert::TilingContext* context)
+{
+    auto attrs = context->GetAttrs();
+    if (attrs == nullptr) {
+        return 1;
+    }
+    const char* reductionStr = attrs->GetAttrPointer<char>(0);
+    if (reductionStr == nullptr) {
+        return 1;
+    }
+    if (strcmp(reductionStr, "none") == 0) {
+        return 0;
+    }
+    if (strcmp(reductionStr, "sum") == 0) {
+        return 2;
+    }
+    return 1;
+}
+
+static ge::graphStatus MultilabelMarginLossTilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize = 0;
+    int64_t coreNum = 0;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+    OP_CHECK_IF(
+        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    const gert::StorageShape* xShape = context->GetInputShape(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, xShape);
+    const gert::StorageShape* tShape = context->GetInputShape(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, tShape);
+
+    /* x: [N, C]，target: [N, K]（1 维时按 N=1 处理） */
+    int64_t n = 1;
+    int64_t c = 1;
+    int64_t k = 1;
+    int64_t xDimNum = static_cast<int64_t>(xShape->GetStorageShape().GetDimNum());
+    if (xDimNum >= 2) {
+        n = xShape->GetStorageShape().GetDim(0);
+        c = xShape->GetStorageShape().GetDim(1);
+    } else if (xDimNum == 1) {
+        n = 1;
+        c = xShape->GetStorageShape().GetDim(0);
+    }
+    int64_t tDimNum = static_cast<int64_t>(tShape->GetStorageShape().GetDimNum());
+    if (tDimNum >= 2) {
+        k = tShape->GetStorageShape().GetDim(1);
+    } else if (tDimNum == 1) {
+        k = tShape->GetStorageShape().GetDim(0);
+    }
+    n = (n < 0) ? 0 : n;
+    c = (c < 0) ? 0 : c;
+    k = (k < 0) ? 0 : k;
+
+    int64_t reduction = ParseReduction(context);
+
+    auto inputDesc = context->GetInputDesc(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, inputDesc);
+    ge::DataType xDtype = inputDesc->GetDataType();
+    bool isTwoByte = (xDtype == ge::DT_FLOAT16 || xDtype == ge::DT_BF16);
+
+    /* ---- 与 kernel 侧完全一致的 UB 预算 ---- */
+    int64_t classAlign = AlignUpInt((c < MML_ALIGN_ELEM) ? MML_ALIGN_ELEM : c, MML_ALIGN_ELEM);
+    int64_t targetChunk = (k < MML_MAX_TGT_CHUNK) ? k : MML_MAX_TGT_CHUNK;
+    if (targetChunk < 1) {
+        targetChunk = 1;
+    }
+    int64_t xStageLen = (c < MML_MAX_TGT_CHUNK) ? c : MML_MAX_TGT_CHUNK;
+    xStageLen = AlignUpInt((xStageLen < MML_ALIGN_ELEM) ? MML_ALIGN_ELEM : xStageLen, MML_ALIGN_ELEM);
+
+    int64_t fixedBytes = classAlign * 4 * 2;                        /* x + cnt（float32） */
+    fixedBytes += AlignUpInt(targetChunk * 4, 32);                  /* target 分块 */
+    fixedBytes += 64;                                               /* y 标量输出暂存 */
+    if (isTwoByte) {
+        fixedBytes += AlignUpInt(xStageLen * 2, 32);                /* fp16/bf16 搬运暂存 */
+    }
+
+    int64_t avail = static_cast<int64_t>(ubSize) - MML_UB_RESERVE - fixedBytes;
+    int64_t chunk = MIN_CHUNK;
+    while (chunk * 2 <= MML_MAX_CHUNK && chunk * 2 <= classAlign && chunk * 2 * 4 * 3 <= avail) {
+        chunk *= 2;
+    }
+    /* x 与 cnt 需整行常驻 UB（双重视循环要按类别下标随机取标量），类别数过大时无解 */
+    OP_CHECK_IF(
+        avail < chunk * 4 * 3,
+        OP_LOGE(context, "classNum %ld is too large for UB budget(%lu), unsupported.", static_cast<long>(c),
+                static_cast<unsigned long>(ubSize)),
+        return ge::GRAPH_FAILED);
+
+    /* ---- 分核 ---- */
+    int64_t usedCoreNum = 1;
+    int64_t rowsPerCore = n;
+    if (reduction == 0 && n > 0) {
+        /* 多核写 is_target / y 时，每核负责的输出区必须 32B 对齐，否则相邻核会落在同一个
+         * 32B 写粒度内相互覆盖；16 行的整数倍对 int32（64B）与 fp16/bf16（32B）都成立。 */
+        const int64_t rowStep = 16;
+        rowsPerCore = AlignUpInt(CeilDivInt(n, coreNum), rowStep);
+        usedCoreNum = CeilDivInt(n, rowsPerCore);
+    }
+    context->SetBlockDim(static_cast<uint32_t>(usedCoreNum));
+
+    MultilabelMarginLossTilingData tiling;
+    tiling.totalRows = n;
+    tiling.classNum = c;
+    tiling.targetNum = k;
+    tiling.rowsPerCore = rowsPerCore;
+    tiling.chunkSize = chunk;
+    tiling.targetChunk = targetChunk;
+    tiling.reduction = reduction;
+    tiling.isBf16 = (xDtype == ge::DT_BF16) ? 1 : 0;
+
+    auto* tilingData = context->GetTilingData<MultilabelMarginLossTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tilingData);
+    *tilingData = tiling;
+
+    uint64_t tilingKey = isTwoByte ? GET_TPL_TILING_KEY(MULTILABELMARGINLOSS_TPL_SCH_MODE_0)
+                                   : GET_TPL_TILING_KEY(MULTILABELMARGINLOSS_TPL_SCH_MODE_1);
+    context->SetTilingKey(tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForMultilabelMarginLoss([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct MultilabelMarginLossCompileInfo {};
+
+IMPL_OP_OPTILING(MultilabelMarginLoss).Tiling(MultilabelMarginLossTilingFunc).TilingParse<MultilabelMarginLossCompileInfo>(TilingParseForMultilabelMarginLoss);
+
+} // namespace optiling

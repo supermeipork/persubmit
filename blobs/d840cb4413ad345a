@@ -1,0 +1,38 @@
+/*!
+ * \file p_relu_grad_update_tiling_data.h
+ * \brief PReluGradUpdate tiling 数据结构（host 与 kernel 共享，字段顺序即 tiling 二进制布局）
+ *
+ * 张量按行划分：把 features/grads 看成 [rowNum, inner] 的二维矩阵，
+ *   rowNum = N * C          （N = shape[0]，C = shape[1]）
+ *   inner  = prod(shape[2:])（一个通道内的元素个数，标量输入时为 1）
+ * 行号 r 对应通道 c = r % C，因此一行的所有元素共享同一个权重 w[c]。
+ *
+ * 两种切分模式：
+ *   - 宽行模式（inner >= ubFactor）：tilesPerRow = ceil(inner/ubFactor)，一个 chunk 是一行里的一块；
+ *   - 窄行模式（inner <  ubFactor）：tilesPerRow = 1，rowsPerChunk 行合成一个 chunk，
+ *     kernel 在 UB 内逐行计算（每行一个标量权重）。
+ *
+ * 性能说明：结构体 38B（< 64B cacheline），字段用 uint32/uint16 而不是 int64，
+ * 可减少每次 kernel 启动的 tiling 拷贝与标量 Load（Scalar 优化原则 P7）。
+ */
+
+#ifndef _PRELUGRADUPDATE_TILING_DATA_H_
+#define _PRELUGRADUPDATE_TILING_DATA_H_
+
+#include <cstdint>
+
+struct PReluGradUpdateTilingData {
+    uint32_t totalNum = 0;        // 参与计算的元素总数 = rowNum * inner
+    uint32_t inner = 1;           // 每行（单个通道）元素数
+    uint32_t channelNum = 1;      // C = features.shape[1] = weights.shape[0]
+    uint32_t rowNum = 0;          // 行数 = N * C
+    uint32_t totalChunks = 0;     // 全局块数
+    uint32_t chunksPerCore = 0;   // 每核基础块数 = floor(totalChunks / blockDim)
+    uint32_t tilesPerRow = 1;     // 宽行模式：每行切分块数；窄行模式固定为 1
+    uint16_t ubFactor = 128;      // 单次搬入 UB 的元素数（128 的倍数）
+    uint16_t rowStride = 1;       // 窄行：一行在 UB 内占的元素槽宽；== inner 表示紧凑布局
+    uint16_t rowsPerChunk = 1;    // 窄行模式：一个 chunk 覆盖的行数；宽行模式固定为 1
+    uint16_t chunkRemainder = 0;  // 前 chunkRemainder 个核各多分 1 块（floor+remainder 均衡分配）
+    uint16_t weightCacheLen = 1;  // UB 内权重缓存窗口的元素数 = min(C, 1024)
+};
+#endif

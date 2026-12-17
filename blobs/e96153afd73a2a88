@@ -1,0 +1,33 @@
+/*!
+ * \file p_relu_grad_update_tiling_data.h
+ * \brief PReluGradUpdate tiling data struct
+ *
+ * 语义（与内置 TBE 算子 ops_legacy/dynamic/prelu_grad_update.py 对齐）：
+ *   dx     = features > 0 ? grads : weights_bc * grads
+ *   update = features > 0 ? 0     : features * grads
+ * 其中 weights_bc 由 [C] 按 [1, C, 1, ...] 广播到 features 形状（通道维对齐）。
+ *
+ * 张量被组织成 [N, C, K]：
+ *   N = shape[0], C = shape[1], K = prod(shape[2:])
+ * 每个"行"(row = (n, c) 组合) 是 K 个连续元素，共用权重 weights[c]，
+ * 行数 rows = N * C，元素总数 totalNum = rows * K。
+ */
+
+#ifndef _PRELUGRADUPDATE_TILING_DATA_H_
+#define _PRELUGRADUPDATE_TILING_DATA_H_
+
+struct PReluGradUpdateTilingData {
+    int64_t totalNum = 0;        // 元素总数 N*C*K
+    int64_t blockFactor = 1;     // 每个核承担的工作单元数
+    int64_t ubFactor = 0;        // 每个 UB 轮次处理的元素数
+    int64_t ubAligned = 0;       // ubFactor 对齐到 8 元素（fp32 32B）后的值，用于分配 UB / 计算 count
+    int64_t rows = 0;            // 行数 N*C
+    int64_t channelNum = 1;      // 通道数 C（= weights 长度）
+    int64_t innerSize = 1;       // 行内元素数 K = prod(shape[2:])
+    int64_t blockChannels = 1;   // 一个权重周期内包含的通道数 cc
+    int64_t channelBlocks = 1;   // 通道被切成多少个 blcok：ceil(C / cc)
+    int64_t periodNum = 1;       // 一个 UB 轮次包含的权重周期数 m
+    int64_t usePattern = 0;      // 1: 周期权重模板路径；0: 逐行标量路径
+    int64_t weightCacheNum = 0;  // 预取到 UB 的权重个数（0 表示不缓存，直接读 GM）
+};
+#endif

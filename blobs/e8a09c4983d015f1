@@ -1,0 +1,18 @@
+/*!
+ * \file sync_batch_norm_gather_stats_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _SYNCBATCHNORMGATHERSTATS_TILING_DATA_H_
+#define _SYNCBATCHNORMGATHERSTATS_TILING_DATA_H_
+
+struct SyncBatchNormGatherStatsTilingData {
+    int64_t totalNum = 0;     // 总元素数量：通道数 C（以 mean 的元素个数为准，四路输出等长）
+    int64_t blockFactor = 1;  // 每个核处理的元素数量（按 32B 对齐，保证每核 GM 首地址 32B 对齐）
+    int64_t ubFactor = 0;     // 每次 UB 循环处理的元素数量（按 32B 对齐）
+    int64_t rowNum = 1;       // total_sum/total_square_sum 的设备行数 world_size = numel / C
+    int64_t countIsInt64 = 0; // sample_count 的 dtype：0=int32，1=int64
+    float momentum = 0.1f;    // 动量因子：属性无法在 kernel 内直接读取，经 tiling 下发
+    float eps = 1e-05f;       // 数值稳定项：同上
+};
+#endif

@@ -1,0 +1,224 @@
+/*!
+ * \file quant_update_scatter.h
+ * \brief QuantUpdateScatter 算子 kernel 类定义
+ *
+ * 语义（对齐内置 TBE / aclnnInplaceQuantScatter）：
+ *   q[p, k, :] = cast_int8(clip(rint(fp32(updates[p,k,:]) / fp32(quant_scales[:])
+ *                                 + fp32(quant_zero_points[:])), -128, 127))
+ *   var_out[p, idx[p]+k, :] = q[p, k, :]      (k in [0, axis))，覆盖写，其余保持 var 原值
+ * 其中 axis = updates 倒数第 2 维（块大小），quant_axis = 最后一维（量化长度 W）。
+ * 取整用 CAST_RINT（就近取偶，与 numpy.rint 一致），除法/加法在 fp32 里完成。
+ */
+
+#ifndef QUANTUPDATESCATTER_H
+#define QUANTUPDATESCATTER_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "quant_update_scatter_tiling_data.h"
+#include "quant_update_scatter_tiling_key.h"
+
+namespace NsQuantUpdateScatter {
+
+using namespace AscendC;
+
+constexpr int32_t BUFFER_NUM = 2;
+constexpr int32_t QUANT_MIN = -128;
+constexpr int32_t QUANT_MAX = 127;
+
+template <typename UpdT, typename ScaleT, typename ZeroT>
+class QuantUpdateScatter {
+public:
+    __aicore__ inline QuantUpdateScatter(){};
+
+    __aicore__ inline void Init(GM_ADDR var, GM_ADDR indices, GM_ADDR updates, GM_ADDR quant_scales,
+                                GM_ADDR quant_zero_points, GM_ADDR var_out,
+                                const QuantUpdateScatterTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline void InitScaleZero(GM_ADDR quant_scales, GM_ADDR quant_zero_points);
+    __aicore__ inline void CopyIn(int64_t task);
+    __aicore__ inline void Compute();
+    __aicore__ inline void CopyOut(int64_t task);
+
+private:
+    TPipe pipe_;
+    TQue<QuePosition::VECIN, BUFFER_NUM> inQue_;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outQue_;
+    // scales / zero_point 沿量化轴缓存（每个核只搬一次）
+    TBuf<QuePosition::VECCALC> scaleRawBuf_;
+    TBuf<QuePosition::VECCALC> scaleBuf_;
+    TBuf<QuePosition::VECCALC> zeroRawBuf_;
+    TBuf<QuePosition::VECCALC> zeroBuf_;
+    // 计算临时
+    TBuf<QuePosition::VECCALC> tmpBuf_;
+    TBuf<QuePosition::VECCALC> i32Buf_;
+
+    GlobalTensor<int8_t> varGM_;
+    GlobalTensor<int8_t> outGM_;
+    GlobalTensor<UpdT> updGM_;
+    GlobalTensor<int32_t> idxGM32_;
+    GlobalTensor<int64_t> idxGM64_;
+    GlobalTensor<ScaleT> scaleGM_;
+    GlobalTensor<ZeroT> zeroGM_;
+
+    LocalTensor<ScaleT> scaleRaw_;
+    LocalTensor<float> scaleF32_;
+    LocalTensor<ZeroT> zeroRaw_;
+    LocalTensor<float> zeroF32_;
+
+    int64_t totalTasks_ = 0;
+    int64_t tasksPerCore_ = 0;
+    int64_t taskRemainder_ = 0;
+    int64_t updP_ = 0;
+    int64_t updK_ = 0;
+    int64_t updW_ = 0;
+    int64_t varAxis_ = 0;
+    int64_t varSize_ = 0;
+    int64_t indicesType_ = 0;
+    int64_t reciprocal_ = 0;
+};
+
+template <typename UpdT, typename ScaleT, typename ZeroT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZeroT>::InitScaleZero(GM_ADDR quant_scales, GM_ADDR quant_zero_points)
+{
+    scaleRawBuf_.InitBuffer(updW_ * sizeof(ScaleT));
+    scaleBuf_.InitBuffer(updW_ * sizeof(float));
+    zeroRawBuf_.InitBuffer(updW_ * sizeof(ZeroT));
+    zeroBuf_.InitBuffer(updW_ * sizeof(float));
+    scaleRaw_ = scaleRawBuf_.template Get<ScaleT>();
+    scaleF32_ = scaleBuf_.template Get<float>();
+    zeroRaw_ = zeroRawBuf_.template Get<ZeroT>();
+    zeroF32_ = zeroBuf_.template Get<float>();
+
+    // scales: GM -> UB(原始类型) -> fp32；reciprocal_ 时改为 1/scale（对应内置 DivMode=MUL 分支）
+    scaleGM_.SetGlobalBuffer(reinterpret_cast<__gm__ ScaleT*>(quant_scales), updW_);
+    DataCopy(scaleRaw_, scaleGM_, updW_);
+    Cast(scaleF32_, scaleRaw_, RoundMode::CAST_NONE, updW_);
+    if (reciprocal_ != 0) {
+        Reciprocal(scaleF32_, scaleF32_, updW_);
+    }
+
+    // zero_points: 可选输入，缺省为全 0
+    if (quant_zero_points != nullptr) {
+        zeroGM_.SetGlobalBuffer(reinterpret_cast<__gm__ ZeroT*>(quant_zero_points), updW_);
+        DataCopy(zeroRaw_, zeroGM_, updW_);
+        Cast(zeroF32_, zeroRaw_, RoundMode::CAST_NONE, updW_);
+    } else {
+        Duplicate(zeroF32_, static_cast<float>(0), updW_);
+    }
+}
+
+template <typename UpdT, typename ScaleT, typename ZeroT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZeroT>::Init(GM_ADDR var, GM_ADDR indices, GM_ADDR updates,
+                                                                     GM_ADDR quant_scales, GM_ADDR quant_zero_points,
+                                                                     GM_ADDR var_out,
+                                                                     const QuantUpdateScatterTilingData* tilingData)
+{
+    totalTasks_ = tilingData->totalTasks;
+    tasksPerCore_ = tilingData->tasksPerCore;
+    taskRemainder_ = tilingData->taskRemainder;
+    updP_ = tilingData->updP;
+    updK_ = tilingData->updK;
+    updW_ = tilingData->updW;
+    varAxis_ = tilingData->varAxis;
+    varSize_ = tilingData->varSize;
+    indicesType_ = tilingData->indicesType;
+    reciprocal_ = tilingData->reciprocal;
+
+    // 输入/输出 GM
+    varGM_.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(var), varSize_);
+    outGM_.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(var_out), varSize_);
+    updGM_.SetGlobalBuffer(reinterpret_cast<__gm__ UpdT*>(updates),
+                           static_cast<uint64_t>(updP_ * updK_ * updW_));
+    if (indicesType_ == 0) {
+        idxGM32_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(indices), updP_);
+    } else {
+        idxGM64_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(indices), updP_);
+    }
+
+    // UB 队列：单槽大小 = 一行数据量，深度由 BUFFER_NUM 决定
+    inQue_.InitBuffer(updW_ * sizeof(UpdT));
+    outQue_.InitBuffer(updW_ * sizeof(int8_t));
+    tmpBuf_.InitBuffer(updW_ * sizeof(float));
+    i32Buf_.InitBuffer(updW_ * sizeof(int32_t));
+
+    InitScaleZero(quant_scales, quant_zero_points);
+}
+
+template <typename UpdT, typename ScaleT, typename ZeroT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZeroT>::CopyIn(int64_t task)
+{
+    int64_t p = task / updK_;
+    int64_t k = task % updK_;
+    int64_t srcOffset = (p * updK_ + k) * updW_;
+    LocalTensor<UpdT> updLocal = inQue_.AllocTensor<UpdT>();
+    DataCopy(updLocal, updGM_[srcOffset], updW_);
+    inQue_.EnQue(updLocal);
+}
+
+template <typename UpdT, typename ScaleT, typename ZeroT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZeroT>::Compute()
+{
+    LocalTensor<UpdT> updLocal = inQue_.DeQue<UpdT>();
+    LocalTensor<float> f32Tmp = tmpBuf_.template Get<float>();
+    LocalTensor<int32_t> i32Tmp = i32Buf_.template Get<int32_t>();
+    LocalTensor<int8_t> outLocal = outQue_.AllocTensor<int8_t>();
+
+    // q = rint(upd / scale + zero)，全程 fp32；reciprocal_=1 时 scale 已缓存为 1/scale，用乘
+    Cast(f32Tmp, updLocal, RoundMode::CAST_NONE, updW_);
+    if (reciprocal_ == 0) {
+        Div(f32Tmp, f32Tmp, scaleF32_, updW_);
+    } else {
+        Mul(f32Tmp, f32Tmp, scaleF32_, updW_);
+    }
+    Add(f32Tmp, f32Tmp, zeroF32_, updW_);
+
+    // 就近取偶取整 -> clip[-128,127] -> int8
+    Cast(i32Tmp, f32Tmp, RoundMode::CAST_RINT, updW_);
+    Mins(i32Tmp, i32Tmp, static_cast<int32_t>(QUANT_MAX), updW_);
+    Maxs(i32Tmp, i32Tmp, static_cast<int32_t>(QUANT_MIN), updW_);
+    Cast(outLocal, i32Tmp, RoundMode::CAST_NONE, updW_);
+
+    inQue_.FreeTensor(updLocal);
+    outQue_.EnQue(outLocal);
+}
+
+template <typename UpdT, typename ScaleT, typename ZeroT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZeroT>::CopyOut(int64_t task)
+{
+    int64_t p = task / updK_;
+    int64_t k = task % updK_;
+    int64_t idx = 0;
+    if (indicesType_ == 0) {
+        idx = static_cast<int64_t>(idxGM32_.GetValue(p));
+    } else {
+        idx = idxGM64_.GetValue(p);
+    }
+    LocalTensor<int8_t> outLocal = outQue_.DeQue<int8_t>();
+    int64_t dstRow = idx + k;
+    // 越界保护：目标行超出 var 的 axis 轴时不写入（内置不校验越界，此处保守跳过）
+    if (dstRow >= 0 && dstRow < varAxis_) {
+        int64_t dstOffset = (p * varAxis_ + dstRow) * updW_;
+        DataCopy(outGM_[dstOffset], outLocal, updW_);
+    }
+    outQue_.FreeTensor(outLocal);
+}
+
+template <typename UpdT, typename ScaleT, typename ZeroT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZeroT>::Process()
+{
+    uint32_t coreIdx = GetBlockIdx();
+    int64_t startTask = coreIdx * tasksPerCore_ + (coreIdx < taskRemainder_ ? coreIdx : taskRemainder_);
+    int64_t taskNum = tasksPerCore_ + (coreIdx < taskRemainder_ ? 1 : 0);
+    for (int64_t t = 0; t < taskNum; ++t) {
+        int64_t task = startTask + t;
+        CopyIn(task);
+        Compute();
+        CopyOut(task);
+    }
+}
+
+} // namespace NsQuantUpdateScatter
+#endif // QUANTUPDATESCATTER_H

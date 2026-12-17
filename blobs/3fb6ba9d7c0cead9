@@ -1,0 +1,31 @@
+/*!
+ * \file quant_update_scatter_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _QUANTUPDATESCATTER_TILING_DATA_H_
+#define _QUANTUPDATESCATTER_TILING_DATA_H_
+
+// 数据视图（axis 归一化到 [0, ndim-1]，quant_axis 固定为最后一维 W）：
+//   var / var_out 看成 [V0, H, A, T]：A 为 axis 轴长度，T 为 axis 之后所有维度的乘积（含最后一维 W）
+//   updates       看成 [P, H, B, T]：B 为 updates 在 axis 轴上的长度，P = updates.dim0 = indices 条目数
+//   quant_scales / quant_zero_points 长度 = W，在 T 段内按 W 周期重复（尾部广播）
+// 一次更新写入 out 的连续区间长度 = B * T；按 T-行为单位做分核与切块。
+struct QuantUpdateScatterTilingData {
+    int64_t totalRows = 0;     // var 的 T-行总数 = V0 * H * A
+    int64_t tailDim = 0;       // T：一次更新的连续块长度（axis 之后各维乘积）
+    int64_t periodDim = 0;     // W：最后一维长度，也是 scale/zero_point 的广播周期
+    int64_t axisDim = 0;       // A：var 在 axis 轴上的长度
+    int64_t headDim = 0;       // H：axis 之前（不含 dim0）各维乘积
+    int64_t updAxisDim = 0;    // B：updates 在 axis 轴上的长度（一次写入的块大小）
+    int64_t updFirstDim = 0;   // P：updates 的 dim0
+    int64_t tileElem = 0;      // 每轮 UB 处理的元素个数（32 元素对齐）
+    int64_t idxIs64 = 0;       // indices 是否为 int64
+    int64_t idxNum = 0;        // indices 元素个数（按扁平数组计），用于限制有效条目数
+    int64_t mulMode = 0;       // reciprocal_scale：0 = 除以 scale，1 = 乘以 scale
+    int64_t updNumel = 0;      // updates 实际元素数，用于防止越界读
+    int64_t scaleNumel = 0;    // quant_scales 实际元素数
+    int64_t zpNumel = 0;       // quant_zero_points 实际元素数（缺省时为 0）
+};
+#endif
+

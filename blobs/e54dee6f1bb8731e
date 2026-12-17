@@ -1,0 +1,470 @@
+/*!
+ * \file p_relu_grad_update.h
+ * \brief PReluGradUpdate 算子 kernel 实现（Ascend C）
+ *
+ * 语义（与内置 TBE 算子 prelu_grad_update 对齐）：
+ *   dx     = features > 0 ? grads : grads * w[c]
+ *   update = features > 0 ? 0     : features * grads
+ * 其中 w 按通道广播：w 形状为 [C]，c 是元素所在通道下标（shape 第 1 维）。
+ * f16/bf16 输入在 fp32 下计算，结果按 RNE 舍入回原 dtype。
+ *
+ * 实现要点：
+ * 1) 把张量看成 [N*C, inner] 的二维矩阵，inner = prod(shape[2:])。
+ *    同一行的元素共享同一个标量权重 w[c]：UB 内只需一个标量，不需要逐元素
+ *    权重向量，也不需要 Gather / 索引运算（这是本算子广播语义带来的最大简化）；
+ * 2) 一个 chunk 永不跨行，chunk 内 GM 地址连续；GM 侧允许非 32B 对齐（DataCopyPad），
+ *    UB 侧始终从缓冲区起点开始，保证矢量计算起始地址 32B 对齐；
+ * 3) 输入队列深度 2 + 下一块预取（CopyIn(i+1) 先于 Compute(i)），让 MTE2 与 V 流水；
+ * 4) 权重按窗口缓存在 UB（窗口长度 min(C,1024)），避免每块一次 GM 标量读；
+ *    窗口滑动时借助 VECIN 队列完成 MTE2->V 同步，再做一次 V->S 同步供标量读取。
+ *
+ * 说明：为了让代码在 C++11 的编译器上也能通过（本机自验证用 GCC 6.3），
+ * 类型分派使用 tag dispatch 而不是 if constexpr；功能与 CANN 9.x 的 C++17 编译一致。
+ */
+
+#ifndef PRELUGRADUPDATE_H
+#define PRELUGRADUPDATE_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "p_relu_grad_update_tiling_data.h"
+#include "p_relu_grad_update_tiling_key.h"
+
+namespace NsPReluGradUpdate {
+
+using namespace AscendC;
+
+constexpr int32_t BUFFER_NUM = 2;       // 输入/输出队列深度（乒乓）
+constexpr int64_t UB_BLOCK_BYTES = 32;  // UB 数据块大小
+// Ascend C 矢量指令按 256B 为一个 repeat 宽度：Compare 明确要求参与比较的区域是 256B 整数倍，
+// Select/Cast/Muls 等同样按该宽度处理，因此所有矢量指令的 count 都向上取整到 256B 对应的元素数。
+constexpr uint32_t VEC_ALIGN_BYTES = 256;
+constexpr uint32_t WEIGHT_CAP_ALIGN = 128;  // 权重缓存缓冲区的元素数对齐
+// 注意：不要用 DT_FP16 / DT_FP32 / DT_BF16 这些名字——CANN 的 kernel_type.h 里它们是宏
+// （DT_BF16 宏展开成 27），命名冲突会在真机编译期报 expected unqualified-id
+constexpr int32_t PRLU_DT_FP16 = 0;
+constexpr int32_t PRLU_DT_FP32 = 1;
+constexpr int32_t PRLU_DT_BF16 = 2;
+
+/*! \brief 向上取整 */
+__aicore__ inline uint32_t PrluAlignUp(uint32_t value, uint32_t align)
+{
+    return (value + align - 1U) / align * align;
+}
+
+/*! \brief 计算路径标签：fp32 直接算，f16/bf16 先升精度 */
+struct FloatPath {};
+struct NarrowPath {};
+
+template <typename U>
+struct PathOf {
+    using type = NarrowPath;
+};
+template <>
+struct PathOf<float> {
+    using type = FloatPath;
+};
+
+// 备注：早期版本这里有一对 half/bfloat16 位模式转 float 的辅助函数，确认未被调用后删除。
+// 原因：真机 AICore 编译器禁止浮点与整型之间的显式转换（会报
+//       cast between floating and unsigned integer variable is not allowed in aicore function），
+//       而 bf16/half 的计算统一走 AscendC::Cast，不需要手工位运算。
+
+template <typename T, int32_t DT>
+class PReluGradUpdate {
+public:
+    __aicore__ inline PReluGradUpdate() {}
+
+    __aicore__ inline void Init(GM_ADDR grads, GM_ADDR features, GM_ADDR weights, GM_ADDR dx, GM_ADDR update,
+                                const PReluGradUpdateTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    using Path = typename PathOf<T>::type;
+
+    __aicore__ inline void ChunkInfo(int64_t chunkIdx, int64_t& gmOffset, int64_t& count, int64_t& channel);
+    __aicore__ inline void CopyInTensor(const GlobalTensor<T>& src, int64_t offset, int64_t count,
+                                        const LocalTensor<T>& dst);
+    __aicore__ inline void CopyOutTensor(const GlobalTensor<T>& dst, int64_t offset, int64_t count,
+                                         const LocalTensor<T>& src);
+    __aicore__ inline void CopyIn(int64_t chunkIdx);
+    __aicore__ inline void Compute(int64_t chunkIdx);
+    __aicore__ inline void CopyOut(int64_t chunkIdx);
+    __aicore__ inline void EnsureWeightWindow(int64_t channel);
+    __aicore__ inline float WeightOf(int64_t channel);
+
+    // 编译期分派：额外缓冲（仅 f16/bf16 需要 fp32 升精度缓冲）
+    __aicore__ inline void InitExtraBuffers(FloatPath, uint32_t ubFactor);
+    __aicore__ inline void InitExtraBuffers(NarrowPath, uint32_t ubFactor);
+    // 编译期分派：把权重窗口转成 float 缓存
+    __aicore__ inline void CopyWeightToFloat(const LocalTensor<float>& wFloat, const LocalTensor<T>& wDeq,
+                                             uint32_t len, FloatPath);
+    __aicore__ inline void CopyWeightToFloat(const LocalTensor<float>& wFloat, const LocalTensor<T>& wDeq,
+                                             uint32_t len, NarrowPath);
+    // 编译期分派：主体计算
+    __aicore__ inline void ComputeBody(const LocalTensor<T>& gradLocal, const LocalTensor<T>& featLocal,
+                                       const LocalTensor<T>& dxLocal, const LocalTensor<T>& updLocal, float weight,
+                                       uint32_t n, FloatPath);
+    __aicore__ inline void ComputeBody(const LocalTensor<T>& gradLocal, const LocalTensor<T>& featLocal,
+                                       const LocalTensor<T>& dxLocal, const LocalTensor<T>& updLocal, float weight,
+                                       uint32_t n, NarrowPath);
+
+private:
+    TPipe pipe_;
+
+    TQue<QuePosition::VECIN, BUFFER_NUM> inGradQue_;
+    TQue<QuePosition::VECIN, BUFFER_NUM> inFeatQue_;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outDxQue_;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outUpdQue_;
+    TQue<QuePosition::VECIN, 1> weightQue_;
+
+    TBuf<TPosition::VECCALC> maskBuf_;    // Compare 的按位 mask
+    TBuf<TPosition::VECCALC> tmpBuf_;     // fp32 临时量
+    TBuf<TPosition::VECCALC> zeroBuf_;    // 全 0 fp32 向量
+    TBuf<TPosition::VECCALC> wFloatBuf_;  // 权重窗口（float）
+    TBuf<TPosition::VECCALC> wTypeBuf_;   // 权重窗口（原始 dtype，仅 f16/bf16）
+    TBuf<TPosition::VECCALC> gF32Buf_;    // grads 升精度缓冲（仅 f16/bf16）
+    TBuf<TPosition::VECCALC> fF32Buf_;    // features 升精度缓冲（仅 f16/bf16）
+    TBuf<TPosition::VECCALC> dxF32Buf_;   // dx 计算缓冲（仅 f16/bf16）
+    TBuf<TPosition::VECCALC> updF32Buf_;  // update 计算缓冲（仅 f16/bf16）
+
+    GlobalTensor<T> gradsGM_;
+    GlobalTensor<T> featuresGM_;
+    GlobalTensor<T> dxGM_;
+    GlobalTensor<T> updateGM_;
+    GlobalTensor<T> weightsGM_;
+
+    int64_t totalNum_ = 0;
+    int64_t inner_ = 1;
+    int64_t channelNum_ = 1;
+    int64_t rowNum_ = 0;
+    int64_t ubFactor_ = 8;
+    int64_t tilesPerRow_ = 1;
+    int64_t totalChunks_ = 0;
+    int64_t chunksPerCore_ = 0;
+    int64_t chunkRemainder_ = 0;
+    int64_t weightCacheLen_ = 1;
+
+    int64_t startChunk_ = 0;
+    int64_t endChunk_ = 0;
+
+    int64_t winStart_ = -1;   // 当前权重窗口起始通道
+    int64_t winLen_ = 0;      // 当前权重窗口长度
+    TEventID vsEventId_ = 0;  // V -> S 同步事件（权重窗口刷新后使用）
+};
+
+template <typename T, int32_t DT>
+__aicore__ inline void PReluGradUpdate<T, DT>::Init(GM_ADDR grads, GM_ADDR features, GM_ADDR weights,
+                                                    GM_ADDR dx, GM_ADDR update,
+                                                    const PReluGradUpdateTilingData* tilingData)
+{
+    totalNum_ = tilingData->totalNum;
+    inner_ = tilingData->inner;
+    channelNum_ = tilingData->channelNum;
+    rowNum_ = tilingData->rowNum;
+    ubFactor_ = tilingData->ubFactor;
+    tilesPerRow_ = tilingData->tilesPerRow;
+    totalChunks_ = tilingData->totalChunks;
+    chunksPerCore_ = tilingData->chunksPerCore;
+    chunkRemainder_ = tilingData->chunkRemainder;
+    weightCacheLen_ = tilingData->weightCacheLen;
+
+    gradsGM_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(grads), static_cast<uint32_t>(totalNum_));
+    featuresGM_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(features), static_cast<uint32_t>(totalNum_));
+    dxGM_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(dx), static_cast<uint32_t>(totalNum_));
+    updateGM_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(update), static_cast<uint32_t>(totalNum_));
+    weightsGM_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(weights), static_cast<uint32_t>(channelNum_));
+
+    const int64_t blockIdx = static_cast<int64_t>(GetBlockIdx());
+    // floor + remainder 均衡分配：前 chunkRemainder 个核各多拿 1 块
+    const int64_t extra = (blockIdx < chunkRemainder_) ? 1 : 0;
+    startChunk_ = blockIdx * chunksPerCore_ + ((blockIdx < chunkRemainder_) ? blockIdx : chunkRemainder_);
+    endChunk_ = startChunk_ + chunksPerCore_ + extra;
+    if (startChunk_ > totalChunks_) {
+        startChunk_ = totalChunks_;
+    }
+    if (endChunk_ > totalChunks_) {
+        endChunk_ = totalChunks_;
+    }
+
+    const uint32_t ubFactor = static_cast<uint32_t>(ubFactor_);
+    const uint32_t maskBytes = PrluAlignUp((ubFactor + 7U) / 8U, UB_BLOCK_BYTES);
+    // 权重缓冲按 128 元素对齐分配：矢量指令按 256B 宽度向上取整后仍在缓冲区内
+    const uint32_t weightCap = PrluAlignUp(static_cast<uint32_t>(weightCacheLen_), WEIGHT_CAP_ALIGN);
+
+    pipe_.InitBuffer(inGradQue_, BUFFER_NUM, ubFactor * sizeof(T));
+    pipe_.InitBuffer(inFeatQue_, BUFFER_NUM, ubFactor * sizeof(T));
+    pipe_.InitBuffer(outDxQue_, BUFFER_NUM, ubFactor * sizeof(T));
+    pipe_.InitBuffer(outUpdQue_, BUFFER_NUM, ubFactor * sizeof(T));
+    pipe_.InitBuffer(weightQue_, 1, static_cast<uint32_t>(weightCap * sizeof(T) + UB_BLOCK_BYTES));
+
+    pipe_.InitBuffer(maskBuf_, maskBytes);
+    pipe_.InitBuffer(tmpBuf_, ubFactor * sizeof(float));
+    pipe_.InitBuffer(zeroBuf_, ubFactor * sizeof(float));
+    pipe_.InitBuffer(wFloatBuf_, static_cast<uint32_t>(weightCap * sizeof(float) + UB_BLOCK_BYTES));
+    InitExtraBuffers(Path{}, ubFactor);
+
+    LocalTensor<float> zeroLocal = zeroBuf_.Get<float>();
+    Duplicate(zeroLocal, 0.0f, ubFactor);
+
+    // 权重窗口刷新后要做一次 V -> S 同步（矢量写 UB、标量读 UB）。
+    // 事件 ID 在 Init 取一次复用；若当前 CANN 版本没有 TPipe::FetchEventID，
+    // 换成 GetTPipePtr()->AllocEventID<HardEvent::V_S>() 即可（记得 ReleaseEventID）。
+    vsEventId_ = GetTPipePtr()->FetchEventID(HardEvent::V_S);
+}
+
+/* fp32 路径不需要额外的升精度缓冲 */
+template <typename T, int32_t DT>
+__aicore__ inline void PReluGradUpdate<T, DT>::InitExtraBuffers(FloatPath, uint32_t)
+{
+}
+
+template <typename T, int32_t DT>
+__aicore__ inline void PReluGradUpdate<T, DT>::InitExtraBuffers(NarrowPath, uint32_t ubFactor)
+{
+    const uint32_t weightCap = PrluAlignUp(static_cast<uint32_t>(weightCacheLen_), WEIGHT_CAP_ALIGN);
+    pipe_.InitBuffer(wTypeBuf_, static_cast<uint32_t>(weightCap * sizeof(T) + UB_BLOCK_BYTES));
+    pipe_.InitBuffer(gF32Buf_, ubFactor * sizeof(float));
+    pipe_.InitBuffer(fF32Buf_, ubFactor * sizeof(float));
+    pipe_.InitBuffer(dxF32Buf_, ubFactor * sizeof(float));
+    pipe_.InitBuffer(updF32Buf_, ubFactor * sizeof(float));
+}
+
+template <typename T, int32_t DT>
+__aicore__ inline void PReluGradUpdate<T, DT>::ChunkInfo(int64_t chunkIdx, int64_t& gmOffset, int64_t& count,
+                                                         int64_t& channel)
+{
+    const int64_t row = chunkIdx / tilesPerRow_;
+    const int64_t tile = chunkIdx - row * tilesPerRow_;
+    const int64_t start = tile * ubFactor_;
+    gmOffset = row * inner_ + start;
+    const int64_t remain = inner_ - start;
+    count = (remain < ubFactor_) ? remain : ubFactor_;
+    channel = row % channelNum_;
+}
+
+template <typename T, int32_t DT>
+__aicore__ inline void PReluGradUpdate<T, DT>::CopyInTensor(const GlobalTensor<T>& src, int64_t offset,
+                                                            int64_t count, const LocalTensor<T>& dst)
+{
+    const int64_t bytes = count * static_cast<int64_t>(sizeof(T));
+    if ((bytes % UB_BLOCK_BYTES) == 0 && (offset * static_cast<int64_t>(sizeof(T))) % UB_BLOCK_BYTES == 0) {
+        DataCopy(dst, src[static_cast<uint32_t>(offset)], static_cast<uint32_t>(count));
+    } else {
+        DataCopyExtParams copyParams{};
+        copyParams.blockCount = 1;
+        copyParams.blockLen = static_cast<uint32_t>(bytes);
+        copyParams.srcStride = 0;
+        copyParams.dstStride = 0;
+        DataCopyPadExtParams<T> padParams{};
+        padParams.isPad = false;
+        padParams.leftPadding = 0;
+        padParams.rightPadding = 0;
+        DataCopyPad(dst, src[static_cast<uint32_t>(offset)], copyParams, padParams);
+    }
+}
+
+template <typename T, int32_t DT>
+__aicore__ inline void PReluGradUpdate<T, DT>::CopyOutTensor(const GlobalTensor<T>& dst, int64_t offset,
+                                                             int64_t count, const LocalTensor<T>& src)
+{
+    const int64_t bytes = count * static_cast<int64_t>(sizeof(T));
+    if ((bytes % UB_BLOCK_BYTES) == 0 && (offset * static_cast<int64_t>(sizeof(T))) % UB_BLOCK_BYTES == 0) {
+        DataCopy(dst[static_cast<uint32_t>(offset)], src, static_cast<uint32_t>(count));
+    } else {
+        DataCopyExtParams copyParams{};
+        copyParams.blockCount = 1;
+        copyParams.blockLen = static_cast<uint32_t>(bytes);
+        copyParams.srcStride = 0;
+        copyParams.dstStride = 0;
+        DataCopyPad(dst[static_cast<uint32_t>(offset)], src, copyParams);
+    }
+}
+
+template <typename T, int32_t DT>
+__aicore__ inline void PReluGradUpdate<T, DT>::CopyIn(int64_t chunkIdx)
+{
+    int64_t offset = 0;
+    int64_t count = 0;
+    int64_t channel = 0;
+    ChunkInfo(chunkIdx, offset, count, channel);
+
+    LocalTensor<T> gradLocal = inGradQue_.AllocTensor<T>();
+    CopyInTensor(gradsGM_, offset, count, gradLocal);
+    inGradQue_.EnQue(gradLocal);
+
+    LocalTensor<T> featLocal = inFeatQue_.AllocTensor<T>();
+    CopyInTensor(featuresGM_, offset, count, featLocal);
+    inFeatQue_.EnQue(featLocal);
+}
+
+template <typename T, int32_t DT>
+__aicore__ inline void PReluGradUpdate<T, DT>::CopyWeightToFloat(const LocalTensor<float>& wFloat,
+                                                                const LocalTensor<T>& wDeq, uint32_t len,
+                                                                FloatPath)
+{
+    // float -> float：用矢量指令搬一份到缓存 TBuf（避免 UB->UB DataCopy 的对齐差异）
+    // 矢量指令 count 需 256B 对齐，缓冲按 WEIGHT_CAP_ALIGN 分配，向上取整不会越界
+    Muls(wFloat, wDeq, 1.0f, PrluAlignUp(len, static_cast<uint32_t>(VEC_ALIGN_BYTES / sizeof(float))));
+}
+
+template <typename T, int32_t DT>
+__aicore__ inline void PReluGradUpdate<T, DT>::CopyWeightToFloat(const LocalTensor<float>& wFloat,
+                                                                const LocalTensor<T>& wDeq, uint32_t len,
+                                                                NarrowPath)
+{
+    // 按 256B（128 个 f16 元素）向上取整；缓冲区已按 WEIGHT_CAP_ALIGN 对齐并留 32B 余量，
+    // 多余的槽位不会被 WeightOf 读到，只用于满足矢量指令的对齐要求
+    const uint32_t castCount = PrluAlignUp(len, static_cast<uint32_t>(VEC_ALIGN_BYTES / sizeof(T)));
+    Cast(wFloat, wDeq, RoundMode::CAST_NONE, castCount);
+}
+
+template <typename T, int32_t DT>
+__aicore__ inline void PReluGradUpdate<T, DT>::EnsureWeightWindow(int64_t channel)
+{
+    int64_t len = weightCacheLen_;
+    if (channel + len > channelNum_) {
+        len = channelNum_ - channel;
+    }
+    winStart_ = channel;
+    winLen_ = len;
+
+    LocalTensor<float> wFloat = wFloatBuf_.Get<float>();
+    const uint32_t copyLen = static_cast<uint32_t>(len);
+
+    LocalTensor<T> wType = weightQue_.AllocTensor<T>();
+    CopyInTensor(weightsGM_, channel, len, wType);
+    weightQue_.EnQue(wType);
+    LocalTensor<T> wDeq = weightQue_.DeQue<T>();
+
+    CopyWeightToFloat(wFloat, wDeq, copyLen, Path{});
+    weightQue_.FreeTensor(wDeq);
+
+    // 上面是矢量写、下面 WeightOf 用标量读 UB，必须做 V -> S 同步
+    SetFlag<HardEvent::V_S>(vsEventId_);
+    WaitFlag<HardEvent::V_S>(vsEventId_);
+}
+
+template <typename T, int32_t DT>
+__aicore__ inline float PReluGradUpdate<T, DT>::WeightOf(int64_t channel)
+{
+    if (channel < winStart_ || channel >= winStart_ + winLen_) {
+        EnsureWeightWindow(channel);
+    }
+    LocalTensor<float> wFloat = wFloatBuf_.Get<float>();
+    return wFloat.GetValue(static_cast<uint32_t>(channel - winStart_));
+}
+
+/* fp32：直接在队列缓冲上计算 */
+template <typename T, int32_t DT>
+__aicore__ inline void PReluGradUpdate<T, DT>::ComputeBody(const LocalTensor<T>& gradLocal,
+                                                           const LocalTensor<T>& featLocal,
+                                                           const LocalTensor<T>& dxLocal,
+                                                           const LocalTensor<T>& updLocal, float weight,
+                                                           uint32_t n, FloatPath)
+{
+    LocalTensor<uint8_t> maskLocal = maskBuf_.Get<uint8_t>();
+    LocalTensor<float> tmpLocal = tmpBuf_.Get<float>();
+    LocalTensor<float> zeroLocal = zeroBuf_.Get<float>();
+
+    // 矢量指令按 256B 宽度处理：count 向上取整；多出来的元素只落在 UB 缓冲里，
+    // 不会被 CopyOut 写回 GM（CopyOut 用的仍是 count）。
+    const uint32_t nAligned = PrluAlignUp(n, static_cast<uint32_t>(VEC_ALIGN_BYTES / sizeof(T)));
+
+    Compare(maskLocal, featLocal, zeroLocal, CMPMODE::GT, nAligned);
+    Muls(tmpLocal, gradLocal, weight, nAligned);
+    Select(dxLocal, maskLocal, gradLocal, tmpLocal, SELMODE::VSEL_TENSOR_TENSOR_MODE, nAligned);
+    Mul(tmpLocal, featLocal, gradLocal, nAligned);
+    Select(updLocal, maskLocal, zeroLocal, tmpLocal, SELMODE::VSEL_TENSOR_TENSOR_MODE, nAligned);
+}
+
+/* f16/bf16：先升到 fp32 计算，再按 RNE 舍入回原 dtype */
+template <typename T, int32_t DT>
+__aicore__ inline void PReluGradUpdate<T, DT>::ComputeBody(const LocalTensor<T>& gradLocal,
+                                                           const LocalTensor<T>& featLocal,
+                                                           const LocalTensor<T>& dxLocal,
+                                                           const LocalTensor<T>& updLocal, float weight,
+                                                           uint32_t n, NarrowPath)
+{
+    LocalTensor<float> gradF32 = gF32Buf_.Get<float>();
+    LocalTensor<float> featF32 = fF32Buf_.Get<float>();
+    LocalTensor<float> dxF32 = dxF32Buf_.Get<float>();
+    LocalTensor<float> updF32 = updF32Buf_.Get<float>();
+    LocalTensor<uint8_t> maskLocal = maskBuf_.Get<uint8_t>();
+    LocalTensor<float> tmpLocal = tmpBuf_.Get<float>();
+    LocalTensor<float> zeroLocal = zeroBuf_.Get<float>();
+
+    // 同 fp32 路径：所有矢量指令按 256B 宽度向上取整
+    const uint32_t nAligned = PrluAlignUp(n, static_cast<uint32_t>(VEC_ALIGN_BYTES / sizeof(T)));
+
+    Cast(gradF32, gradLocal, RoundMode::CAST_NONE, nAligned);
+    Cast(featF32, featLocal, RoundMode::CAST_NONE, nAligned);
+    Compare(maskLocal, featF32, zeroLocal, CMPMODE::GT, nAligned);
+    Muls(tmpLocal, gradF32, weight, nAligned);
+    Select(dxF32, maskLocal, gradF32, tmpLocal, SELMODE::VSEL_TENSOR_TENSOR_MODE, nAligned);
+    Mul(tmpLocal, featF32, gradF32, nAligned);
+    Select(updF32, maskLocal, zeroLocal, tmpLocal, SELMODE::VSEL_TENSOR_TENSOR_MODE, nAligned);
+    Cast(dxLocal, dxF32, RoundMode::CAST_RINT, nAligned);
+    Cast(updLocal, updF32, RoundMode::CAST_RINT, nAligned);
+}
+
+template <typename T, int32_t DT>
+__aicore__ inline void PReluGradUpdate<T, DT>::Compute(int64_t chunkIdx)
+{
+    int64_t offset = 0;
+    int64_t count = 0;
+    int64_t channel = 0;
+    ChunkInfo(chunkIdx, offset, count, channel);
+
+    LocalTensor<T> gradLocal = inGradQue_.DeQue<T>();
+    LocalTensor<T> featLocal = inFeatQue_.DeQue<T>();
+
+    const float weight = WeightOf(channel);
+    const uint32_t n = static_cast<uint32_t>(count);
+
+    LocalTensor<T> dxLocal = outDxQue_.AllocTensor<T>();
+    LocalTensor<T> updLocal = outUpdQue_.AllocTensor<T>();
+
+    ComputeBody(gradLocal, featLocal, dxLocal, updLocal, weight, n, Path{});
+
+    inGradQue_.FreeTensor(gradLocal);
+    inFeatQue_.FreeTensor(featLocal);
+    outDxQue_.EnQue(dxLocal);
+    outUpdQue_.EnQue(updLocal);
+}
+
+template <typename T, int32_t DT>
+__aicore__ inline void PReluGradUpdate<T, DT>::CopyOut(int64_t chunkIdx)
+{
+    int64_t offset = 0;
+    int64_t count = 0;
+    int64_t channel = 0;
+    ChunkInfo(chunkIdx, offset, count, channel);
+
+    LocalTensor<T> dxLocal = outDxQue_.DeQue<T>();
+    CopyOutTensor(dxGM_, offset, count, dxLocal);
+    outDxQue_.FreeTensor(dxLocal);
+
+    LocalTensor<T> updLocal = outUpdQue_.DeQue<T>();
+    CopyOutTensor(updateGM_, offset, count, updLocal);
+    outUpdQue_.FreeTensor(updLocal);
+}
+
+template <typename T, int32_t DT>
+__aicore__ inline void PReluGradUpdate<T, DT>::Process()
+{
+    if (endChunk_ <= startChunk_ || totalNum_ <= 0) {
+        return;
+    }
+    CopyIn(startChunk_);
+    for (int64_t idx = startChunk_; idx < endChunk_; ++idx) {
+        if (idx + 1 < endChunk_) {
+            CopyIn(idx + 1); // 预取下一块，让 MTE2 与 V 流水
+        }
+        Compute(idx);
+        CopyOut(idx);
+    }
+}
+
+} // namespace NsPReluGradUpdate
+#endif // PRELUGRADUPDATE_H

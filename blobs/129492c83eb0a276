@@ -1,0 +1,27 @@
+#ifndef __CONFUSIONTRANSPOSED_TILING_KEY_H__
+#define __CONFUSIONTRANSPOSED_TILING_KEY_H__
+
+#include "ascendc/host_api/tiling/template_argument.h"
+
+// Two common modes followed by the fixed schedules for each element width.
+ASCENDC_TPL_ARGS_DECL(
+    ConfusionTransposeD,
+    ASCENDC_TPL_UINT_DECL(schMode, 5, ASCENDC_TPL_UI_RANGE, 1, 0, 25));
+
+// CANN builds a separate object for each input type. The host sees the
+// full range, the device only needs the schedules for its element width.
+#if defined(ORIG_DTYPE_X) && defined(DT_INT8) && (ORIG_DTYPE_X == DT_INT8 || ORIG_DTYPE_X == DT_UINT8)
+#define CTD_LAST_KEY 6
+#elif defined(ORIG_DTYPE_X) && defined(DT_FLOAT16) && (ORIG_DTYPE_X == DT_FLOAT16 || ORIG_DTYPE_X == DT_BF16 || ORIG_DTYPE_X == DT_INT16 || ORIG_DTYPE_X == DT_UINT16)
+#define CTD_LAST_KEY 9
+#elif defined(ORIG_DTYPE_X) && defined(DT_INT64) && (ORIG_DTYPE_X == DT_INT64 || ORIG_DTYPE_X == DT_UINT64)
+#define CTD_LAST_KEY 3
+#else
+#define CTD_LAST_KEY 25
+#endif
+
+ASCENDC_TPL_SEL(ASCENDC_TPL_ARGS_SEL(
+    ASCENDC_TPL_UINT_SEL(schMode, ASCENDC_TPL_UI_RANGE, 1, 0, CTD_LAST_KEY)));
+#undef CTD_LAST_KEY
+
+#endif

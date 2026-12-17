@@ -1,0 +1,6 @@
+#ifndef CONFUSIONTRANSPOSED_H
+#define CONFUSIONTRANSPOSED_H
+#include "kernel_operator.h"
+#include "confusion_transpose_d_tiling_data.h"
+#include "confusion_transpose_d_tiling_key.h"
+#endif

@@ -1,0 +1,56 @@
+/*!
+ * \file p_relu_grad_update.cpp
+ * \brief PReluGradUpdate 算子 kernel 入口
+ *
+ * schMode 由 host tiling 依据输入 dtype 选择（见 tiling_key.h）：
+ *   0 -> float16   1 -> float32   2 -> bfloat16
+ */
+
+#include "p_relu_grad_update.h"
+
+using namespace NsPReluGradUpdate;
+
+enum class PReluGradUpdateTilingKey : uint32_t
+{
+    TILING_KEY_PRELUGRADUPDATE_MODE_0 = 0,  // fp16
+    TILING_KEY_PRELUGRADUPDATE_MODE_1 = 1,  // fp32
+    TILING_KEY_PRELUGRADUPDATE_MODE_2 = 2,  // bf16
+};
+
+/*! \brief 把 tilingKey 映射到元素类型与计算路径（编译期完成） */
+template <uint32_t schMode>
+struct SchModeTraits;
+
+template <>
+struct SchModeTraits<static_cast<uint32_t>(PReluGradUpdateTilingKey::TILING_KEY_PRELUGRADUPDATE_MODE_0)> {
+    using ElemT = half;
+    static constexpr int32_t kDtype = PRLU_DT_FP16;
+};
+
+template <>
+struct SchModeTraits<static_cast<uint32_t>(PReluGradUpdateTilingKey::TILING_KEY_PRELUGRADUPDATE_MODE_1)> {
+    using ElemT = float;
+    static constexpr int32_t kDtype = PRLU_DT_FP32;
+};
+
+template <>
+struct SchModeTraits<static_cast<uint32_t>(PReluGradUpdateTilingKey::TILING_KEY_PRELUGRADUPDATE_MODE_2)> {
+    using ElemT = bfloat16_t;
+    static constexpr int32_t kDtype = PRLU_DT_BF16;
+};
+
+template <uint32_t schMode>
+__global__ __aicore__ void p_relu_grad_update(GM_ADDR grads, GM_ADDR features, GM_ADDR weights, GM_ADDR dx,
+                                              GM_ADDR update, GM_ADDR workspace, GM_ADDR tiling)
+{
+    REGISTER_TILING_DEFAULT(PReluGradUpdateTilingData);
+    GET_TILING_DATA_WITH_STRUCT(PReluGradUpdateTilingData, tilingData, tiling);
+    (void)workspace; // 本算子不需要 workspace
+    using Traits = SchModeTraits<schMode>;
+    // TPipe 必须在 kernel 类外创建：作为类成员会阻止 Scalar 常量折叠/常量传播
+    // （官方实测 scalar_time 约 +17%），小 shape 下这部分固定开销占比很高。
+    TPipe pipe;
+    PReluGradUpdate<typename Traits::ElemT, Traits::kDtype> op;
+    op.Init(grads, features, weights, dx, update, &tilingData, &pipe);
+    op.Process();
+}

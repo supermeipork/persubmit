@@ -1,0 +1,265 @@
+/*!
+ * \file p_relu_grad_update_tiling.cpp
+ * \brief PReluGradUpdate 算子 Tiling 实现
+ *
+ * Tiling 思路：
+ *   1. features 按 [N, C, inner...] 理解（weights 为 [C]，按第 1 维广播），
+ *      innerSize = prod(shape[2:])，一个 batch 的权重周期 period = C * innerSize；
+ *   2. 若 period 能整块放进 UB 且切片满足 32B 对齐，走 MODE_PERIOD：周期权重常驻 UB，
+ *      主循环是平坦等长 tile，features 为二维 [N, C]（innerSize == 1）时也不会退化成逐元素循环；
+ *   3. 否则走 MODE_CHANNEL：按通道平面循环，平面内权重是标量；
+ *   4. blockFactor 按核数均分并对齐（MODE_PERIOD 对齐到 period，保证每核起始相位为 0）。
+ */
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/p_relu_grad_update_tiling_data.h"
+#include "../op_kernel/p_relu_grad_update_tiling_key.h"
+
+namespace optiling {
+
+constexpr uint32_t WS_SYS_SIZE = 0U;
+
+// 矢量指令一次 repeat 处理 256B，fp32 计算下为 64 个元素
+constexpr int64_t ALIGN_ELEM = 64;
+// UB 内按通道切片的起始偏移需要 32B 对齐，fp32 计算下为 8 个元素
+constexpr int64_t SLICE_ALIGN_ELEM = 8;
+// Select 模式 1/2 需要预留 8KB 临时空间，另留出对齐/pipeline 余量
+constexpr int64_t UB_RESERVE_BYTES = 32768;
+// 单次循环处理元素数上限，避免单块 tile 过大
+constexpr int64_t MAX_UB_FACTOR = 16384;
+/* 每元素 UB 占用 × 8（定点表示，避免浮点运算）：
+ *   4 组 queue × 2 倍缓冲 × 4B + Compare 掩码 1/8B = 32.125B → 257
+ *   （bfloat16 另需 4 块 fp32 计算区，与入队侧合计仍是 32.125B） */
+constexpr int64_t UB_BYTES_X8_PER_ELEM = 257;
+
+constexpr int64_t MODE_CHANNEL = 0;
+constexpr int64_t MODE_PERIOD = 1;
+
+static const gert::Shape g_vec_1_shape = {1};
+
+static inline const gert::Shape EnsureNotScalar(const gert::Shape& in_shape) {
+    if (in_shape.GetDimNum() == 0) {
+        return g_vec_1_shape;
+    }
+    return in_shape;
+}
+
+static inline int64_t AlignUp(int64_t value, int64_t align)
+{
+    return (value + align - 1) / align * align;
+}
+
+static inline int64_t AlignDown(int64_t value, int64_t align)
+{
+    return value / align * align;
+}
+
+static inline int64_t DivCeil(int64_t value, int64_t align)
+{
+    return (value + align - 1) / align;
+}
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    currentWorkspace[0] = WS_SYS_SIZE;
+    return ge::GRAPH_SUCCESS;
+}
+
+// 按 UB 预算计算单次循环可处理的元素数；residentBytes 是常驻 UB 的权重开销
+static int64_t CalcUbFactor(uint64_t ubSize, int64_t residentBytes)
+{
+    const int64_t slack = ALIGN_ELEM * UB_BYTES_X8_PER_ELEM / 8;
+    int64_t avail = static_cast<int64_t>(ubSize) - UB_RESERVE_BYTES - residentBytes;
+    if (avail <= slack + 2048) {
+        return 0;
+    }
+    int64_t elems = (avail - slack) * 8 / UB_BYTES_X8_PER_ELEM;
+    if (elems <= 0) {
+        return 0;
+    }
+    elems = AlignDown(elems, ALIGN_ELEM);
+    if (elems > MAX_UB_FACTOR) {
+        elems = AlignDown(MAX_UB_FACTOR, ALIGN_ELEM);
+    }
+    return elems;
+}
+
+static ge::graphStatus PReluGradUpdateTilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize;
+    int64_t coreNum;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+
+    OP_CHECK_IF(
+        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    PReluGradUpdateTilingData* tiling = context->GetTilingData<PReluGradUpdateTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+    // 显式声明 tiling data 有效长度，保证 kernel 侧 GET_TILING_DATA 的拷贝长度确定
+    auto rawTilingData = context->GetRawTilingData();
+    OP_CHECK_NULL_WITH_CONTEXT(context, rawTilingData);
+    rawTilingData->SetDataSize(sizeof(PReluGradUpdateTilingData));
+
+    // ---------- 1. 解析 shape：features 按 [N, C, inner...] 理解 ----------
+    // 注意：TilingContext::GetInputShape 返回的是 StorageShape 包装，
+    // 取维度前必须先 GetStorageShape() 解包成 gert::Shape。
+    const gert::StorageShape* gradsShapePtr = context->GetInputShape(0);
+    const gert::StorageShape* featuresShapePtr = context->GetInputShape(1);
+    const gert::StorageShape* weightsShapePtr = context->GetInputShape(2);
+    OP_CHECK_NULL_WITH_CONTEXT(context, gradsShapePtr);
+    OP_CHECK_NULL_WITH_CONTEXT(context, featuresShapePtr);
+    OP_CHECK_NULL_WITH_CONTEXT(context, weightsShapePtr);
+    const gert::Shape gradsShape = EnsureNotScalar(gradsShapePtr->GetStorageShape());
+    const gert::Shape featuresShape = EnsureNotScalar(featuresShapePtr->GetStorageShape());
+    const gert::Shape weightsShape = EnsureNotScalar(weightsShapePtr->GetStorageShape());
+
+    // grads 与 features 逐元素对应，形状必须完全一致，否则 dx/update 的下标映射会越界
+    OP_CHECK_IF(
+        gradsShape.GetDimNum() != featuresShape.GetDimNum(),
+        OP_LOGE(context, "grads rank %zu mismatch features rank %zu", gradsShape.GetDimNum(),
+            featuresShape.GetDimNum()),
+        return ge::GRAPH_FAILED);
+    for (size_t i = 0; i < featuresShape.GetDimNum(); ++i) {
+        OP_CHECK_IF(
+            gradsShape.GetDim(i) != featuresShape.GetDim(i),
+            OP_LOGE(context, "grads dim %zu = %ld mismatch features dim = %ld", i, gradsShape.GetDim(i),
+                featuresShape.GetDim(i)),
+            return ge::GRAPH_FAILED);
+    }
+
+    int64_t totalNum = 1;
+    for (size_t i = 0; i < featuresShape.GetDimNum(); ++i) {
+        totalNum *= featuresShape.GetDim(i);
+    }
+
+    int64_t channelNum = 1;
+    int64_t innerSize = totalNum;
+    if (featuresShape.GetDimNum() >= 2) {
+        channelNum = featuresShape.GetDim(1);
+        innerSize = 1;
+        for (size_t i = 2; i < featuresShape.GetDimNum(); ++i) {
+            innerSize *= featuresShape.GetDim(i);
+        }
+    }
+    // weights 只按元素个数参与通道广播，接受 [C]、[C,1]、[1,C,1,1] 等任意等价写法
+    int64_t weightNum = 1;
+    for (size_t i = 0; i < weightsShape.GetDimNum(); ++i) {
+        weightNum *= weightsShape.GetDim(i);
+    }
+
+    OP_CHECK_IF(
+        totalNum <= 0 || channelNum <= 0 || innerSize <= 0,
+        OP_LOGE(context, "invalid shape, totalNum:%ld channelNum:%ld innerSize:%ld", totalNum, channelNum, innerSize),
+        return ge::GRAPH_FAILED);
+    // 内置实现按第 1 维广播 weights，长度不一致时无法对齐通道，直接报错
+    OP_CHECK_IF(
+        weightNum != channelNum,
+        OP_LOGE(context, "weights length %ld mismatch channel %ld", weightNum, channelNum),
+        return ge::GRAPH_FAILED);
+
+    // ---------- 2. 选择 dt 通路 ----------
+    auto inputDesc = context->GetInputDesc(0);
+    auto featuresDesc = context->GetInputDesc(1);
+    auto weightsDesc = context->GetInputDesc(2);
+    OP_CHECK_NULL_WITH_CONTEXT(context, inputDesc);
+    OP_CHECK_NULL_WITH_CONTEXT(context, featuresDesc);
+    OP_CHECK_NULL_WITH_CONTEXT(context, weightsDesc);
+    const ge::DataType dtype = inputDesc->GetDataType();
+    // kernel 以同一 T 处理全部张量，dtype 必须一致
+    OP_CHECK_IF(
+        dtype != featuresDesc->GetDataType() || dtype != weightsDesc->GetDataType(),
+        OP_LOGE(context, "grads/features/weights dtype must be identical"),
+        return ge::GRAPH_FAILED);
+
+    uint64_t tilingKey = GET_TPL_TILING_KEY(PRELUGRADUPDATE_TPL_SCH_MODE_1);
+    int64_t isBf16 = 0;
+    if (dtype == ge::DT_FLOAT16) {
+        tilingKey = GET_TPL_TILING_KEY(PRELUGRADUPDATE_TPL_SCH_MODE_0);
+    } else if (dtype == ge::DT_BF16) {
+        tilingKey = GET_TPL_TILING_KEY(PRELUGRADUPDATE_TPL_SCH_MODE_0);
+        isBf16 = 1;
+    } else {
+        OP_CHECK_IF(dtype != ge::DT_FLOAT, OP_LOGE(context, "unsupported dtype %d", static_cast<int>(dtype)),
+            return ge::GRAPH_FAILED);
+    }
+
+    tiling->totalNum = totalNum;
+    tiling->channelNum = channelNum;
+    tiling->innerSize = innerSize;
+    tiling->isBf16 = isBf16;
+
+    // ---------- 3. 计算 ubFactor 与调度模式 ----------
+    const int64_t period = channelNum * innerSize;
+    const int64_t baseResident = channelNum * static_cast<int64_t>(sizeof(float));
+    /* UB 预算：仅周期模式常驻权重 tile（period 个元素），channel 模式 kernel 端
+     * 不分配权重 tile（平面内用标量 Muls），因此 baseResident 只预留通道权重本身，
+     * ub1 即为 channel 模式的最终 ubFactor。 */
+    const int64_t ub1 = CalcUbFactor(ubSize, baseResident);
+    OP_CHECK_IF(
+        ub1 <= 0,
+        OP_LOGE(context, "ubSize %lu is too small for tiling", ubSize),
+        return ge::GRAPH_FAILED);
+
+    int64_t mode = MODE_CHANNEL;
+    // innerSize == 1 时周期就是一维权重向量，整块拷贝即可；
+    // 其余情况下周期内按通道切片要求 innerSize 满足 32B 对齐
+    const bool sliceAligned = (innerSize % SLICE_ALIGN_ELEM == 0) ||
+        (innerSize == 1 && channelNum % SLICE_ALIGN_ELEM == 0);
+    int64_t ubFactor = ub1;
+    if (sliceAligned) {
+        const int64_t periodUb = CalcUbFactor(ubSize, baseResident + period * static_cast<int64_t>(sizeof(float)));
+        const int64_t alignedUb = AlignDown(periodUb, period);
+        if (alignedUb >= period) {
+            ubFactor = alignedUb;
+            mode = MODE_PERIOD;
+        }
+    }
+
+    // ---------- 4. 切核 ----------
+    const int64_t perCore = DivCeil(totalNum, coreNum);
+    /* channel 模式切核按 innerSize 对齐：保证每核起始落在平面边界，多平面 tile 相位天然对齐。
+     * 注意不要改成 ALIGN_ELEM(64) 对齐：那会让 totalNum < 64*coreNum 的小 shape
+     * 退化成单核/少核（实测 [17,3] 由 17 核变 1 核，慢 4.9x）。 */
+    const int64_t blockFactor = (mode == MODE_PERIOD) ? AlignUp(perCore, period) : AlignUp(perCore, innerSize);
+    const int64_t blockDim = DivCeil(totalNum, blockFactor);
+
+    tiling->blockFactor = blockFactor;
+    tiling->ubFactor = ubFactor;
+    tiling->mode = mode;
+
+    context->SetBlockDim(static_cast<uint32_t>(blockDim));
+    context->SetTilingKey(tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForPReluGradUpdate([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct PReluGradUpdateCompileInfo {};
+
+IMPL_OP_OPTILING(PReluGradUpdate).Tiling(PReluGradUpdateTilingFunc).TilingParse<PReluGradUpdateCompileInfo>(TilingParseForPReluGradUpdate);
+
+} // namespace optiling

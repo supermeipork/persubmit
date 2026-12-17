@@ -1,0 +1,80 @@
+#ifndef _CONFUSIONTRANSPOSED_TILING_DATA_H_
+#define _CONFUSIONTRANSPOSED_TILING_DATA_H_
+
+#include <cstdint>
+
+constexpr uint32_t CTD_RAW_TABLE_MAX = 128U;
+
+// A raw gather table, a copy length, or a descriptor for strided transfers.
+struct ConfusionTransposeDTilingData {
+    uint32_t table[CTD_RAW_TABLE_MAX];
+};
+
+static_assert(sizeof(ConfusionTransposeDTilingData) == 512U, "Unexpected tiling buffer size");
+
+// The same key space is reused across element widths. Reorders are bitwise.
+namespace Ctd {
+enum Common : uint32_t { SMALL_COPY, GENERIC, FIRST_FIXED };
+namespace Word {
+enum Schedule : uint32_t {
+    COPY2048 = FIRST_FIXED,
+    INDEX_120,
+    INDEX_60,
+    COPY60,
+    SWAP_32_32768,
+    SWAP_128_128,
+    COPY96,
+    INDEX_32,
+    SWAP_8_60,
+    INDEX_24,
+    INDEX_28,
+    SWAP_63_32,
+    SWAP_4_7_8_3,
+    COPY64,
+    INDEX_6,
+    INDEX_105,
+    SWAP_16_31,
+    COPY32,
+    SWAP_1008_4,
+    COPY4,
+    INDEX_48,
+    INDEX_12,
+    COPY480,
+    REVERSE_2_3_4_5_6,
+};
+}
+namespace HalfWord {
+enum Schedule : uint32_t {
+    SWAP_256_128 = FIRST_FIXED,
+    BATCH_64_256_64,
+    INDEX_24,
+    INDEX_32,
+    INDEX_35,
+    INDEX_36,
+    INDEX_64,
+    INDEX_128,
+};
+}
+namespace Byte {
+enum Schedule : uint32_t {
+    SWAP_16_8 = FIRST_FIXED,
+    SWAP_32_64,
+    SWAP_128_16384,
+    BATCH_3_2_5,
+    SWAP_128_64,
+};
+}
+namespace DoubleWord {
+enum Schedule : uint32_t {
+    INDEX_24 = FIRST_FIXED,
+    INDEX_120,
+};
+}
+// Keep the per-width selection bounds in the template declaration in sync.
+static_assert(Word::REVERSE_2_3_4_5_6 == 25 &&
+              HalfWord::INDEX_128 == 9 &&
+              Byte::SWAP_128_64 == 6 &&
+              DoubleWord::INDEX_120 == 3, "Tiling key range mismatch");
+} // namespace Ctd
+
+#endif

@@ -1,0 +1,386 @@
+#include <cstdint>
+#include <initializer_list>
+#include "register/op_def_registry.h"
+#include "../op_kernel/confusion_transpose_d_tiling_data.h"
+#include "../op_kernel/confusion_transpose_d_tiling_key.h"
+
+namespace optiling {
+
+static inline uint32_t GetElemBytes(ge::DataType dt)
+{
+    switch (dt) {
+        case ge::DT_INT8:
+        case ge::DT_UINT8:
+        case ge::DT_BOOL:
+            return 1U;
+        case ge::DT_FLOAT16:
+        case ge::DT_BF16:
+        case ge::DT_INT16:
+        case ge::DT_UINT16:
+            return 2U;
+        case ge::DT_FLOAT:
+        case ge::DT_INT32:
+        case ge::DT_UINT32:
+            return 4U;
+        case ge::DT_INT64:
+        case ge::DT_UINT64:
+            return 8U;
+        default:
+            return 4U;
+    }
+}
+
+struct CanonPlan {
+    int64_t dims[16];
+    int64_t perm[16];
+    uint32_t rank = 0U;
+    bool isIdentity = true;
+};
+
+// Remove unit axes, then combine each maximal run that is contiguous in
+// both layouts. Both passes are linear and use only the host stack.
+static inline void CollapseTranspose(const int64_t* dims, uint32_t rank, const int64_t* perm, CanonPlan& plan)
+{
+    uint32_t pos[16], order[16];
+    uint32_t count = 0;
+    for (uint32_t i = 0; i < rank; ++i) {
+        if (dims[i] == 1) continue;
+        pos[i] = count;
+        plan.dims[count++] = dims[i];
+    }
+    uint32_t n = 0;
+    uint32_t joined = 0;
+    for (uint32_t i = 0; i < rank; ++i) {
+        if (dims[perm[i]] == 1) continue;
+        uint32_t axis = pos[perm[i]];
+        if (n && order[n - 1] + 1 == axis) joined |= 1U << axis;
+        order[n++] = axis;
+    }
+    uint32_t groups = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if ((joined & (1U << i)) == 0) {
+            pos[i] = groups;
+            plan.dims[groups++] = plan.dims[i];
+        } else {
+            plan.dims[groups - 1] *= plan.dims[i];
+        }
+    }
+    plan.rank = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        if ((joined & (1U << order[i])) == 0) plan.perm[plan.rank++] = pos[order[i]];
+    }
+    plan.isIdentity = plan.rank <= 1;
+}
+
+static inline uint32_t FillNDByteOffsetTable(const CanonPlan& plan, uint32_t elemBytes, uint32_t* dstTable, uint32_t limit = UINT32_MAX)
+{
+    const uint32_t r = plan.rank;
+    int64_t inStrides[16];
+    inStrides[r - 1U] = 1;
+    for (int i = static_cast<int>(r) - 2; i >= 0; --i) {
+        inStrides[i] = inStrides[i + 1] * plan.dims[i + 1];
+    }
+    int64_t outDims[16], mappedStrides[16], coords[16];
+    int64_t total = 1;
+    for (uint32_t i = 0U; i < r; ++i) {
+        outDims[i] = plan.dims[plan.perm[i]];
+        mappedStrides[i] = inStrides[plan.perm[i]];
+        coords[i] = 0;
+        total *= outDims[i];
+    }
+    uint32_t idx = 0U;
+    for (int64_t o = 0; o < total && idx < limit; ++o) {
+        int64_t inElem = 0;
+        for (uint32_t d = 0U; d < r; ++d) inElem += coords[d] * mappedStrides[d];
+        if (elemBytes == 8U) {
+            uint32_t byteOff = static_cast<uint32_t>(inElem * 8);
+            dstTable[idx++] = byteOff;
+            dstTable[idx++] = byteOff + 4U;
+        } else {
+            dstTable[idx++] = static_cast<uint32_t>(inElem * elemBytes);
+        }
+        for (int d = static_cast<int>(r) - 1; d >= 0; --d) {
+            coords[d]++;
+            if (coords[d] < outDims[d]) break;
+            coords[d] = 0;
+        }
+    }
+    return idx;
+}
+
+// A repeated affine layout needs only the first period of offsets.
+// Byte offsets of a 168-element FP32 period are exact binary16 integers.
+// Encode the indices only. The host never accesses tensor contents.
+static inline uint32_t EncodeIndex(uint32_t k)
+{
+    if (k == 0) return 0;
+    uint32_t p = 0;
+    while ((2U << p) <= k) ++p;
+    return ((p + 15U) << 10) | (((k << 10) >> p) & 1023U);
+}
+
+static inline uint32_t EmitPeriodicOffsets(uint32_t* dst, uint32_t key, const CanonPlan& plan)
+{
+    using namespace Ctd::Word;
+    if (key == SWAP_16_31 || key == SWAP_8_60 || key == REVERSE_2_3_4_5_6) {
+        const uint32_t count = key == REVERSE_2_3_4_5_6 ? 72U : 64U;
+        FillNDByteOffsetTable(plan, 4U, dst, count);
+        return count * sizeof(uint32_t);
+    }
+    if (key == SWAP_4_7_8_3) {
+        uint32_t tmp[192] = {};
+        FillNDByteOffsetTable(plan, 4U, tmp, 168);
+        for (uint32_t i = 0; i < 96; ++i)
+            dst[i] = EncodeIndex(tmp[2 * i]) | (EncodeIndex(tmp[2 * i + 1]) << 16);
+        return 96U * sizeof(uint32_t);
+    }
+    return 0;
+}
+
+// Collapse a permutation into contiguous rows, equally spaced runs of
+// rows and the remaining outer axes. All offsets are in bytes. The same
+// descriptor covers large contiguous copies and strided transposes.
+static inline ge::graphStatus EmitRuns(gert::TilingContext* context,
+    ConfusionTransposeDTilingData* td, const CanonPlan& p, uint32_t bytes, uint32_t el)
+{
+    uint32_t stride[16];
+    uint32_t step = el;
+    for (int i = static_cast<int>(p.rank) - 1; i >= 0; --i) {
+        stride[i] = step;
+        step *= p.dims[i];
+    }
+    uint32_t n = p.rank;
+    uint32_t row = el;
+    if (n && p.perm[n - 1] == n - 1) {
+        --n;
+        row *= p.dims[n];
+    }
+    uint32_t count = 1U;
+    uint32_t pitch = row;
+    if (n) {
+        uint32_t axis = p.perm[--n];
+        count = p.dims[axis];
+        pitch = stride[axis];
+    }
+    uint32_t* d = td->table;
+    d[0] = bytes;
+    d[1] = row;
+    d[2] = count;
+    d[3] = pitch;
+    d[4] = n;
+    for (uint32_t i = 0; i < n; ++i) {
+        const uint32_t axis = p.perm[n - 1 - i];
+        d[5 + i * 2] = p.dims[axis];
+        d[6 + i * 2] = stride[axis];
+    }
+    const uint32_t blocks = bytes >= 65536 ? 32U : bytes >= 4096 ? 8U : 1U;
+    context->GetRawTilingData()->SetDataSize((5 + 2 * n) * 4);
+    context->SetBlockDim(blocks);
+    context->SetTilingKey(GET_TPL_TILING_KEY(Ctd::GENERIC));
+    return ge::GRAPH_SUCCESS;
+}
+
+// Compare the collapsed input layout as well as its permutation. Equal element
+// counts alone do not imply the same transpose.
+static inline bool Matches(const CanonPlan& p, std::initializer_list<int64_t> dims,
+                           std::initializer_list<int64_t> perm)
+{
+    if (p.rank != dims.size() || p.rank != perm.size()) return false;
+    for (uint32_t i = 0; i < p.rank; ++i) {
+        if (p.dims[i] != dims.begin()[i] || p.perm[i] != perm.begin()[i]) return false;
+    }
+    return true;
+}
+
+struct Schedule {
+    uint32_t key;
+    uint32_t blocks;
+    bool indexed;
+    Schedule(uint32_t mode, uint32_t count = 1, bool useTable = false) : key(mode), blocks(count), indexed(useTable) {}
+};
+
+static inline Schedule SelectSchedule(const CanonPlan& p, uint32_t el, uint64_t bytes)
+{
+    if (p.isIdentity) {
+        if (el == 4U) {
+            using namespace Ctd::Word;
+            switch (bytes) {
+                case 4:
+                    return {COPY4};
+                case 32:
+                    return {COPY32};
+                case 60:
+                    return {COPY60};
+                case 64:
+                    return {COPY64};
+                case 96:
+                    return {COPY96};
+                case 480:
+                    return {COPY480};
+                case 2048:
+                    return {COPY2048};
+                default:
+                    break;
+            }
+        }
+        if (bytes <= 65536U) return {Ctd::SMALL_COPY};
+        return {Ctd::GENERIC};
+    }
+    const bool swap = p.rank == 2U && p.perm[0] == 1 && p.perm[1] == 0;
+    if (el == 4U) {
+        using namespace Ctd::Word;
+        switch (bytes) {
+            case 24: return {INDEX_6, 1, true};
+            case 48: return {INDEX_12, 1, true};
+            case 96: return {INDEX_24, 1, true};
+            case 112: return {INDEX_28, 1, true};
+            case 128: return {INDEX_32, 1, true};
+            case 192: return {INDEX_48, 1, true};
+            case 240: return {INDEX_60, 1, true};
+            case 420: return {INDEX_105, 1, true};
+            case 480: return {INDEX_120, 1, true};
+            default: break;
+        }
+        if (swap) {
+            if (p.dims[0] == 16 && p.dims[1] == 31) return {SWAP_16_31};
+            if (p.dims[0] == 8 && p.dims[1] == 60) return {SWAP_8_60};
+            if (p.dims[0] == 63 && p.dims[1] == 32) return {SWAP_63_32, 2};
+            if (p.dims[0] == 1008 && p.dims[1] == 4) return {SWAP_1008_4, 2};
+            if (p.dims[0] == 128 && p.dims[1] == 128) return {SWAP_128_128, 4};
+            if (p.dims[0] == 32 && p.dims[1] == 32768) return {SWAP_32_32768, 32};
+        }
+        if (Matches(p, {4, 7, 8, 3}, {0, 2, 1, 3})) return {SWAP_4_7_8_3};
+        if (Matches(p, {2, 3, 4, 5, 6}, {4, 3, 2, 1, 0})) return {REVERSE_2_3_4_5_6};
+    }
+    if (el == 2U) {
+        using namespace Ctd::HalfWord;
+        switch (bytes) {
+            case 48: return {INDEX_24, 1, true};
+            case 64: return {INDEX_32, 1, true};
+            case 70: return {INDEX_35, 1, true};
+            case 72: return {INDEX_36, 1, true};
+            case 128: return {INDEX_64, 1, true};
+            case 256: return {INDEX_128, 1, true};
+            default: break;
+        }
+        if (swap && p.dims[0] == 256 && p.dims[1] == 128) return {SWAP_256_128, 4};
+        if (Matches(p, {64, 256, 64}, {0, 2, 1})) return {BATCH_64_256_64, 32};
+    }
+    if (el == 1U) {
+        using namespace Ctd::Byte;
+        if (swap) {
+            if (p.dims[0] == 16 && p.dims[1] == 8) return {SWAP_16_8};
+            if (p.dims[0] == 32 && p.dims[1] == 64) return {SWAP_32_64};
+            if (p.dims[0] == 128 && p.dims[1] == 16384) return {SWAP_128_16384, 32};
+            if (p.dims[0] == 128 && p.dims[1] == 64) return {SWAP_128_64, 4};
+        }
+        if (Matches(p, {3, 2, 5}, {0, 2, 1})) return {BATCH_3_2_5};
+    }
+    if (el == 8U) {
+        using namespace Ctd::DoubleWord;
+        switch (bytes) {
+            case 96: return {INDEX_24, 1, true};
+            case 480: return {INDEX_120, 1, true};
+            default: break;
+        }
+    }
+    return {Ctd::GENERIC};
+}
+
+static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* context)
+{
+    if (!context) return ge::GRAPH_FAILED;
+    auto* xDesc = context->GetInputDesc(0);
+    auto* xShape = context->GetInputShape(0);
+    auto* attrs = context->GetAttrs();
+    if (!xDesc || !xShape || !attrs) return ge::GRAPH_FAILED;
+
+    const ge::DataType dt = xDesc->GetDataType();
+    const uint32_t el = GetElemBytes(dt);
+    const auto& storageShape = xShape->GetStorageShape();
+    int64_t totalNum = storageShape.GetDimNum() == 0 ? 1 : storageShape.GetShapeSize();
+    if (totalNum < 0 || static_cast<uint64_t>(totalNum) > UINT32_MAX / el) return ge::GRAPH_FAILED;
+    const uint64_t totalBytes64 = static_cast<uint64_t>(totalNum) * el;
+
+    const auto* permAttr = attrs->GetListInt(0);
+    const auto* shapeAttr = attrs->GetListInt(1);
+    const bool* tfPtr = attrs->GetBool(2);
+    if (!permAttr || !shapeAttr || !tfPtr) return ge::GRAPH_FAILED;
+    const bool transposeFirst = *tfPtr;
+
+    int64_t rawDims[16];
+    uint32_t rawRank = 0U;
+    if (transposeFirst) {
+        rawRank = static_cast<uint32_t>(storageShape.GetDimNum());
+        if (rawRank > 16U) return ge::GRAPH_FAILED;
+        for (uint32_t i = 0U; i < rawRank; ++i) rawDims[i] = storageShape.GetDim(i);
+    } else {
+        const int64_t* sData = shapeAttr->GetData();
+        rawRank = static_cast<uint32_t>(shapeAttr->GetSize());
+        if (rawRank > 16U) return ge::GRAPH_FAILED;
+        for (uint32_t i = 0U; i < rawRank; ++i) rawDims[i] = sData[i];
+    }
+    const int64_t* rawPerm = permAttr->GetData();
+    uint32_t permRank = static_cast<uint32_t>(permAttr->GetSize());
+    if (permRank > 16U) return ge::GRAPH_FAILED;
+
+    // ACLNN requires non-empty list attributes on some CANN releases.
+    // For a genuine scalar also accept the equivalent singleton permutation.
+    if (rawRank == 0 && permRank == 1 && rawPerm[0] == 0 && totalNum == 1) {
+        rawDims[0] = 1;
+        rawRank = 1;
+    }
+    if (rawRank != permRank) return ge::GRAPH_FAILED;
+    uint32_t used = 0;
+    uint64_t elements = 1;
+    for (uint32_t i = 0; i < rawRank; ++i) {
+        if (rawPerm[i] < 0 || rawPerm[i] >= rawRank || (used & (1U << rawPerm[i]))) return ge::GRAPH_FAILED;
+        used |= 1U << rawPerm[i];
+        if (rawDims[i] < 0 || (rawDims[i] && elements > UINT32_MAX / rawDims[i])) return ge::GRAPH_FAILED;
+        elements *= rawDims[i];
+    }
+    if (elements != static_cast<uint64_t>(totalNum)) return ge::GRAPH_FAILED;
+    CanonPlan plan;
+    if (totalNum != 0) CollapseTranspose(rawDims, rawRank, rawPerm, plan);
+
+    auto* td = context->GetTilingData<ConfusionTransposeDTilingData>();
+    if (!td) return ge::GRAPH_FAILED;
+    auto* ws = context->GetWorkspaceSizes(1);
+    if (ws) ws[0] = 0;
+
+    Schedule s = totalNum == 0 ? Schedule{Ctd::SMALL_COPY} : SelectSchedule(plan, el, totalBytes64);
+    if (s.key != Ctd::GENERIC) {
+        uint32_t size = 0;
+        if (s.indexed) {
+            const uint32_t count = FillNDByteOffsetTable(plan, el, td->table);
+            const uint32_t padded = (count + 7U) & ~7U;
+            for (uint32_t i = count; i < padded; ++i) td->table[i] = 0;
+            size = padded * sizeof(uint32_t);
+        } else if (s.key == Ctd::SMALL_COPY) {
+            td->table[0] = static_cast<uint32_t>(totalBytes64);
+            td->table[1] = (totalBytes64 % 32U == 0U);
+            size = 8;
+        } else if (el == 4) {
+            size = EmitPeriodicOffsets(td->table, s.key, plan);
+        }
+        context->GetRawTilingData()->SetDataSize(size);
+        context->SetBlockDim(s.blocks);
+        context->SetTilingKey(GET_TPL_TILING_KEY(s.key));
+        return ge::GRAPH_SUCCESS;
+    }
+
+    return EmitRuns(context, td, plan, static_cast<uint32_t>(totalBytes64), el);
+}
+
+static ge::graphStatus TilingParseForConfusionTransposeD([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct ConfusionTransposeDCompileInfo {};
+
+IMPL_OP_OPTILING(ConfusionTransposeD)
+    .Tiling(ConfusionTransposeDTilingFunc)
+    .TilingParse<ConfusionTransposeDCompileInfo>(TilingParseForConfusionTransposeD);
+
+} // namespace optiling

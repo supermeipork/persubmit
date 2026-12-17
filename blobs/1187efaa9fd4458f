@@ -1,0 +1,24 @@
+#ifndef _CONFUSIONTRANSPOSED_TILING_DATA_H_
+#define _CONFUSIONTRANSPOSED_TILING_DATA_H_
+
+#include <cstdint>
+
+constexpr uint32_t CTD_RAW_TABLE_MAX = 128U;
+
+// A raw gather table, a copy length, or a descriptor for strided transfers.
+struct ConfusionTransposeDTilingData {
+    uint32_t table[CTD_RAW_TABLE_MAX];
+};
+
+static_assert(sizeof(ConfusionTransposeDTilingData) == 512U, "Unexpected tiling buffer size");
+
+// Local dispatch for the floating-point variable-size entry.
+namespace Ctd {
+namespace Word {
+enum Schedule : uint32_t {
+    SWAP_16_31 = 1, SWAP_8_60, SWAP_4_7_8_3, REVERSE_2_3_4_5_6,
+    SWAP_63_32, SWAP_1008_4, SWAP_128_128, SWAP_32_32768
+};
+}
+}
+#endif

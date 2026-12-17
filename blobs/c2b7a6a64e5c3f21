@@ -1,0 +1,47 @@
+/*!
+ * \file pad_v3_grad_tiling_data.h
+ * \brief PadV3Grad tiling 数据结构
+ *
+ * 设计要点：host 侧拿不到 paddings 的**数值**（它是运行期 GM 张量，aclnn 通路下不在 host 上），
+ * 而输出形状 y = x - front - back 完全由 paddings 的数值决定，因此这里只下发与数值无关的常量
+ * （rank / x 的 shape / dtype 标记 / mode 词表），真正的索引几何由 kernel 在 Init 阶段用
+ * paddings 的标量读自行推导。
+ */
+
+#ifndef _PADV3GRAD_TILING_DATA_H_
+#define _PADV3GRAD_TILING_DATA_H_
+
+#include <cstdint>
+
+// 支持的最大维数（内置 TBE 版本为 8，这里放宽到 16）
+constexpr int64_t PADV3GRAD_MAX_DIM = 16;
+
+namespace NsPadV3Grad {
+
+// mode 词表，与内置 TBE 算子（以及 samples/reference.py）保持一致
+constexpr int64_t PADV3GRAD_MODE_CONSTANT = 0;
+constexpr int64_t PADV3GRAD_MODE_EDGE = 1;  // edge / replicate 同义
+constexpr int64_t PADV3GRAD_MODE_REFLECT = 2;
+constexpr int64_t PADV3GRAD_MODE_SYMMETRIC = 3;
+constexpr int64_t PADV3GRAD_MODE_CIRCULAR = 4;
+
+constexpr int64_t PADV3GRAD_DTYPE_FP16 = 0;
+constexpr int64_t PADV3GRAD_DTYPE_BF16 = 1;
+constexpr int64_t PADV3GRAD_DTYPE_FP32 = 2;
+
+} // namespace NsPadV3Grad
+
+struct PadV3GradTilingData {
+    int64_t totalNum = 0;      // 输出 y 的元素总数（host 由输出 shape 得到；<=0 表示 host 未知）
+    int64_t blockFactor = 1;   // 每核处理的工作单元数（信息性字段，kernel 按实际 blockDim 均分）
+    int64_t ubFactor = 0;      // 单次 UB 循环处理的内层元素数（已按 32B 对齐）
+    int64_t rank = 0;          // 维数
+    int64_t xNum = 0;          // 输入 x 的元素总数
+    int64_t mode = 2;          // 0 constant / 1 edge / 2 reflect / 3 symmetric / 4 circular
+    int64_t padIsInt64 = 0;    // paddings 的 dtype：0 = int32，1 = int64
+    int64_t padContiguous = 1; // 属性 paddings_contiguous：1 = [f0,b0,f1,b1,...]
+    int64_t dataType = 2;      // 0 = float16，1 = bfloat16，2 = float32
+    int64_t xShape[PADV3GRAD_MAX_DIM] = {0}; // 输入 x 各维长度
+};
+
+#endif

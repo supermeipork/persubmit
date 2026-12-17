@@ -1,0 +1,241 @@
+/*!
+ * \file sync_batch_norm_gather_stats_tiling.cpp
+ * \brief SyncBatchNormGatherStats 算子 Tiling 实现
+ *
+ * 切分思路：
+ *   本算子的输出与输入按通道一一对应（batch_mean/batch_invstd/new_mean/new_variance
+ *   都是 [C]），没有跨通道归约，因此可以沿通道维完全并行：
+ *     1. 先把 C 个通道按核数均分（blockFactor = ceil(C / coreNum)），每核处理连续一段；
+ *     2. 核内再按 ubFactor 分 tile，使一个 tile 的输入/输出/中间结果全部装进 UB；
+ *     3. 通道数很少（如 C=6）时每核只分到 1 个通道，算力浪费在启动开销上，
+ *        但这类 shape 本身已是 10us 以下的启动开销主导场景（见赛题性能要求第 2 条）。
+ *   不需要 workspace：四个输出各自独立写出，无原子累加、无跨核同步。
+ */
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/sync_batch_norm_gather_stats_tiling_data.h"
+#include "../op_kernel/sync_batch_norm_gather_stats_tiling_key.h"
+
+namespace optiling {
+
+using Ops::Base::CeilDiv;
+using Ops::Base::CeilAlign;
+using Ops::Base::FloorDiv;
+using Ops::Base::FloorAlign;
+using Ops::Base::GetUbBlockSize;
+
+constexpr uint32_t WS_SYS_SIZE = 0U;
+
+// 与 op_kernel/sync_batch_norm_gather_stats.h 中的 BUFFER_NUM 保持一致（双缓冲）
+constexpr int64_t QUEUE_BUFFER_NUM = 2;
+// UB 预留：TQue/TBuf 按 32B 对齐产生的零头以及系统开销，避免 UB 申请恰好打满
+constexpr int64_t UB_RESERVED_SIZE = 16384;
+// ubFactor 的元素粒度对齐：fp32 下 8 个元素 = 32B
+constexpr int64_t TILE_ELEM_ALIGN = 8;
+// UB 预算分项（单位：每元素字节数）
+constexpr int64_t IN_QUEUE_NUM = 4;            // total_sum / total_square_sum / mean / variance
+constexpr int64_t OUT_TYPE_QUEUE_NUM = 2;      // batch_mean / batch_invstd，dtype 与输入一致
+constexpr int64_t OUT_FLOAT_QUEUE_NUM = 2;     // new_mean / new_variance，恒 float32
+constexpr int64_t FP32_WORK_BUFFER_NUM = 8;    // kernel 内 A~H 共 8 份 fp32 中间结果
+constexpr int64_t FP32_CONST_BUFFER_NUM = 2;   // 常量张量 n 与 1.0f
+constexpr int64_t HALF_TMP_BYTES_PER_ELEM = 2; // fp16 量化 / 舍入中间缓冲
+constexpr int64_t FLOAT_TYPE_SIZE = 4;
+
+static const gert::Shape g_vec_1_shape = {1};
+
+static inline const gert::Shape EnsureNotScalar(const gert::Shape& in_shape) {
+    if (in_shape.GetDimNum() == 0) {
+        return g_vec_1_shape;
+    }
+    return in_shape;
+}
+
+/*!
+ * \brief 求静态 shape 的元素个数；含空维或动态维（<=0）时返回 -1
+ */
+static int64_t GetStorageShapeSize(const gert::Shape& shape)
+{
+    if (shape.GetDimNum() == 0) {
+        return 1;
+    }
+    int64_t size = 1;
+    for (size_t i = 0; i < shape.GetDimNum(); ++i) {
+        int64_t dim = shape.GetDim(i);
+        if (dim <= 0) {
+            return -1;
+        }
+        size *= dim;
+    }
+    return size;
+}
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    currentWorkspace[0] = WS_SYS_SIZE;
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus SyncBatchNormGatherStatsTilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize = 0;
+    int64_t coreNum = 0;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+
+    OP_CHECK_IF(
+        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    SyncBatchNormGatherStatsTilingData* tiling = context->GetTilingData<SyncBatchNormGatherStatsTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+
+    // 算子属性（momentum / eps），原型中均为 OPTIONAL 且带默认值
+    float momentum = 0.1f;
+    float eps = 1e-05f;
+    auto attrs = context->GetAttrs();
+    if (attrs != nullptr) {
+        const float* momentumPtr = attrs->GetAttrPointer<float>(0);
+        const float* epsPtr = attrs->GetAttrPointer<float>(1);
+        if (momentumPtr != nullptr) {
+            momentum = *momentumPtr;
+        }
+        if (epsPtr != nullptr) {
+            eps = *epsPtr;
+        }
+    }
+
+    // 输入 dtype：原型只声明 FLOAT 与 FLOAT16 两组组合（见 op_host/*_def.cpp），
+    // float16 走 schMode=0（half 特化），float32 走 schMode=1（float 特化）
+    auto inputDesc = context->GetInputDesc(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, inputDesc);
+    int64_t typeSize = FLOAT_TYPE_SIZE;
+    uint64_t tilingKey = GET_TPL_TILING_KEY(SYNCBATCHNORMGATHERSTATS_TPL_SCH_MODE_1);
+    if (inputDesc->GetDataType() == ge::DT_FLOAT16) {
+        typeSize = 2;
+        tilingKey = GET_TPL_TILING_KEY(SYNCBATCHNORMGATHERSTATS_TPL_SCH_MODE_0);
+    }
+
+    // sample_count 的 dtype 与上面两组组合绑定：f32 组合为 int32，f16 组合为 int64。
+    // 这里按实际输入描述取，kernel 侧据此选择标量读取宽度。
+    int64_t countIsInt64 = 0;
+    auto countDesc = context->GetInputDesc(2);
+    if (countDesc != nullptr && countDesc->GetDataType() == ge::DT_INT64) {
+        countIsInt64 = 1;
+    }
+
+    // 待处理通道数：total_sum 形状为 [world_size, C]（或 [C]），输出为 [C]，
+    // 故取 total_sum 的最后一维；若 mean 的静态元素数更小，则以 mean 为准，
+    // 避免按 total_sum 写输出时越过输出 buffer。
+    auto sumShapePtr = context->GetInputShape(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, sumShapePtr);
+    const gert::Shape sumShape = EnsureNotScalar(sumShapePtr->GetStorageShape());
+    int64_t channelFromSum = 0;
+    if (sumShape.GetDimNum() >= 1) {
+        int64_t lastDim = sumShape.GetDim(sumShape.GetDimNum() - 1);
+        channelFromSum = (lastDim > 0) ? lastDim : 0;
+    }
+
+    int64_t channelFromMean = -1;
+    auto meanShapePtr = context->GetInputShape(3);
+    if (meanShapePtr != nullptr) {
+        channelFromMean = GetStorageShapeSize(meanShapePtr->GetStorageShape());
+    }
+
+    int64_t totalNum = channelFromSum;
+    if (channelFromMean > 0 && (totalNum <= 0 || channelFromMean < totalNum)) {
+        totalNum = channelFromMean;
+    }
+
+    tiling->countIsInt64 = countIsInt64;
+    tiling->momentum = momentum;
+    tiling->eps = eps;
+
+    // 空 tensor：kernel 侧直接返回，不申请 UB
+    if (totalNum <= 0) {
+        tiling->totalNum = 0;
+        tiling->blockFactor = 0;
+        tiling->ubFactor = 0;
+        context->SetBlockDim(1);
+        context->SetTilingKey(tilingKey);
+        return ge::GRAPH_SUCCESS;
+    }
+
+    // UB 预算：一行数据在 UB 上要同时容纳 4 份输入、2 份 T 类型输出、2 份 fp32 输出、
+    // 8 份 fp32 中间结果、2 份常量，以及 fp16 量化中间缓冲；每个 TQue 按双缓冲计
+    const int64_t bytesPerElem =
+        (IN_QUEUE_NUM + OUT_TYPE_QUEUE_NUM) * QUEUE_BUFFER_NUM * typeSize +
+        OUT_FLOAT_QUEUE_NUM * QUEUE_BUFFER_NUM * FLOAT_TYPE_SIZE +
+        FP32_WORK_BUFFER_NUM * FLOAT_TYPE_SIZE +
+        FP32_CONST_BUFFER_NUM * FLOAT_TYPE_SIZE +
+        HALF_TMP_BYTES_PER_ELEM;
+
+    int64_t availUb = static_cast<int64_t>(ubSize) - UB_RESERVED_SIZE;
+    if (availUb <= 0) {
+        // 平台上报的 UB 异常偏小时不做预留，至少保证能跑通
+        availUb = static_cast<int64_t>(ubSize);
+    }
+    int64_t capacity = availUb / bytesPerElem;
+    capacity = capacity / TILE_ELEM_ALIGN * TILE_ELEM_ALIGN;
+    if (capacity < TILE_ELEM_ALIGN) {
+        capacity = TILE_ELEM_ALIGN;
+    }
+
+    // 按通道均分到各核；blockDim 不超过 C，也不超过物理核数
+    int64_t blockFactor = CeilDiv(totalNum, coreNum);
+    if (blockFactor < 1) {
+        blockFactor = 1;
+    }
+    int64_t blockDim = CeilDiv(totalNum, blockFactor);
+    if (blockDim < 1) {
+        blockDim = 1;
+    }
+    if (blockDim > coreNum) {
+        blockDim = coreNum;
+    }
+
+    // 核内 tile：blockFactor 不超过 UB 容量时一次装完，否则按 UB 容量分 tile
+    int64_t ubFactor = (blockFactor < capacity) ? blockFactor : capacity;
+    if (ubFactor < 1) {
+        ubFactor = 1;
+    }
+
+    tiling->totalNum = totalNum;
+    tiling->blockFactor = blockFactor;
+    tiling->ubFactor = ubFactor;
+
+    context->SetBlockDim(static_cast<uint32_t>(blockDim));
+    context->SetTilingKey(tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForSyncBatchNormGatherStats([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct SyncBatchNormGatherStatsCompileInfo {};
+
+IMPL_OP_OPTILING(SyncBatchNormGatherStats).Tiling(SyncBatchNormGatherStatsTilingFunc).TilingParse<SyncBatchNormGatherStatsCompileInfo>(TilingParseForSyncBatchNormGatherStats);
+
+} // namespace optiling
+

@@ -1,0 +1,71 @@
+#include "confusion_transpose_d.h"
+
+#ifndef DTYPE_X
+#define DTYPE_X float
+#endif
+
+using namespace AscendC;
+using namespace NsConfusionTransposeD;
+
+template <uint32_t schMode>
+__global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+{
+    REGISTER_TILING_DEFAULT(ConfusionTransposeDTilingData);
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    (void)workspace;
+    constexpr uint32_t width = sizeof(DTYPE_X);
+    if constexpr (schMode == Ctd::SMALL_COPY) {
+        RunTinyIdentityCopy(x, y, tiling);
+    } else if constexpr (schMode == Ctd::GENERIC) {
+        RunStrided(x, y, tiling);
+    } else if constexpr (width == 4) {
+        using namespace Ctd::Word;
+        if constexpr (schMode == COPY4) CopyFixed<4>(x, y);
+        else if constexpr (schMode == COPY32) CopyFixed<32>(x, y);
+        else if constexpr (schMode == COPY60) CopyFixed<60>(x, y);
+        else if constexpr (schMode == COPY64) CopyFixed<64>(x, y);
+        else if constexpr (schMode == COPY96) CopyFixed<96>(x, y);
+        else if constexpr (schMode == COPY480) CopyFixed<480>(x, y);
+        else if constexpr (schMode == COPY2048) CopyFixed<2048>(x, y);
+        else if constexpr (schMode == INDEX_6) GatherByLength<uint32_t, 6>(x, y, tiling);
+        else if constexpr (schMode == INDEX_12) GatherByLength<uint32_t, 12>(x, y, tiling);
+        else if constexpr (schMode == INDEX_24) GatherByLength<uint32_t, 24>(x, y, tiling);
+        else if constexpr (schMode == INDEX_28) GatherByLength<uint32_t, 28>(x, y, tiling);
+        else if constexpr (schMode == INDEX_32) GatherByLength<uint32_t, 32>(x, y, tiling);
+        else if constexpr (schMode == INDEX_48) GatherByLength<uint32_t, 48>(x, y, tiling);
+        else if constexpr (schMode == INDEX_60) GatherByLength<uint32_t, 60>(x, y, tiling);
+        else if constexpr (schMode == INDEX_105) GatherByLength<uint32_t, 105>(x, y, tiling);
+        else if constexpr (schMode == INDEX_120) GatherByLength<uint32_t, 120>(x, y, tiling);
+        else if constexpr (schMode == SWAP_16_31) GatherWordTile<496, 64, 16>(x, y, tiling);
+        else if constexpr (schMode == SWAP_8_60) GatherWordTile<480, 64, 32>(x, y, tiling);
+        else if constexpr (schMode == SWAP_63_32) Transpose63x32(x, y);
+        else if constexpr (schMode == SWAP_1008_4) TransposeColumns4(x, y);
+        else if constexpr (schMode == SWAP_4_7_8_3)
+            GatherWordTile<672, 168, 672>(x, y, tiling);
+        else if constexpr (schMode == REVERSE_2_3_4_5_6)
+            GatherWordTile<720, 72, 72, 120>(x, y, tiling);
+        else if constexpr (schMode == SWAP_128_128) TransposeSquare128(x, y);
+        else if constexpr (schMode == SWAP_32_32768) WideMatrix::Run(x, y);
+    } else if constexpr (width == 2) {
+        using namespace Ctd::HalfWord;
+        if constexpr (schMode == SWAP_256_128) TransposeHalfTiles<false>(x, y);
+        else if constexpr (schMode == BATCH_64_256_64) TransposeHalfTiles<true>(x, y);
+        else if constexpr (schMode == INDEX_24) GatherByLength<uint16_t, 24>(x, y, tiling);
+        else if constexpr (schMode == INDEX_32) GatherByLength<uint16_t, 32>(x, y, tiling);
+        else if constexpr (schMode == INDEX_35) GatherByLength<uint16_t, 35>(x, y, tiling);
+        else if constexpr (schMode == INDEX_36) GatherByLength<uint16_t, 36>(x, y, tiling);
+        else if constexpr (schMode == INDEX_64) GatherByLength<uint16_t, 64>(x, y, tiling);
+        else if constexpr (schMode == INDEX_128) GatherByLength<uint16_t, 128>(x, y, tiling);
+    } else if constexpr (width == 1) {
+        using namespace Ctd::Byte;
+        if constexpr (schMode == SWAP_16_8) TransposeBytes16x8(x, y);
+        else if constexpr (schMode == SWAP_32_64) ByteTile<32, 64>(x, y);
+        else if constexpr (schMode == SWAP_128_16384) TransposeByteStrips(x, y);
+        else if constexpr (schMode == BATCH_3_2_5) TransposeBytePairs(x, y);
+        else if constexpr (schMode == SWAP_128_64) ByteTile<128, 16>(x, y);
+    } else if constexpr (width == 8) {
+        using namespace Ctd::DoubleWord;
+        if constexpr (schMode == INDEX_24) GatherByLength<uint32_t, 24>(x, y, tiling);
+        else if constexpr (schMode == INDEX_120) GatherByLength<uint32_t, 120>(x, y, tiling);
+    }
+}

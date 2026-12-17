@@ -1,0 +1,48 @@
+/*!
+ * \file sync_batch_norm_gather_stats_infershape.cpp
+ * \brief SyncBatchNormGatherStats 算子形状推导实现
+ *
+ * 四路输出 batch_mean/batch_invstd/new_mean/new_variance 都是逐通道的统计量，
+ * 形状与第 4 个输入 mean（[C]）一致；total_sum/total_square_sum 的首维是设备维，
+ * 不参与输出形状，因此这里不能用输入 0 的形状做推导。
+ */
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+
+using namespace ge;
+
+namespace ops {
+
+static ge::graphStatus InferShapeSyncBatchNormGatherStats(gert::InferShapeContext* context)
+{
+    const size_t inputIndex = 3U; // mean 在输入列表中的序号
+    const size_t outputNum = 4U;
+
+    const gert::Shape* meanShape = context->GetInputShape(inputIndex);
+    if (meanShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+
+    // 标量（0 维）输入按 1 个元素处理，保证输出仍是 1 个元素而不是 0 维
+    gert::Shape outShape;
+    if (meanShape->GetDimNum() == 0U) {
+        outShape.SetDimNum(1U);
+        outShape.SetDim(0U, 1);
+    } else {
+        outShape = *meanShape;
+    }
+
+    for (size_t i = 0U; i < outputNum; ++i) {
+        gert::Shape* outputShape = context->GetOutputShape(i);
+        if (outputShape == nullptr) {
+            return ge::GRAPH_FAILED;
+        }
+        *outputShape = outShape;
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(SyncBatchNormGatherStats).InferShape(InferShapeSyncBatchNormGatherStats);
+
+} // namespace ops

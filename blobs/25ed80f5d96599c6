@@ -1,0 +1,412 @@
+/*!
+ * \file sync_batch_norm_gather_stats.h
+ * \brief SyncBatchNormGatherStats 算子 kernel 类定义
+ *
+ * 计算语义（与内置 TBE 算子、samples/reference.py 完全一致）：
+ *
+ *   1. 四个浮点输入先按 float16 量化。对 float32 输入，等价于
+ *      Cast(f32->f16, 就近偶数) -> Cast(f16->f32)；对 f16 输入是恒等变换。
+ *      这一步必须做：内置核在 910B 上以 f16 精度执行，f32 用例被
+ *      Cast(f32->f16)/Cast(f16->f32) 包住，不量化会与 golden 产生 1e-3 量级偏差。
+ *   2. 中间量全部按 float32 计算（逐条向量指令，舍入顺序与参考实现一致）：
+ *        batch_mean   = total_sum / n
+ *        batch_var    = total_square_sum / n - batch_mean^2
+ *        batch_invstd = 1 / sqrt(batch_var + eps)
+ *        new_mean     = (1-m) * mean + m * batch_mean
+ *        new_variance = n/(n-1) * m * batch_var + (1-m) * variance
+ *      其中 n = sample_count[0]（int32 或 int64，由 tiling 侧标记）。
+ *   3. 四个输出统一按 float16 就近偶数舍入，再按声明 dtype 写出
+ *      （batch_mean/batch_invstd 与输入同 dtype，new_mean/new_variance 恒 float32）。
+ *
+ * 并行方式：按输出的一维元素（通道）切核，核内再按 ubFactor 分 tile。
+ * 本算子没有跨通道归约，输出与输入逐通道一一对应，因此不需要 workspace，
+ * 也不存在跨核同步。
+ */
+
+#ifndef SYNCBATCHNORMGATHERSTATS_H
+#define SYNCBATCHNORMGATHERSTATS_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "sync_batch_norm_gather_stats_tiling_data.h"
+#include "sync_batch_norm_gather_stats_tiling_key.h"
+
+namespace NsSyncBatchNormGatherStats {
+
+using namespace AscendC;
+
+constexpr int32_t BUFFER_NUM = 2;
+// UB 上向量指令要求操作数起始地址 32B 对齐，所有 TQue/TBuf 的字节数按此向上取整
+constexpr int64_t UB_ALIGN_BYTES = 32;
+
+/*!
+ * \brief 把字节数向上对齐到 32B，保证每个 UB buffer 的基址满足向量指令的对齐要求
+ */
+__aicore__ inline uint32_t AlignUpUbBytes(int64_t bytes)
+{
+    int64_t aligned = (bytes + UB_ALIGN_BYTES - 1) / UB_ALIGN_BYTES * UB_ALIGN_BYTES;
+    return static_cast<uint32_t>(aligned);
+}
+
+/*!
+ * \brief SyncBatchNormGatherStats kernel
+ *
+ * T 为输入/输出的浮点 dtype（half 或 float）。bfloat16 未在算子原型中声明，
+ * 因此不做实例化。
+ */
+template <typename T>
+class SyncBatchNormGatherStats {
+public:
+    __aicore__ inline SyncBatchNormGatherStats(){};
+
+    __aicore__ inline void Init(GM_ADDR total_sum, GM_ADDR total_square_sum, GM_ADDR sample_count, GM_ADDR mean, GM_ADDR variance, GM_ADDR batch_mean, GM_ADDR batch_invstd, GM_ADDR new_mean, GM_ADDR new_variance, const SyncBatchNormGatherStatsTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline void CopyIn(int64_t progress, int64_t currentNum);
+    __aicore__ inline void CopyOut(int64_t progress, int64_t currentNum);
+    __aicore__ inline void Compute(int64_t currentNum);
+    __aicore__ inline void LoadQuantFloat(LocalTensor<float>& dst, LocalTensor<T>& src, uint32_t count);
+    __aicore__ inline void StoreRoundedSameType(LocalTensor<T>& dst, LocalTensor<float>& src, uint32_t count);
+    __aicore__ inline void StoreRoundedFloat32(LocalTensor<float>& dst, LocalTensor<float>& src, uint32_t count);
+
+private:
+    TPipe pipe;
+    // 四个输入各自独占一个 TQue：每个 buffer 的基址都是 32B 对齐的，
+    // 避免把四份数据拼在一个 buffer 内、尾块长度不对齐时出现非对齐访存
+    TQue<QuePosition::VECIN, BUFFER_NUM> inputQueueSum_;
+    TQue<QuePosition::VECIN, BUFFER_NUM> inputQueueSq_;
+    TQue<QuePosition::VECIN, BUFFER_NUM> inputQueueMean_;
+    TQue<QuePosition::VECIN, BUFFER_NUM> inputQueueVar_;
+    // batch_mean / batch_invstd 与输入同 dtype
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outputQueueMean_;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outputQueueInvstd_;
+    // new_mean / new_variance 恒 float32
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outputQueueNewMean_;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outputQueueNewVar_;
+
+    // float32 中间结果缓冲（8 份）：A~H 分别承载
+    //   A: batch_mean      B: total_square_sum/n -> new_variance
+    //   C: quantized mean  D: quantized variance（new_variance 需要原值）
+    //   E: batch_var       F: batch_invstd
+    //   G: new_mean        H: 通用临时量
+    TBuf<TPosition::VECCALC> bufA_;
+    TBuf<TPosition::VECCALC> bufB_;
+    TBuf<TPosition::VECCALC> bufC_;
+    TBuf<TPosition::VECCALC> bufD_;
+    TBuf<TPosition::VECCALC> bufE_;
+    TBuf<TPosition::VECCALC> bufF_;
+    TBuf<TPosition::VECCALC> bufG_;
+    TBuf<TPosition::VECCALC> bufH_;
+    // 广播用的常量张量：n（样本数）与 1.0f，Init 时填满 ubLength_，供每个 tile 复用
+    TBuf<TPosition::VECCALC> bufNC_;
+    TBuf<TPosition::VECCALC> bufOne_;
+    // float16 中间缓冲：f32 输入的量化 / 四个输出的 fp16 舍入都要经过它
+    TBuf<TPosition::VECCALC> bufHalf_;
+
+    GlobalTensor<T> gmSum_;
+    GlobalTensor<T> gmSq_;
+    GlobalTensor<T> gmMean_;
+    GlobalTensor<T> gmVar_;
+    GlobalTensor<T> gmBatchMean_;
+    GlobalTensor<T> gmBatchInvstd_;
+    GlobalTensor<float> gmNewMean_;
+    GlobalTensor<float> gmNewVar_;
+    // sample_count 的 dtype 由 tiling 侧按实际输入描述标记，两种宽度都准备好
+    GlobalTensor<int32_t> gmCount32_;
+    GlobalTensor<int64_t> gmCount64_;
+
+    int64_t blockLength_ = 0;
+    int64_t ubLength_ = 0;
+    int64_t totalNum_ = 0;
+    int64_t countIsInt64_ = 0;
+    float momentum_ = 0.1f;
+    float oneMinusMomentum_ = 0.9f;
+    float eps_ = 1e-5f;
+    float scaleUnbiasMom_ = 0.0f; // n/(n-1) * momentum
+};
+
+/*!
+ * \brief 输入量化：T -> float32，float32 输入先舍到 float16 网格再还原
+ *
+ * 量化缓冲 bufHalf_ 在四个输入与四个输出之间复用，同一 PIPE_V 内按序执行，
+ * 每次使用后都插 PipeBarrier 保证读写次序。
+ */
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::LoadQuantFloat(LocalTensor<float>& dst, LocalTensor<T>& src, uint32_t count)
+{
+    if constexpr (IsSameType<T, float>::value) {
+        LocalTensor<half> halfLocal = bufHalf_.Get<half>();
+        Cast(halfLocal, src, RoundMode::CAST_RINT, count);
+        PipeBarrier<PIPE_V>();
+        Cast(dst, halfLocal, RoundMode::CAST_NONE, count);
+        PipeBarrier<PIPE_V>();
+    } else {
+        // f16 输入本身就在 fp16 网格上，升精度是精确变换
+        Cast(dst, src, RoundMode::CAST_NONE, count);
+        PipeBarrier<PIPE_V>();
+    }
+}
+
+/*!
+ * \brief 输出写回：结果按 fp16 就近偶数舍入后，以与输入相同的 dtype 写出
+ */
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::StoreRoundedSameType(LocalTensor<T>& dst, LocalTensor<float>& src, uint32_t count)
+{
+    if constexpr (IsSameType<T, float>::value) {
+        LocalTensor<half> halfLocal = bufHalf_.Get<half>();
+        Cast(halfLocal, src, RoundMode::CAST_RINT, count);
+        PipeBarrier<PIPE_V>();
+        Cast(dst, halfLocal, RoundMode::CAST_NONE, count);
+        PipeBarrier<PIPE_V>();
+    } else {
+        Cast(dst, src, RoundMode::CAST_RINT, count);
+        PipeBarrier<PIPE_V>();
+    }
+}
+
+/*!
+ * \brief 输出写回：结果按 fp16 就近偶数舍入后，以 float32 写出（new_mean / new_variance）
+ */
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::StoreRoundedFloat32(LocalTensor<float>& dst, LocalTensor<float>& src, uint32_t count)
+{
+    LocalTensor<half> halfLocal = bufHalf_.Get<half>();
+    Cast(halfLocal, src, RoundMode::CAST_RINT, count);
+    PipeBarrier<PIPE_V>();
+    Cast(dst, halfLocal, RoundMode::CAST_NONE, count);
+    PipeBarrier<PIPE_V>();
+}
+
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::Init(GM_ADDR total_sum, GM_ADDR total_square_sum, GM_ADDR sample_count, GM_ADDR mean, GM_ADDR variance, GM_ADDR batch_mean, GM_ADDR batch_invstd, GM_ADDR new_mean, GM_ADDR new_variance, const SyncBatchNormGatherStatsTilingData* tilingData)
+{
+    totalNum_ = tilingData->totalNum;
+    blockLength_ = tilingData->blockFactor;
+    ubLength_ = tilingData->ubFactor;
+    countIsInt64_ = tilingData->countIsInt64;
+    momentum_ = tilingData->momentum;
+    // 参考实现按 float64 计算 (1-momentum) 再转 float32，这里用 float32 减法，
+    // 对 momentum < 1 的情形两者逐位一致（Sterbenz 引理）
+    oneMinusMomentum_ = 1.0f - tilingData->momentum;
+    eps_ = tilingData->eps;
+
+    if (totalNum_ < 0) {
+        totalNum_ = 0;
+    }
+
+    gmSum_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(total_sum), totalNum_);
+    gmSq_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(total_square_sum), totalNum_);
+    gmMean_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(mean), totalNum_);
+    gmVar_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(variance), totalNum_);
+    gmBatchMean_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(batch_mean), totalNum_);
+    gmBatchInvstd_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(batch_invstd), totalNum_);
+    gmNewMean_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(new_mean), totalNum_);
+    gmNewVar_.SetGlobalBuffer(reinterpret_cast<__gm__ float*>(new_variance), totalNum_);
+    gmCount32_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(sample_count), 1);
+    gmCount64_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(sample_count), 1);
+
+    // 空 tensor（totalNum == 0）时 tiling 会把 ubFactor 置 0：直接返回，
+    // 既不申请 UB，也避免去读可能为空指针的 sample_count
+    if (ubLength_ <= 0) {
+        return;
+    }
+
+    // 样本数 n 是标量，每个核各读一次；n 决定 1/n 与 n/(n-1) 两个系数
+    const float countValue = (countIsInt64_ != 0) ? static_cast<float>(gmCount64_.GetValue(0))
+                                                  : static_cast<float>(gmCount32_.GetValue(0));
+    // n == 1 时 n/(n-1) 按 IEEE 754 得到 +inf，与参考实现 count/(count-1) 的行为一致
+    scaleUnbiasMom_ = (countValue / (countValue - 1.0f)) * momentum_;
+
+    const uint32_t typeBytes = AlignUpUbBytes(ubLength_ * static_cast<int64_t>(sizeof(T)));
+    const uint32_t floatBytes = AlignUpUbBytes(ubLength_ * static_cast<int64_t>(sizeof(float)));
+    const uint32_t halfBytes = AlignUpUbBytes(ubLength_ * static_cast<int64_t>(sizeof(half)));
+
+    pipe.InitBuffer(inputQueueSum_, BUFFER_NUM, typeBytes);
+    pipe.InitBuffer(inputQueueSq_, BUFFER_NUM, typeBytes);
+    pipe.InitBuffer(inputQueueMean_, BUFFER_NUM, typeBytes);
+    pipe.InitBuffer(inputQueueVar_, BUFFER_NUM, typeBytes);
+    pipe.InitBuffer(outputQueueMean_, BUFFER_NUM, typeBytes);
+    pipe.InitBuffer(outputQueueInvstd_, BUFFER_NUM, typeBytes);
+    pipe.InitBuffer(outputQueueNewMean_, BUFFER_NUM, floatBytes);
+    pipe.InitBuffer(outputQueueNewVar_, BUFFER_NUM, floatBytes);
+
+    pipe.InitBuffer(bufA_, floatBytes);
+    pipe.InitBuffer(bufB_, floatBytes);
+    pipe.InitBuffer(bufC_, floatBytes);
+    pipe.InitBuffer(bufD_, floatBytes);
+    pipe.InitBuffer(bufE_, floatBytes);
+    pipe.InitBuffer(bufF_, floatBytes);
+    pipe.InitBuffer(bufG_, floatBytes);
+    pipe.InitBuffer(bufH_, floatBytes);
+    pipe.InitBuffer(bufNC_, floatBytes);
+    pipe.InitBuffer(bufOne_, floatBytes);
+    pipe.InitBuffer(bufHalf_, halfBytes);
+
+    // 常量张量只填一次，tile 内按 count 切片使用
+    LocalTensor<float> nLocal = bufNC_.Get<float>();
+    LocalTensor<float> oneLocal = bufOne_.Get<float>();
+    const uint32_t ubCount = static_cast<uint32_t>(ubLength_);
+    Duplicate(nLocal, static_cast<float>(countValue), ubCount);
+    Duplicate(oneLocal, 1.0f, ubCount);
+    PipeBarrier<PIPE_V>();
+}
+
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::CopyIn(int64_t progress, int64_t currentNum)
+{
+    const uint32_t byteLen = static_cast<uint32_t>(currentNum * static_cast<int64_t>(sizeof(T)));
+    DataCopyExtParams copyParams{1, byteLen, 0, 0, 0};
+    DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+
+    LocalTensor<T> sumLocal = inputQueueSum_.AllocTensor<T>();
+    LocalTensor<T> sqLocal = inputQueueSq_.AllocTensor<T>();
+    LocalTensor<T> meanLocal = inputQueueMean_.AllocTensor<T>();
+    LocalTensor<T> varLocal = inputQueueVar_.AllocTensor<T>();
+    DataCopyPad(sumLocal, gmSum_[progress], copyParams, padParams);
+    DataCopyPad(sqLocal, gmSq_[progress], copyParams, padParams);
+    DataCopyPad(meanLocal, gmMean_[progress], copyParams, padParams);
+    DataCopyPad(varLocal, gmVar_[progress], copyParams, padParams);
+    inputQueueSum_.EnQue(sumLocal);
+    inputQueueSq_.EnQue(sqLocal);
+    inputQueueMean_.EnQue(meanLocal);
+    inputQueueVar_.EnQue(varLocal);
+}
+
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::Compute(int64_t currentNum)
+{
+    if (currentNum <= 0) {
+        return;
+    }
+    const uint32_t count = static_cast<uint32_t>(currentNum);
+
+    LocalTensor<T> sumLocal = inputQueueSum_.DeQue<T>();
+    LocalTensor<T> sqLocal = inputQueueSq_.DeQue<T>();
+    LocalTensor<T> meanLocal = inputQueueMean_.DeQue<T>();
+    LocalTensor<T> varLocal = inputQueueVar_.DeQue<T>();
+
+    LocalTensor<float> a = bufA_.Get<float>(); // batch_mean
+    LocalTensor<float> b = bufB_.Get<float>(); // total_square_sum / n
+    LocalTensor<float> c = bufC_.Get<float>(); // quantized mean
+    LocalTensor<float> d = bufD_.Get<float>(); // quantized variance
+    LocalTensor<float> e = bufE_.Get<float>(); // batch_var
+    LocalTensor<float> f = bufF_.Get<float>(); // batch_invstd
+    LocalTensor<float> g = bufG_.Get<float>(); // new_mean
+    LocalTensor<float> h = bufH_.Get<float>(); // temp
+    LocalTensor<float> nLocal = bufNC_.Get<float>();
+    LocalTensor<float> oneLocal = bufOne_.Get<float>();
+
+    // 1. 四个输入按 fp16 量化后升到 fp32
+    LoadQuantFloat(a, sumLocal, count);
+    LoadQuantFloat(b, sqLocal, count);
+    LoadQuantFloat(c, meanLocal, count);
+    LoadQuantFloat(d, varLocal, count);
+
+    // 2. batch_mean = total_sum / n
+    Div(a, a, nLocal, count);
+    PipeBarrier<PIPE_V>();
+    // 3. total_square_sum / n
+    Div(b, b, nLocal, count);
+    PipeBarrier<PIPE_V>();
+    // 4~5. batch_var = square_sum/n - batch_mean^2
+    Mul(h, a, a, count);
+    PipeBarrier<PIPE_V>();
+    Sub(e, b, h, count);
+    PipeBarrier<PIPE_V>();
+    // 6~7. sqrt(batch_var + eps)
+    Adds(h, e, eps_, count);
+    PipeBarrier<PIPE_V>();
+    Sqrt(h, h, count);
+    PipeBarrier<PIPE_V>();
+    // 8. batch_invstd = 1 / sqrt(...)
+    Div(f, oneLocal, h, count);
+    PipeBarrier<PIPE_V>();
+    // 9. new_mean = (1-m)*mean + m*batch_mean
+    Muls(h, c, oneMinusMomentum_, count);
+    Muls(c, a, momentum_, count);
+    PipeBarrier<PIPE_V>();
+    Add(g, h, c, count);
+    PipeBarrier<PIPE_V>();
+    // 10. new_variance = (n/(n-1))*m*batch_var + (1-m)*variance
+    Muls(b, e, scaleUnbiasMom_, count);
+    Muls(c, d, oneMinusMomentum_, count);
+    PipeBarrier<PIPE_V>();
+    Add(b, b, c, count);
+    PipeBarrier<PIPE_V>();
+
+    // 11. 四个输出统一按 fp16 舍入后写出
+    LocalTensor<T> outMean = outputQueueMean_.AllocTensor<T>();
+    LocalTensor<T> outInvstd = outputQueueInvstd_.AllocTensor<T>();
+    LocalTensor<float> outNewMean = outputQueueNewMean_.AllocTensor<float>();
+    LocalTensor<float> outNewVar = outputQueueNewVar_.AllocTensor<float>();
+    StoreRoundedSameType(outMean, a, count);
+    StoreRoundedSameType(outInvstd, f, count);
+    StoreRoundedFloat32(outNewMean, g, count);
+    StoreRoundedFloat32(outNewVar, b, count);
+
+    inputQueueSum_.FreeTensor(sumLocal);
+    inputQueueSq_.FreeTensor(sqLocal);
+    inputQueueMean_.FreeTensor(meanLocal);
+    inputQueueVar_.FreeTensor(varLocal);
+
+    outputQueueMean_.EnQue(outMean);
+    outputQueueInvstd_.EnQue(outInvstd);
+    outputQueueNewMean_.EnQue(outNewMean);
+    outputQueueNewVar_.EnQue(outNewVar);
+}
+
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::CopyOut(int64_t progress, int64_t currentNum)
+{
+    const uint32_t typeLen = static_cast<uint32_t>(currentNum * static_cast<int64_t>(sizeof(T)));
+    const uint32_t floatLen = static_cast<uint32_t>(currentNum * static_cast<int64_t>(sizeof(float)));
+    DataCopyExtParams typeParams{1, typeLen, 0, 0, 0};
+    DataCopyExtParams floatParams{1, floatLen, 0, 0, 0};
+
+    LocalTensor<T> outMean = outputQueueMean_.DeQue<T>();
+    LocalTensor<T> outInvstd = outputQueueInvstd_.DeQue<T>();
+    LocalTensor<float> outNewMean = outputQueueNewMean_.DeQue<float>();
+    LocalTensor<float> outNewVar = outputQueueNewVar_.DeQue<float>();
+
+    DataCopyPad(gmBatchMean_[progress], outMean, typeParams);
+    DataCopyPad(gmBatchInvstd_[progress], outInvstd, typeParams);
+    DataCopyPad(gmNewMean_[progress], outNewMean, floatParams);
+    DataCopyPad(gmNewVar_[progress], outNewVar, floatParams);
+
+    outputQueueMean_.FreeTensor(outMean);
+    outputQueueInvstd_.FreeTensor(outInvstd);
+    outputQueueNewMean_.FreeTensor(outNewMean);
+    outputQueueNewVar_.FreeTensor(outNewVar);
+}
+
+template <typename T>
+__aicore__ inline void SyncBatchNormGatherStats<T>::Process()
+{
+    if (ubLength_ <= 0 || blockLength_ <= 0 || totalNum_ <= 0) {
+        return;
+    }
+
+    // 按通道切核：第 blockIdx 个核负责 [blockIdx*blockFactor, blockIdx*blockFactor + len] 这段通道
+    const int64_t blockIdx = static_cast<int64_t>(GetBlockIdx());
+    const int64_t start = blockIdx * blockLength_;
+    if (start >= totalNum_) {
+        return;
+    }
+    int64_t len = totalNum_ - start;
+    if (len > blockLength_) {
+        len = blockLength_;
+    }
+
+    for (int64_t offset = 0; offset < len; offset += ubLength_) {
+        const int64_t currentNum = ((len - offset) < ubLength_) ? (len - offset) : ubLength_;
+        // CopyIn / Compute / CopyOut 由 TQue 完成 MTE2 -> PIPE_V -> MTE3 的依赖同步
+        CopyIn(start + offset, currentNum);
+        Compute(currentNum);
+        CopyOut(start + offset, currentNum);
+    }
+}
+
+} // namespace NsSyncBatchNormGatherStats
+#endif // SYNCBATCHNORMGATHERSTATS_H

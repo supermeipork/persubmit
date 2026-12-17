@@ -1,0 +1,16 @@
+#include "register/op_def_registry.h"
+#include "../op_kernel/confusion_transpose_d_tiling_data.h"
+#include "../op_kernel/confusion_transpose_d_tiling_key.h"
+namespace optiling {
+static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* context) {
+    context->GetRawTilingData()->SetDataSize(0);
+    context->SetBlockDim(1);
+    context->SetTilingKey(GET_TPL_TILING_KEY(0));
+    auto* ws = context->GetWorkspaceSizes(1);
+    if (ws) ws[0] = 0;
+    return ge::GRAPH_SUCCESS;
+}
+static ge::graphStatus TilingParseForConfusionTransposeD([[maybe_unused]] gert::TilingParseContext* context) { return ge::GRAPH_SUCCESS; }
+struct ConfusionTransposeDCompileInfo {};
+IMPL_OP_OPTILING(ConfusionTransposeD).Tiling(ConfusionTransposeDTilingFunc).TilingParse<ConfusionTransposeDCompileInfo>(TilingParseForConfusionTransposeD);
+}

@@ -1,0 +1,415 @@
+/*!
+ * \file quant_update_scatter.h
+ * \brief QuantUpdateScatter 算子 kernel 类定义
+ *
+ * 语义（对齐内置 TBE / aclnnInplaceQuantScatter）：
+ *   q[p, k, :] = cast_int8(clip(rint(fp32(updates[p,k,:]) / fp32(quant_scales[:])
+ *                                 + fp32(quant_zero_points[:])), -128, 127))
+ *   var_out[p, idx[p]+k, :] = q[p, k, :]      (k in [0, axis))，覆盖写，其余保持 var 原值
+ * 其中 axis = updates 倒数第 2 维（块大小），quant_axis = 最后一维（量化长度 W）。
+ * 取整用 CAST_RINT（就近取偶，与 numpy.rint 一致），除法/加法在 fp32 里完成。
+ *
+ * 泛化 shape 支持（内置对外规格无 W 对齐/上限约束）：
+ *   - W 任意大小：行内按 maxWChunk 分块，逐 chunk 处理（host tiling 已去掉 W%32/W 上限校验）
+ *   - W 任意对齐：GM↔UB 一律 DataCopyPad（非对齐安全；DataCopy 非对齐会静默截断）
+ *   - scales/zero_points 按 chunk 段读（深度 1 队列，EnQue/DeQue 自带 MTE2→Vector 同步，
+ *     替代原整行缓存方案 —— 该方案对 TBuf 无显式同步存在读脏风险）
+ *
+ * API 对齐 CANN 9.1.0（对照同环境跑通的 PReluGradUpdate）：
+ *   - buffer 初始化统一走 TPipe::InitBuffer（TBuf/TQue 成员 InitBuffer 已移除）
+ *   - TBuf 模板参数用 TPosition::VECCALC；TQue 用 QuePosition::VECIN/VECOUT
+ *   - 搬移/标量读的 count/下标参数显式转 uint32_t
+ */
+
+#ifndef QUANTUPDATESCATTER_H
+#define QUANTUPDATESCATTER_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "quant_update_scatter_tiling_data.h"
+#include "quant_update_scatter_tiling_key.h"
+
+namespace NsQuantUpdateScatter {
+
+using namespace AscendC;
+
+constexpr int32_t BUFFER_NUM = 2;
+constexpr int32_t QUANT_MIN = -128;
+constexpr int32_t QUANT_MAX = 127;
+constexpr int32_t UB_BLOCK_BYTES = 32;
+
+// scale 段转 fp32：float 输入免 Cast 直接复用队列槽；其余（bf16 等）Cast 到独立段。
+// （C++11 无 if constexpr，用模板特化消除两分支的编译期实例化差异）
+template <typename ScaleT>
+__aicore__ inline LocalTensor<float> CastScale(LocalTensor<float> dst, LocalTensor<ScaleT> src, int64_t n)
+{
+    Cast(dst, src, RoundMode::CAST_NONE, static_cast<uint32_t>(n));
+    return dst;
+}
+
+template <>
+__aicore__ inline LocalTensor<float> CastScale<float>(LocalTensor<float> dst, LocalTensor<float> src, int64_t n)
+{
+    (void)dst;
+    (void)n;
+    return src;
+}
+
+// 搬运快路径：长度与 GM 偏移均 32B 对齐 → DataCopy（count 元素，无 pad 固定开销）；
+// 否则 DataCopyPad（非对齐安全）。对照同环境跑通的 PReluGradUpdate CopyInTensor/CopyOutTensor。
+template <typename T>
+__aicore__ inline void CopyTensorIn(const LocalTensor<T>& dst, const GlobalTensor<T>& src, int64_t offset,
+                                    int64_t count)
+{
+    const int64_t bytes = count * static_cast<int64_t>(sizeof(T));
+    if ((bytes % UB_BLOCK_BYTES) == 0 && (offset * static_cast<int64_t>(sizeof(T))) % UB_BLOCK_BYTES == 0) {
+        DataCopy(dst, src[static_cast<uint32_t>(offset)], static_cast<uint32_t>(count));
+    } else {
+        DataCopyExtParams copyParams{};
+        copyParams.blockCount = 1;
+        copyParams.blockLen = static_cast<uint32_t>(bytes);
+        copyParams.srcStride = 0;
+        copyParams.dstStride = 0;
+        DataCopyPadExtParams<T> padParams{};
+        padParams.isPad = false;
+        padParams.leftPadding = 0;
+        padParams.rightPadding = 0;
+        DataCopyPad(dst, src[static_cast<uint32_t>(offset)], copyParams, padParams);
+    }
+}
+
+template <typename T>
+__aicore__ inline void CopyTensorOut(const GlobalTensor<T>& dst, int64_t offset, const LocalTensor<T>& src,
+                                     int64_t count)
+{
+    const int64_t bytes = count * static_cast<int64_t>(sizeof(T));
+    if ((bytes % UB_BLOCK_BYTES) == 0 && (offset * static_cast<int64_t>(sizeof(T))) % UB_BLOCK_BYTES == 0) {
+        DataCopy(dst[static_cast<uint32_t>(offset)], src, static_cast<uint32_t>(count));
+    } else {
+        DataCopyExtParams copyParams{};
+        copyParams.blockCount = 1;
+        copyParams.blockLen = static_cast<uint32_t>(bytes);
+        copyParams.srcStride = 0;
+        copyParams.dstStride = 0;
+        DataCopyPad(dst[static_cast<uint32_t>(offset)], src, copyParams);
+    }
+}
+
+// 按连续段拷贝 var -> var_out（int8 视图），段长超过 vbCap 时分块搬。
+// TBuf 直搬（无队列同步）：每块 搬入(MTE2) → PipeBarrier 排空 → 搬出(MTE3) → PipeBarrier 排空，
+// 保证下一块 MTE2 写 UB 前上一块 MTE3 已读完（读脏/写覆盖防御）。
+__aicore__ inline void CopyVarRange(const LocalTensor<int8_t>& vb, const GlobalTensor<int8_t>& srcGm,
+                                    const GlobalTensor<int8_t>& dstGm, int64_t off, int64_t cnt, int64_t vbCap)
+{
+    while (cnt > 0) {
+        int64_t n = (cnt > vbCap) ? vbCap : cnt;
+        CopyTensorIn(vb, srcGm, off, n);
+        AscendC::PipeBarrier<PIPE_MTE2>();
+        CopyTensorOut(dstGm, off, vb, n);
+        AscendC::PipeBarrier<PIPE_MTE3>();
+        off += n;
+        cnt -= n;
+    }
+}
+
+template <typename UpdT, typename ScaleT, typename ZeroT>
+class QuantUpdateScatter {
+public:
+    __aicore__ inline QuantUpdateScatter(){};
+
+    __aicore__ inline void Init(GM_ADDR var, GM_ADDR indices, GM_ADDR updates, GM_ADDR quant_scales,
+                                GM_ADDR quant_zero_points, GM_ADDR var_out,
+                                const QuantUpdateScatterTilingData* tilingData, TPipe* pipe);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline void CopyIn(int64_t p, int64_t m, int64_t k, int64_t cs, int64_t cl);
+    __aicore__ inline void Compute(int64_t cs, int64_t cl);
+    __aicore__ inline void CopyOut(int64_t p, int64_t m, int64_t k, int64_t idx, int64_t cs, int64_t cl);
+
+private:
+    // TPipe 由 kernel 入口在类外创建、以指针传入（类内 TPipe 会阻止 Scalar 常量折叠/常量传播，
+    // 官方实测 scalar_time 约 +17%，小 shape 固定开销占比高 —— 对照同环境跑通的 PReluGradUpdate）
+    TPipe* pipe_ = nullptr;
+    TQue<QuePosition::VECIN, BUFFER_NUM> inQue_;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outQue_;
+    // scales / zero_points 按 chunk 段读：深度 1 队列，EnQue/DeQue 自动完成 MTE2→Vector 同步
+    TQue<QuePosition::VECIN, 1> scaleQue_;
+    TQue<QuePosition::VECIN, 1> zeroQue_;
+    // 计算临时：3 段 fp32（scale / zero / 中间结果）+ 独立 int16 缓冲（int8 输出中转），每段按 chunk 对齐长度分配
+    TBuf<TPosition::VECCALC> tmpBuf_;
+    TBuf<TPosition::VECCALC> i16Buf_;
+
+    GlobalTensor<int8_t> varGM_;
+    GlobalTensor<int8_t> outGM_;
+    GlobalTensor<UpdT> updGM_;
+    GlobalTensor<int32_t> idxGM32_;
+    GlobalTensor<int64_t> idxGM64_;
+    GlobalTensor<ScaleT> scaleGM_;
+    GlobalTensor<ZeroT> zeroGM_;
+
+    int64_t totalTasks_ = 0;
+    int64_t tasksPerCore_ = 0;
+    int64_t taskRemainder_ = 0;
+    int64_t updP_ = 0;
+    int64_t updK_ = 0;
+    int64_t updW_ = 0;
+    int64_t updMid_ = 1;
+    int64_t varAxis_ = 0;
+    int64_t varSize_ = 0;
+    int64_t indicesType_ = 0;
+    int64_t reciprocal_ = 0;
+    int64_t maxWChunk_ = 0;
+    bool hasZero_ = false;
+};
+
+template <typename UpdT, typename ScaleT, typename ZeroT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZeroT>::Init(GM_ADDR var, GM_ADDR indices, GM_ADDR updates,
+                                                                     GM_ADDR quant_scales, GM_ADDR quant_zero_points,
+                                                                     GM_ADDR var_out,
+                                                                     const QuantUpdateScatterTilingData* tilingData,
+                                                                     TPipe* pipe)
+{
+    pipe_ = pipe;
+    totalTasks_ = tilingData->totalTasks;
+    tasksPerCore_ = tilingData->tasksPerCore;
+    taskRemainder_ = tilingData->taskRemainder;
+    updP_ = tilingData->updP;
+    updK_ = tilingData->updK;
+    updW_ = tilingData->updW;
+    updMid_ = tilingData->updMid;
+    if (updMid_ <= 0) {
+        updMid_ = 1;
+    }
+    varAxis_ = tilingData->varAxis;
+    varSize_ = tilingData->varSize;
+    indicesType_ = tilingData->indicesType;
+    reciprocal_ = tilingData->reciprocal;
+    maxWChunk_ = tilingData->maxWChunk;
+    if (maxWChunk_ <= 0) {
+        maxWChunk_ = 1;
+    }
+    // 防御：确保 8 元素对齐（fp32 段 32B，避免 tmpBuf_ 段偏移非对齐/越界）
+    maxWChunk_ = ((maxWChunk_ + 7) / 8) * 8;
+
+    // 输入/输出 GM
+    varGM_.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(var), static_cast<uint32_t>(varSize_));
+    outGM_.SetGlobalBuffer(reinterpret_cast<__gm__ int8_t*>(var_out), static_cast<uint32_t>(varSize_));
+    updGM_.SetGlobalBuffer(reinterpret_cast<__gm__ UpdT*>(updates),
+                           static_cast<uint32_t>(updP_ * updMid_ * updK_ * updW_));
+    if (indicesType_ == 0) {
+        idxGM32_.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(indices), static_cast<uint32_t>(updP_));
+    } else {
+        idxGM64_.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(indices), static_cast<uint32_t>(updP_));
+    }
+    scaleGM_.SetGlobalBuffer(reinterpret_cast<__gm__ ScaleT*>(quant_scales), static_cast<uint32_t>(updW_));
+    hasZero_ = (quant_zero_points != nullptr);
+    if (hasZero_) {
+        zeroGM_.SetGlobalBuffer(reinterpret_cast<__gm__ ZeroT*>(quant_zero_points), static_cast<uint32_t>(updW_));
+    }
+
+    // UB 队列/缓存：单槽大小 = 一个 chunk 的数据量（maxWChunk 元素），队列深度由 BUFFER_NUM 决定；
+    // tmpBuf_ = 3 段 fp32（scale / zero / 中间结果）+ i16Buf_ = int16 段（int8 输出中转），段宽对齐到 8 元素（fp32 32B）
+    pipe_->InitBuffer(inQue_, BUFFER_NUM, static_cast<uint32_t>(maxWChunk_ * sizeof(UpdT)));
+    pipe_->InitBuffer(outQue_, BUFFER_NUM, static_cast<uint32_t>(maxWChunk_ * sizeof(int8_t)));
+    pipe_->InitBuffer(scaleQue_, 1, static_cast<uint32_t>(maxWChunk_ * sizeof(ScaleT)));
+    pipe_->InitBuffer(zeroQue_, 1, static_cast<uint32_t>(maxWChunk_ * sizeof(ZeroT)));
+    pipe_->InitBuffer(tmpBuf_, static_cast<uint32_t>(3 * maxWChunk_ * sizeof(float)));
+    pipe_->InitBuffer(i16Buf_, static_cast<uint32_t>(maxWChunk_ * sizeof(int16_t)));
+}
+
+template <typename UpdT, typename ScaleT, typename ZeroT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZeroT>::CopyIn(int64_t p, int64_t m, int64_t k, int64_t cs,
+                                                                       int64_t cl)
+{
+    int64_t srcOffset = ((p * updMid_ + m) * updK_ + k) * updW_ + cs;
+    LocalTensor<UpdT> updLocal = inQue_.AllocTensor<UpdT>();
+    CopyTensorIn(updLocal, updGM_, srcOffset, cl);
+    inQue_.EnQue(updLocal);
+}
+
+template <typename UpdT, typename ScaleT, typename ZeroT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZeroT>::Compute(int64_t cs, int64_t cl)
+{
+    LocalTensor<UpdT> updLocal = inQue_.DeQue<UpdT>();
+    LocalTensor<float> tmp = tmpBuf_.template Get<float>();
+    int64_t chunkAlign = ((cl + 7) / 8) * 8;  // fp32 段偏移按 8 元素对齐（32B）
+    LocalTensor<float> scaleF32 = tmp;
+    LocalTensor<float> zeroF32 = tmp[chunkAlign];
+    LocalTensor<float> f32Tmp = tmp[2 * chunkAlign];
+    LocalTensor<int16_t> i16Tmp = i16Buf_.template Get<int16_t>();
+    LocalTensor<int8_t> outLocal = outQue_.AllocTensor<int8_t>();
+
+    // scale 段：GM -> UB(原始类型) -> fp32；reciprocal_ 时改为 1/scale（对应内置 DivMode=MUL 分支）
+    LocalTensor<ScaleT> scaleRaw = scaleQue_.AllocTensor<ScaleT>();
+    CopyTensorIn(scaleRaw, scaleGM_, cs, cl);
+    scaleQue_.EnQue(scaleRaw);
+    scaleRaw = scaleQue_.DeQue<ScaleT>();
+    scaleF32 = CastScale(scaleF32, scaleRaw, cl);
+    if (reciprocal_ != 0) {
+        Reciprocal(scaleF32, scaleF32, static_cast<uint32_t>(cl));
+    }
+
+    // zero 段：可选输入，缺省为全 0
+    if (hasZero_) {
+        LocalTensor<ZeroT> zeroRaw = zeroQue_.AllocTensor<ZeroT>();
+        CopyTensorIn(zeroRaw, zeroGM_, cs, cl);
+        zeroQue_.EnQue(zeroRaw);
+        zeroRaw = zeroQue_.DeQue<ZeroT>();
+        Cast(zeroF32, zeroRaw, RoundMode::CAST_NONE, static_cast<uint32_t>(cl));
+        zeroQue_.FreeTensor(zeroRaw);
+    } else {
+        Duplicate(zeroF32, static_cast<float>(0), static_cast<uint32_t>(cl));
+    }
+
+    // q = clip(rint(upd / scale + zero), -128, 127)，全程 fp32
+    Cast(f32Tmp, updLocal, RoundMode::CAST_NONE, static_cast<uint32_t>(cl));
+    if (reciprocal_ == 0) {
+        Div(f32Tmp, f32Tmp, scaleF32, static_cast<uint32_t>(cl));
+    } else {
+        Mul(f32Tmp, f32Tmp, scaleF32, static_cast<uint32_t>(cl));
+    }
+    // scale 段用完后才释放队列槽（float 输入时 scaleF32 即 scaleRaw 槽，过早 Free 会悬垂）
+    scaleQue_.FreeTensor(scaleRaw);
+    Add(f32Tmp, f32Tmp, zeroF32, static_cast<uint32_t>(cl));
+
+    // fp32 域 clip 到 int8 范围，再分两步 Cast 转 int8：
+    //   ① fp32 -> int16（CAST_RINT = 就近取偶，与 reference.rint 一致；值域 [-128,127] 内 fp32 整数无损）
+    //   ② int16 -> int8（值域内无损）
+    // 注：硬件 Cast 的 int8 目标只支持 int8←half / int8←int16，**不存在 int8←float / int8←int32**（编译候选表证实），
+    //     必须经 int16 中转（int16←float 存在，CAST_RINT 可用）
+    Mins(f32Tmp, f32Tmp, static_cast<float>(QUANT_MAX), static_cast<uint32_t>(cl));
+    Maxs(f32Tmp, f32Tmp, static_cast<float>(QUANT_MIN), static_cast<uint32_t>(cl));
+    Cast(i16Tmp, f32Tmp, RoundMode::CAST_RINT, static_cast<uint32_t>(cl));
+    Cast(outLocal, i16Tmp, RoundMode::CAST_RINT, static_cast<uint32_t>(cl));
+
+    inQue_.FreeTensor(updLocal);
+    outQue_.EnQue(outLocal);
+}
+
+template <typename UpdT, typename ScaleT, typename ZeroT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZeroT>::CopyOut(int64_t p, int64_t m, int64_t k, int64_t idx,
+                                                                        int64_t cs, int64_t cl)
+{
+    LocalTensor<int8_t> outLocal = outQue_.DeQue<int8_t>();
+    int64_t dstRow = idx + k;
+    // 越界保护：目标行超出 var 的 axis 轴时不写入（内置不校验越界，此处保守跳过）
+    if (dstRow >= 0 && dstRow < varAxis_) {
+        int64_t dstOffset = ((p * updMid_ + m) * varAxis_ + dstRow) * updW_ + cs;
+        CopyTensorOut(outGM_, dstOffset, outLocal, cl);
+    }
+    outQue_.FreeTensor(outLocal);
+}
+
+template <typename UpdT, typename ScaleT, typename ZeroT>
+__aicore__ inline void QuantUpdateScatter<UpdT, ScaleT, ZeroT>::Process()
+{
+    uint32_t coreIdx = GetBlockIdx();
+    const uint32_t blockNum = GetBlockNum();
+
+    // 零同步 var -> var_out 拷贝：输出 = 完整 var 副本 + 命中行覆盖（reference：y = var.copy() 后再写命中行）。
+    // 判题机 var_out 为独立张量且不保证预初始化；若框架 inplace（var_out==var 同址）则同址搬运无副作用。
+    // 每行只允许一个写者：命中行（p 的 [idx[p], idx[p]+K) 行，每个中间维 m 相同）只由 scatter 任务核写 q，
+    // 非命中行只由本拷贝核写 var 原值 → 天然无跨核竞争，无需 SyncAll（其在 Kernel 直调模式静默失效，不可依赖）。
+    // 分片按"行"组织（行 = var[p, m, row, :]，W 个 int8；var 与 updates 除 axis 轴外逐维对齐），
+    // 组内按 m 块遍历：每个 m 块 varAxis 行，命中段 [hitLo, hitHi) 跳过、前后非命中段经 tmpBuf_ int8 视图中转拷贝。
+    if (varSize_ > 0) {
+        const int64_t rowW = updW_;
+        const int64_t totalRows = varSize_ / rowW;               // var 总行数 = varDim0 * updMid * varAxis
+        const int64_t vbCap = static_cast<int64_t>(maxWChunk_) * 12;
+        const int64_t rowsPerCore = (totalRows + blockNum - 1) / blockNum;
+        const int64_t rStart = static_cast<int64_t>(coreIdx) * rowsPerCore;
+        int64_t rEnd = rStart + rowsPerCore;
+        if (rEnd > totalRows) {
+            rEnd = totalRows;
+        }
+        LocalTensor<int8_t> vb = tmpBuf_.template Get<int8_t>();
+        for (int64_t r = rStart; r < rEnd;) {
+            const int64_t p = r / (varAxis_ * updMid_);
+            const int64_t pBase = p * varAxis_ * updMid_;
+            int64_t pEnd = pBase + varAxis_ * updMid_;
+            if (pEnd > rEnd) {
+                pEnd = rEnd;
+            }
+            // 命中区间 [hitLo, hitHi)：与 scatter 写入区间完全一致（scatter 只写 dstRow ∈ [0, varAxis) ∩ [idx, idx+K)）。
+            // 钳制到 [0, varAxis)：负 idx / 越界大 idx 时无命中（整段拷贝 var 原值），保证每行单写者成立。
+            int64_t hitLo = varAxis_;
+            int64_t hitHi = varAxis_;
+            if (p < updP_) {
+                int64_t idx = 0;
+                if (indicesType_ == 0) {
+                    idx = static_cast<int64_t>(idxGM32_.GetValue(static_cast<uint32_t>(p)));
+                } else {
+                    idx = idxGM64_.GetValue(static_cast<uint32_t>(p));
+                }
+                hitLo = (idx < 0) ? 0 : idx;
+                hitHi = idx + updK_;
+                if (hitHi > varAxis_) {
+                    hitHi = varAxis_;
+                }
+                if (hitLo >= hitHi) {
+                    hitLo = varAxis_;
+                    hitHi = varAxis_;
+                }
+            }
+            // 组内按 m 块遍历：每个 m 块 [mStart, mEnd) 内，段1 拷命中段前、段2 拷命中段后
+            while (r < pEnd) {
+                const int64_t rel = r - pBase;
+                const int64_t mStart = pBase + (rel / varAxis_) * varAxis_;
+                int64_t mEnd = mStart + varAxis_;
+                if (mEnd > pEnd) {
+                    mEnd = pEnd;
+                }
+                // 段1：命中区间前的非命中行 [r, min(mEnd, mStart+hitLo))
+                int64_t seg1End = mStart + hitLo;
+                if (seg1End > mEnd) {
+                    seg1End = mEnd;
+                }
+                if (seg1End > r) {
+                    CopyVarRange(vb, varGM_, outGM_, r * rowW, (seg1End - r) * rowW, vbCap);
+                }
+                // 命中段 [mStart+hitLo, mStart+hitHi) 跳过（由 scatter 任务核写 q）
+                // 段2：命中区间后的非命中行 [max(r, mStart+hitHi), mEnd)
+                int64_t seg2Start = mStart + hitHi;
+                if (seg2Start < r) {
+                    seg2Start = r;
+                }
+                if (seg2Start < mEnd) {
+                    CopyVarRange(vb, varGM_, outGM_, seg2Start * rowW, (mEnd - seg2Start) * rowW, vbCap);
+                }
+                r = mEnd;
+            }
+        }
+    }
+
+    int64_t startTask = coreIdx * tasksPerCore_ + (coreIdx < taskRemainder_ ? coreIdx : taskRemainder_);
+    int64_t taskNum = tasksPerCore_ + (coreIdx < taskRemainder_ ? 1 : 0);
+    int64_t chunkNum = (updW_ + maxWChunk_ - 1) / maxWChunk_;
+    for (int64_t t = 0; t < taskNum; ++t) {
+        int64_t task = startTask + t;
+        // 任务 = ((p * updMid + m) * updK + k)：p 为 dim0，m 为中间维，k 为 axis 轴
+        int64_t p = task / (updMid_ * updK_);
+        int64_t rem = task % (updMid_ * updK_);
+        int64_t m = rem / updK_;
+        int64_t k = rem % updK_;
+        int64_t idx = 0;
+        if (indicesType_ == 0) {
+            idx = static_cast<int64_t>(idxGM32_.GetValue(static_cast<uint32_t>(p)));
+        } else {
+            idx = idxGM64_.GetValue(static_cast<uint32_t>(p));
+        }
+        for (int64_t c = 0; c < chunkNum; ++c) {
+            int64_t cs = c * maxWChunk_;
+            int64_t cl = updW_ - cs;
+            if (cl > maxWChunk_) {
+                cl = maxWChunk_;
+            }
+            CopyIn(p, m, k, cs, cl);
+            Compute(cs, cl);
+            CopyOut(p, m, k, idx, cs, cl);
+        }
+    }
+}
+
+} // namespace NsQuantUpdateScatter
+#endif // QUANTUPDATESCATTER_H

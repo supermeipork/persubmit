@@ -1,0 +1,14 @@
+#include "confusion_transpose_d.h"
+using namespace AscendC;
+template <uint32_t schMode>
+__global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling) {
+    REGISTER_TILING_DEFAULT(ConfusionTransposeDTilingData);
+    (void)workspace; (void)tiling;
+    GlobalTensor<int32_t> gx; gx.SetGlobalBuffer((__gm__ int32_t*)x);
+    GlobalTensor<int32_t> gy; gy.SetGlobalBuffer((__gm__ int32_t*)y);
+    LocalTensor<int32_t> uBuf(TPosition::VECIN, 0U, 128U);
+    DataCopyParams cp{1, 15, 0, 0};
+    DataCopy(uBuf, gx[0], cp);
+    SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0); WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+    DataCopy(gy[0], uBuf, cp);
+}

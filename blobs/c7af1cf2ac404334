@@ -1,0 +1,46 @@
+/*!
+ * \file pad_v3_grad.cpp
+ * \brief PadV3Grad 算子 kernel 入口
+ *
+ * tilingKey 只保留一路（MODE_0）：dtype（fp16 / bf16 / fp32）不参与模板 tilingKey 分组，
+ * 而是由 tiling 下发的 dataType 在运行期三选一实例化。
+ * 这样做的原因：本工具链在运行期按 kernelList 注册函数句柄时只稳定暴露 entry 0，
+ * 若把 fp32 放到第二个 tilingKey 上会出现 "GetFuncHandleByEntry ... funcEntry=1 is invalid"；
+ * 单 key + 运行期分支既能覆盖全部 dtype，又避开了该限制（同仓 StridedSliceGrad / PReluGradUpdate
+ * 也采用这一写法）。
+ */
+
+#include "pad_v3_grad.h"
+
+enum class PadV3GradTilingKey : uint32_t
+{
+    TILING_KEY_PADV3GRAD_MODE_0 = 0,
+    TILING_KEY_PADV3GRAD_MODE_1 = 1,
+};
+
+template <uint32_t schMode>
+__global__ __aicore__ void pad_v3_grad(GM_ADDR x, GM_ADDR paddings, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+{
+    REGISTER_TILING_DEFAULT(PadV3GradTilingData);
+    GET_TILING_DATA_WITH_STRUCT(PadV3GradTilingData, tilingData, tiling);
+    if constexpr (schMode == static_cast<uint32_t>(PadV3GradTilingKey::TILING_KEY_PADV3GRAD_MODE_0)) {
+        if (tilingData.dataType == NsPadV3Grad::PADV3GRAD_DTYPE_FP16) {
+            NsPadV3Grad::PadV3Grad<half> op;
+            op.Init(x, paddings, y, &tilingData);
+            op.Process();
+        } else if (tilingData.dataType == NsPadV3Grad::PADV3GRAD_DTYPE_BF16) {
+            NsPadV3Grad::PadV3Grad<bfloat16_t> op;
+            op.Init(x, paddings, y, &tilingData);
+            op.Process();
+        } else {
+            NsPadV3Grad::PadV3Grad<float> op;
+            op.Init(x, paddings, y, &tilingData);
+            op.Process();
+        }
+    } else {
+        // 预留通路：当前 tiling 不下发该 key（见文件头说明）
+        NsPadV3Grad::PadV3Grad<float> op;
+        op.Init(x, paddings, y, &tilingData);
+        op.Process();
+    }
+}

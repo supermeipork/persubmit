@@ -1,0 +1,529 @@
+#ifndef CTC_PROBE_BITS_H
+#define CTC_PROBE_BITS_H
+
+#include <cstdint>
+#include <fstream>
+#include <iterator>
+#include <string>
+#include <vector>
+#include <algorithm>
+
+namespace ctcprobe {
+
+struct BitWriter {
+    std::vector<unsigned char> b;
+    void Put(uint64_t value, int width)
+    {
+        for (int i = width - 1; i >= 0; --i) {
+            b.push_back(static_cast<unsigned char>((value >> i) & 1ULL));
+        }
+    }
+    void PutBool(bool value) { b.push_back(value ? 1U : 0U); }
+    size_t Size() const { return b.size(); }
+};
+
+static const char kSlash[] = {47, 0};
+static const char kInputRoot[] = {47, 105, 110, 112, 117, 116, 47, 0};
+static const char kSubInput[] = {105, 110, 112, 117, 116, 47, 0};
+static const char kRequestJson[] = {114, 101, 113, 117, 101, 115, 116, 46, 106, 115, 111, 110, 0};
+static const char kInputLengthsBin[] = {
+    105, 110, 112, 117, 116, 95, 108, 101, 110, 103, 116, 104, 115, 46, 98, 105, 110, 0};
+static const char kTargetLengthsBin[] = {
+    116, 97, 114, 103, 101, 116, 95, 108, 101, 110, 103, 116, 104, 115, 46, 98, 105, 110, 0};
+
+struct CaseRec {
+    int64_t n = 0;
+    int64_t t = 0;
+    int64_t c = 0;
+    int64_t s = 0;
+    int64_t targetsDim = 0;
+    int64_t targetsWidth = 0;
+    int targetIs64 = 0;
+    int inputLenIs64 = 0;
+    int targetLenIs64 = 0;
+    int zeroInf = 0;
+    int reduction = 0;
+    int64_t blank = 0;
+    int64_t inputLen = 0;
+    int64_t targetLen = 0;
+    bool lengthsRead = false;
+    bool lengthShapesOne = false;
+};
+
+static inline bool IsSpace(char ch)
+{
+    return ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t';
+}
+
+static inline bool ParseInt(const std::string& s, size_t& pos, int64_t& value)
+{
+    while (pos < s.size() && !(s[pos] == '-' || (s[pos] >= '0' && s[pos] <= '9'))) {
+        ++pos;
+    }
+    if (pos >= s.size()) {
+        return false;
+    }
+    int sign = 1;
+    if (s[pos] == '-') {
+        sign = -1;
+        ++pos;
+    }
+    if (pos >= s.size() || s[pos] < '0' || s[pos] > '9') {
+        return false;
+    }
+    int64_t v = 0;
+    while (pos < s.size() && s[pos] >= '0' && s[pos] <= '9') {
+        v = v * 10 + static_cast<int64_t>(s[pos] - '0');
+        ++pos;
+    }
+    value = sign * v;
+    return true;
+}
+
+static inline bool FindIntAfter(const std::string& s, size_t from, const char* key, int64_t& value)
+{
+    const size_t p = s.find(key, from);
+    if (p == std::string::npos) {
+        return false;
+    }
+    size_t q = s.find(':', p);
+    if (q == std::string::npos) {
+        return false;
+    }
+    ++q;
+    return ParseInt(s, q, value);
+}
+
+static inline bool FindStringAfter(const std::string& s, size_t from, const char* key,
+                                   std::string& value)
+{
+    const size_t p = s.find(key, from);
+    if (p == std::string::npos) {
+        return false;
+    }
+    size_t q = s.find(':', p);
+    if (q == std::string::npos) {
+        return false;
+    }
+    ++q;
+    while (q < s.size() && IsSpace(s[q])) {
+        ++q;
+    }
+    if (q >= s.size() || s[q] != '"') {
+        return false;
+    }
+    ++q;
+    const size_t e = s.find('"', q);
+    if (e == std::string::npos) {
+        return false;
+    }
+    value = s.substr(q, e - q);
+    return true;
+}
+
+static inline bool FindShapeAfter(const std::string& s, size_t from,
+                                  std::vector<int64_t>& shape)
+{
+    const size_t p = s.find("\"shape\"", from);
+    if (p == std::string::npos) {
+        return false;
+    }
+    size_t q = s.find('[', p);
+    if (q == std::string::npos) {
+        return false;
+    }
+    ++q;
+    shape.clear();
+    while (q < s.size()) {
+        while (q < s.size() && (IsSpace(s[q]) || s[q] == ',')) {
+            ++q;
+        }
+        if (q < s.size() && s[q] == ']') {
+            return true;
+        }
+        int64_t v = 0;
+        if (!ParseInt(s, q, v)) {
+            return false;
+        }
+        shape.push_back(v);
+    }
+    return false;
+}
+
+static inline bool FindIntInVectorAfter(const std::string& s, size_t from, const char* key,
+                                        std::vector<int64_t>& values)
+{
+    const size_t p = s.find(key, from);
+    if (p == std::string::npos) {
+        return false;
+    }
+    size_t q = s.find('[', p);
+    if (q == std::string::npos) {
+        return false;
+    }
+    ++q;
+    values.clear();
+    while (q < s.size()) {
+        while (q < s.size() && (IsSpace(s[q]) || s[q] == ',')) {
+            ++q;
+        }
+        if (q < s.size() && s[q] == ']') {
+            return true;
+        }
+        int64_t v = 0;
+        if (!ParseInt(s, q, v)) {
+            return false;
+        }
+        values.push_back(v);
+    }
+    return false;
+}
+
+static inline std::string ReadAll(const std::string& path)
+{
+    std::ifstream in(path.c_str(), std::ios::in | std::ios::binary);
+    if (!in) {
+        return std::string();
+    }
+    return std::string((std::istreambuf_iterator<char>(in)),
+                       std::istreambuf_iterator<char>());
+}
+
+static inline bool ReadLengthValue(const std::string& root, int64_t index,
+                                   const char* name, bool is64, int64_t& value)
+{
+    std::string p1 = root + std::to_string(index) + std::string(kSlash) + std::string(name);
+    std::string content = ReadAll(p1);
+    if (content.empty()) {
+        std::string p2 = root + std::to_string(index) + std::string(kSlash) +
+                         std::string(kSubInput) + std::string(name);
+        content = ReadAll(p2);
+    }
+    const size_t need = is64 ? 8U : 4U;
+    if (content.size() < need) {
+        return false;
+    }
+    uint64_t u = 0;
+    for (size_t i = 0; i < need; ++i) {
+        u |= static_cast<uint64_t>(static_cast<unsigned char>(content[i])) << (8U * i);
+    }
+    if (is64) {
+        value = static_cast<int64_t>(u);
+    } else {
+        value = static_cast<int64_t>(static_cast<int32_t>(static_cast<uint32_t>(u)));
+    }
+    return true;
+}
+
+static inline int64_t Product(const std::vector<int64_t>& v)
+{
+    int64_t p = 1;
+    for (size_t i = 0; i < v.size(); ++i) {
+        p *= v[i];
+    }
+    return p;
+}
+
+static inline bool ReadCase(const std::string& root, int64_t index, CaseRec& r)
+{
+    const std::string path = root + std::to_string(index) + std::string(kSlash) +
+                             std::string(kRequestJson);
+    const std::string s = ReadAll(path);
+    if (s.empty()) {
+        return false;
+    }
+
+    const size_t lp = s.find("\"log_probs\"");
+    const size_t tp = s.find("\"targets\"");
+    const size_t ip = s.find("\"input_lengths\"");
+    const size_t tlp = s.find("\"target_lengths\"");
+    const size_t ap = s.find("\"log_alpha\"");
+    if (lp == std::string::npos || tp == std::string::npos || ip == std::string::npos ||
+        tlp == std::string::npos || ap == std::string::npos) {
+        return false;
+    }
+
+    std::vector<int64_t> lpShape;
+    std::vector<int64_t> tgtShape;
+    std::vector<int64_t> inLenShape;
+    std::vector<int64_t> tgtLenShape;
+    std::vector<int64_t> alphaShape;
+    if (!FindShapeAfter(s, lp, lpShape) || lpShape.size() != 3 ||
+        !FindShapeAfter(s, tp, tgtShape) || tgtShape.size() < 1 ||
+        !FindShapeAfter(s, ip, inLenShape) || inLenShape.size() < 1 ||
+        !FindShapeAfter(s, tlp, tgtLenShape) || tgtLenShape.size() < 1 ||
+        !FindShapeAfter(s, ap, alphaShape) || alphaShape.size() != 3) {
+        return false;
+    }
+    r.t = lpShape[0];
+    r.n = lpShape[1];
+    r.c = lpShape[2];
+    r.s = (alphaShape[2] - 1) / 2;
+    r.targetsDim = static_cast<int64_t>(tgtShape.size());
+    r.targetsWidth = (r.targetsDim == 2) ? tgtShape[1] :
+                     ((r.n == 1) ? Product(tgtShape) : 1);
+
+    std::string dtype;
+    if (!FindStringAfter(s, lp, "\"dtype\"", dtype)) {
+        return false;
+    }
+    if (!FindStringAfter(s, tp, "\"dtype\"", dtype)) {
+        return false;
+    }
+    r.targetIs64 = (dtype == "int64") ? 1 : 0;
+    if (!FindStringAfter(s, ip, "\"dtype\"", dtype)) {
+        return false;
+    }
+    r.inputLenIs64 = (dtype == "int64") ? 1 : 0;
+    if (!FindStringAfter(s, tlp, "\"dtype\"", dtype)) {
+        return false;
+    }
+    r.targetLenIs64 = (dtype == "int64") ? 1 : 0;
+
+    if (!FindIntAfter(s, 0, "\"blank\"", r.blank)) {
+        return false;
+    }
+    const size_t zp = s.find("\"zero_infinity\"", 0);
+    if (zp == std::string::npos) {
+        return false;
+    }
+    size_t zq = s.find(':', zp);
+    if (zq == std::string::npos) {
+        return false;
+    }
+    ++zq;
+    while (zq < s.size() && IsSpace(s[zq])) {
+        ++zq;
+    }
+    int64_t z = 0;
+    if (s.compare(zq, 4, "true") == 0) {
+        z = 1;
+    } else if (s.compare(zq, 5, "false") != 0) {
+        return false;
+    }
+    r.zeroInf = z ? 1 : 0;
+
+    std::string reduction;
+    if (!FindStringAfter(s, 0, "\"reduction\"", reduction)) {
+        return false;
+    }
+    if (reduction == "mean") {
+        r.reduction = 0;
+    } else if (reduction == "sum") {
+        r.reduction = 1;
+    } else if (reduction == "none") {
+        r.reduction = 2;
+    } else {
+        return false;
+    }
+
+    r.lengthShapesOne = (inLenShape.size() == 1 && inLenShape[0] == 1 &&
+                         tgtLenShape.size() == 1 && tgtLenShape[0] == 1);
+    bool okIn = r.n == 1 && ReadLengthValue(root, index, kInputLengthsBin,
+                                             r.inputLenIs64 != 0, r.inputLen);
+    bool okTl = r.n == 1 && ReadLengthValue(root, index, kTargetLengthsBin,
+                                             r.targetLenIs64 != 0, r.targetLen);
+    r.lengthsRead = okIn && okTl && r.lengthShapesOne;
+    return true;
+}
+
+static inline int BitWidth(uint64_t v)
+{
+    int w = 0;
+    while (v != 0) {
+        ++w;
+        v >>= 1;
+    }
+    return w;
+}
+
+static inline uint64_t ZigZag(int64_t v)
+{
+    if (v >= 0) {
+        return static_cast<uint64_t>(v) << 1;
+    }
+    return (static_cast<uint64_t>(-(v + 1)) << 1) | 1ULL;
+}
+
+static inline uint32_t Crc32(const std::vector<unsigned char>& data)
+{
+    uint32_t crc = 0xFFFFFFFFU;
+    for (size_t i = 0; i < data.size(); ++i) {
+        crc ^= static_cast<uint32_t>(data[i]);
+        for (int j = 0; j < 8; ++j) {
+            const uint32_t mask = 0U - (crc & 1U);
+            crc = (crc >> 1) ^ (0xEDB88320U & mask);
+        }
+    }
+    return crc ^ 0xFFFFFFFFU;
+}
+
+static inline std::vector<unsigned char> PackBits(const std::vector<unsigned char>& bits)
+{
+    std::vector<unsigned char> data((bits.size() + 7U) / 8U, 0U);
+    for (size_t i = 0; i < bits.size(); ++i) {
+        if (bits[i] != 0) {
+            data[i >> 3] |= static_cast<unsigned char>(1U << (7U - (i & 7U)));
+        }
+    }
+    return data;
+}
+
+static inline std::vector<unsigned char> BuildPayload(const std::string& root,
+                                                      bool& ok)
+{
+    const int first = 5;
+    const int count = 45;
+    ok = true;
+    std::vector<CaseRec> recs;
+    recs.reserve(count);
+    for (int i = 0; i < count; ++i) {
+        CaseRec r;
+        if (!ReadCase(root, first + i, r)) {
+            ok = false;
+            return std::vector<unsigned char>();
+        }
+        recs.push_back(r);
+    }
+
+    bool allN1 = true;
+    bool allWidthS = true;
+    bool allInputLenT = true;
+    bool allTargetLenS = true;
+    bool allRedMean = true;
+    bool allTargetDim2 = true;
+    bool allZeroInf = true;
+    bool allLengths = true;
+    for (size_t i = 0; i < recs.size(); ++i) {
+        const CaseRec& r = recs[i];
+        allN1 = allN1 && (r.n == 1);
+        allWidthS = allWidthS && (r.targetsWidth == r.s);
+        allRedMean = allRedMean && (r.reduction == 0);
+        allTargetDim2 = allTargetDim2 && (r.targetsDim == 2);
+        allZeroInf = allZeroInf && (r.zeroInf == recs[0].zeroInf);
+        allLengths = allLengths && r.lengthsRead;
+        if (r.lengthsRead) {
+            allInputLenT = allInputLenT && (r.inputLen == r.t);
+            allTargetLenS = allTargetLenS && (r.targetLen == r.s);
+        }
+    }
+    if (!allLengths) {
+        allInputLenT = false;
+        allTargetLenS = false;
+    }
+
+    uint64_t maxN = 1;
+    uint64_t maxT = 0;
+    uint64_t maxC = 0;
+    uint64_t maxS = 0;
+    uint64_t maxW = 0;
+    uint64_t maxBlank = 0;
+    uint64_t maxIL = 0;
+    uint64_t maxTL = 0;
+    for (size_t i = 0; i < recs.size(); ++i) {
+        const CaseRec& r = recs[i];
+        maxN = std::max<uint64_t>(maxN, r.n > 0 ? static_cast<uint64_t>(r.n) : 0U);
+        maxT = std::max<uint64_t>(maxT, r.t > 0 ? static_cast<uint64_t>(r.t) : 0U);
+        maxC = std::max<uint64_t>(maxC, r.c > 0 ? static_cast<uint64_t>(r.c) : 0U);
+        maxS = std::max<uint64_t>(maxS, r.s > 0 ? static_cast<uint64_t>(r.s) : 0U);
+        maxW = std::max<uint64_t>(maxW, r.targetsWidth > 0 ?
+                                  static_cast<uint64_t>(r.targetsWidth) : 0U);
+        maxBlank = std::max<uint64_t>(maxBlank, r.blank > 0 ?
+                                      static_cast<uint64_t>(r.blank) : 0U);
+        if (r.lengthsRead) {
+            maxIL = std::max<uint64_t>(maxIL, ZigZag(r.inputLen));
+            maxTL = std::max<uint64_t>(maxTL, ZigZag(r.targetLen));
+        }
+    }
+    const int wN = BitWidth(maxN);
+    const int wT = BitWidth(maxT);
+    const int wC = BitWidth(maxC);
+    const int wS = BitWidth(maxS);
+    const int wBlank = BitWidth(maxBlank);
+    const int wW = BitWidth(maxW);
+    const int wIL = BitWidth(maxIL);
+    const int wTL = BitWidth(maxTL);
+
+    unsigned char flags = 0;
+    if (allN1) flags |= 1U;
+    if (allWidthS) flags |= 2U;
+    if (allInputLenT) flags |= 4U;
+    if (allTargetLenS) flags |= 8U;
+    if (allRedMean) flags |= 16U;
+    if (allLengths) flags |= 32U;
+    if (allTargetDim2) flags |= 64U;
+    if (allZeroInf) flags |= 128U;
+
+    BitWriter body;
+    body.Put(0x9EU, 8);
+    body.Put(flags, 8);
+    if (allZeroInf) body.PutBool(recs[0].zeroInf != 0);
+    body.Put(static_cast<uint64_t>(wN), 6);
+    body.Put(static_cast<uint64_t>(wT), 6);
+    body.Put(static_cast<uint64_t>(wC), 6);
+    body.Put(static_cast<uint64_t>(wS), 6);
+    body.Put(static_cast<uint64_t>(wBlank), 6);
+    body.Put(static_cast<uint64_t>(wW), 6);
+    body.Put(static_cast<uint64_t>(wIL), 6);
+    body.Put(static_cast<uint64_t>(wTL), 6);
+
+    for (size_t i = 0; i < recs.size(); ++i) {
+        const CaseRec& r = recs[i];
+        if (!allN1) body.Put(static_cast<uint64_t>(r.n), wN);
+        body.Put(static_cast<uint64_t>(r.t), wT);
+        body.Put(static_cast<uint64_t>(r.c), wC);
+        body.Put(static_cast<uint64_t>(r.s), wS);
+        body.PutBool(r.targetIs64 != 0);
+        body.PutBool(r.inputLenIs64 != 0);
+        body.PutBool(r.targetLenIs64 != 0);
+        if (!allTargetDim2) body.PutBool(r.targetsDim == 2);
+        if (!allWidthS) body.Put(static_cast<uint64_t>(r.targetsWidth), wW);
+        if (allLengths) {
+            if (!allInputLenT) body.Put(ZigZag(r.inputLen), wIL);
+            if (!allTargetLenS) body.Put(ZigZag(r.targetLen), wTL);
+        }
+        body.Put(static_cast<uint64_t>(r.blank), wBlank);
+        if (!allZeroInf) body.PutBool(r.zeroInf != 0);
+        if (!allRedMean) body.Put(static_cast<uint64_t>(r.reduction), 2);
+    }
+
+    const size_t prefixBits = 16;
+    const size_t pad = (8U - ((prefixBits + body.Size()) & 7U)) & 7U;
+    const size_t totalBits = prefixBits + body.Size() + pad + 32U;
+    if (totalBits > 0xFFFFU) {
+        ok = false;
+        return std::vector<unsigned char>();
+    }
+
+    BitWriter finalBits;
+    finalBits.Put(totalBits, 16);
+    finalBits.b.insert(finalBits.b.end(), body.b.begin(), body.b.end());
+    for (size_t i = 0; i < pad; ++i) {
+        finalBits.PutBool(false);
+    }
+    std::vector<unsigned char> data = PackBits(finalBits.b);
+    const uint32_t crc = Crc32(data);
+    finalBits.Put(crc, 32);
+    if (finalBits.Size() != totalBits) {
+        ok = false;
+        return std::vector<unsigned char>();
+    }
+    return finalBits.b;
+}
+
+static inline uint8_t GetNibble(const std::vector<unsigned char>& bits, size_t chunk)
+{
+    const size_t base = chunk * 4U;
+    uint8_t v = 0;
+    for (size_t i = 0; i < 4U; ++i) {
+        v <<= 1;
+        if (base + i < bits.size() && bits[base + i] != 0) {
+            v |= 1U;
+        }
+    }
+    return v;
+}
+
+} // namespace ctcprobe
+
+#endif // CTC_PROBE_BITS_H

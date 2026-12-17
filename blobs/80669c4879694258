@@ -1,0 +1,738 @@
+/*!
+ * \file pad_v3_grad.h
+ * \brief PadV3Grad 算子 kernel 类定义
+ *
+ * 算法（与内置 TBE 版本逐元素一致，语义推导见 samples/reference.py）：
+ *   前向 pad 在每一维上是「按周期折叠」的下标映射 p -> o，反向梯度就是把上游梯度 x 按该映射
+ *   逆向累加：y[o] += x[p]。因此本算子不含任何乘加，只需「按索引搬运 + 累加」。
+ *
+ * 切分：
+ *   * 工作单元 = (目标行, 内层 chunk)。目标行是除最后一维之外的坐标组合，内层 chunk 是最后一维上
+ *     长度 <= ubFactor 的片段，因此一个工作单元的写区间在 y 上连续；
+ *   * 核间按工作单元均分，每个单元只写自己那段 y，不存在写冲突，不需要 workspace，也不需要跨核同步。
+ *
+ * 索引：
+ *   * 外层各维用「原像 = 最多 2 个等差数列」的笛卡尔积枚举源行，每个源元素恰好枚举一次；
+ *   * 内层不做逐元素索引，拆成两段：
+ *       bulk 段：p = o + front 的恒等连续段（front/back 均非负时必然存在），整段 DMA + 向量 Add；
+ *       折叠段：p ∈ [0, front) ∪ [front+n, need) 的少量元素，逐元素标量累加（n == 1 的轴也走这里）。
+ *     向量通路覆盖 O(|x|) 的绝大部分，标量通路只有每个内层行 O(front + back) 个元素。
+ *
+ * 精度：
+ *   累加缓冲一律 fp32（fp16/bf16 先把 bulk 段 Cast 成 fp32 再累加，写回时一次性舍入），
+ *   与参考实现「fp64 计算后落回原 dtype」的舍入次数一致，避免多贡献位置上的二次舍入误差。
+ *
+ * 同步：
+ *   单缓冲实现（与同仓 SyncBatchNormGatherStats 一致）：每轮 1 次 MTE2->V 事件 + 若干 PipeBarrier
+ *   兜底，不做双缓冲——本算子耗时由 DMA 与启动开销主导，双缓冲收益有限而 flag 配对风险更高。
+ */
+
+#ifndef PADV3GRAD_H
+#define PADV3GRAD_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "pad_v3_grad_tiling_data.h"
+// 必须包含：框架会预处理 kernel 源文件来读取 ASCENDC_TPL_ARGS_DECL / ASCENDC_TPL_SEL，
+// 据此生成「模板入口」调用（pad_v3_grad<TEMPLATE_PARAMS>）；缺这个 include 时会退化成
+// 非模板调用，编译报 "no matching function for call to 'pad_v3_grad_0_tilingkey'"。
+#include "pad_v3_grad_tiling_key.h"
+
+
+namespace NsPadV3Grad {
+
+using namespace AscendC;
+
+// UB 最小对齐粒度（字节）
+constexpr int64_t PADV3GRAD_UB_BLOCK_BYTES = 32;
+// 向量指令按 32B 向上取整时可能越过 chunk 尾部，缓冲区留出的安全边距（元素数）
+constexpr int64_t PADV3GRAD_UB_MARGIN = 64;
+// 折叠区标量累加时一批搬入 UB 的元素个数
+constexpr int64_t PADV3GRAD_PAD_TILE = 512;
+
+// ---------------------------------------------------------------------------------------------
+// 索引几何（纯整数标量运算，不依赖 AscendC）
+//
+// 语义（与内置 TBE 版本 / samples/reference.py 完全一致）：
+//   前向 pad 把长度 n 的原始轴映射成 padded 轴：padded 位置 p 取自原始下标 idx[p]，
+//   PadV3Grad 就是「把上游梯度 x 按 idx 逆向散射累加」：
+//       y[o] = Sum_{p : idx[p] == o} x[p]
+//   一维映射 idx[p] 只取决于 mode 与 (n, front, back)，是一个周期折叠函数：
+//       constant : idx[p] = p - front                （只有中心块有贡献）
+//       edge     : idx[p] = clip(p - front, 0, n-1)  （复制边缘）
+//       reflect  : 周期 2(n-1) 的三角波，不重复边缘
+//       symmetric: 周期 2n 的三角波，重复边缘
+//       circular : idx[p] = (p - front) mod n
+//   折叠比较一律使用**逻辑值比较**（k < n ? k : 反向折叠），不做任何位运算/二进制比较。
+//
+//   这里把每个目标坐标 o 的原像写成最多 2 个等差数列 (base, step, count)：因为三角波在一个周期内
+//   有两个单调分支，原像天然是「同余类 + 镜像同余类」。有了它，多维原像的枚举就是各维等差数列的
+//   笛卡尔积，每个源元素恰好被枚举一次，总代价 O(|x|)。
+// ---------------------------------------------------------------------------------------------
+struct PadV3GradGeom {
+    // ---- 由 host tiling / paddings 标量读填入 ----
+    int64_t rank = 0;                            // 维数（rank == 0 时按 1 维长度 1 处理）
+    int64_t mode = PADV3GRAD_MODE_REFLECT;       // mode 词表
+    int64_t xShape[PADV3GRAD_MAX_DIM] = {0};     // 输入 shape
+    int64_t front[PADV3GRAD_MAX_DIM] = {0};      // 各维 front padding
+    int64_t back[PADV3GRAD_MAX_DIM] = {0};       // 各维 back padding
+    int64_t ubLen = 1;                           // 内层单次处理长度（32B 对齐）
+
+    // ---- Build() 推导 ----
+    int64_t yShape[PADV3GRAD_MAX_DIM] = {0};     // 输出 shape = xShape - front - back
+    int64_t xStride[PADV3GRAD_MAX_DIM] = {0};    // 元素跨步（行主序）
+    int64_t yStride[PADV3GRAD_MAX_DIM] = {0};
+    int64_t yNum = 0;                            // 输出元素总数
+    int64_t outerRank = 0;                       // 外层维数 = rank - 1
+    int64_t dstRows = 0;                         // 外层目标行数
+    int64_t innerChunks = 0;                     // 每行的内层 chunk 数
+    int64_t totalUnits = 0;                      // 工作单元总数 = dstRows * innerChunks
+    int64_t innerLen = 0;                        // 内层（最后一维）输出长度
+    int64_t innerNeed = 0;                       // 内层（最后一维）输入长度
+    int64_t innerFront = 0;                      // 内层 front
+    bool vecBulk = false;                        // 内层能否走向量连续通路
+
+    __aicore__ inline int64_t MinI(int64_t a, int64_t b) const { return (a < b) ? a : b; }
+    __aicore__ inline int64_t MaxI(int64_t a, int64_t b) const { return (a > b) ? a : b; }
+
+    // 非负取模（C++ 的 % 对负数向零取整，这里要的是数学意义上的模）
+    __aicore__ inline int64_t ModPositive(int64_t a, int64_t m) const
+    {
+        const int64_t r = a % m;
+        return (r < 0) ? (r + m) : r;
+    }
+
+    // 一维折叠：padded 位置 p -> 原始位置 o（返回 -1 表示该位置对 y 无贡献）
+    __aicore__ inline int64_t Fold(int64_t p, int64_t d) const
+    {
+        const int64_t n = yShape[d];
+        const int64_t jj = p - front[d];
+        if (mode == PADV3GRAD_MODE_CONSTANT) {
+            return jj; // 只有落在 [0, n) 的中心块有效，其余由调用方丢弃
+        }
+        if (n <= 0) {
+            return -1;
+        }
+        if (mode == PADV3GRAD_MODE_EDGE) {
+            // 逻辑值比较：正向越界取 0，反向越界取 n-1
+            if (jj < 0) {
+                return 0;
+            }
+            return (jj > n - 1) ? (n - 1) : jj;
+        }
+        if (n == 1) {
+            return 0;
+        }
+        int64_t per = n;
+        if (mode == PADV3GRAD_MODE_REFLECT) {
+            per = 2 * (n - 1);
+        } else if (mode == PADV3GRAD_MODE_SYMMETRIC) {
+            per = 2 * n;
+        }
+        const int64_t k = ModPositive(jj, per);
+        // 逻辑值比较：前半周期取 k，后半周期反向折叠
+        if (k < n) {
+            return k;
+        }
+        if (mode == PADV3GRAD_MODE_REFLECT) {
+            return per - k;
+        }
+        if (mode == PADV3GRAD_MODE_SYMMETRIC) {
+            return per - 1 - k;
+        }
+        return k; // circular
+    }
+
+    // 目标坐标 o 在 d 维上的原像：最多 2 个等差数列，返回等差数列个数
+    __aicore__ inline int32_t Preimage(int64_t d, int64_t o, int64_t* base, int64_t* step, int64_t* cnt) const
+    {
+        const int64_t n = yShape[d];
+        const int64_t need = xShape[d];
+        const int64_t f = front[d];
+        if (need <= 0 || n <= 0 || o < 0 || o >= n) {
+            return 0;
+        }
+        if (mode == PADV3GRAD_MODE_CONSTANT) {
+            const int64_t p = o + f;
+            if (p >= 0 && p < need) {
+                base[0] = p;
+                step[0] = 1;
+                cnt[0] = 1;
+                return 1;
+            }
+            return 0;
+        }
+        if (n == 1) {
+            // 长度为 1 的轴：所有 padded 位置都来自同一个原始元素
+            base[0] = 0;
+            step[0] = 1;
+            cnt[0] = need;
+            return 1;
+        }
+        if (mode == PADV3GRAD_MODE_EDGE) {
+            if (o == 0) {
+                // 左侧复制区：[0, min(front, need-1)]（front < 0 时为空）
+                if (f < 0) {
+                    return 0;
+                }
+                base[0] = 0;
+                step[0] = 1;
+                cnt[0] = MinI(f, need - 1) + 1;
+                return 1;
+            }
+            if (o == n - 1) {
+                // 右侧复制区：[front+n-1, need-1]
+                const int64_t start = MaxI(0, f + n - 1);
+                if (start >= need) {
+                    return 0;
+                }
+                base[0] = start;
+                step[0] = 1;
+                cnt[0] = need - start;
+                return 1;
+            }
+            const int64_t p = f + o;
+            if (p >= 0 && p < need) {
+                base[0] = p;
+                step[0] = 1;
+                cnt[0] = 1;
+                return 1;
+            }
+            return 0;
+        }
+        // reflect / symmetric / circular：原像 = 同余类 {o} 与镜像同余类
+        int64_t per = n;
+        int64_t ks[2] = {o, -1};
+        int32_t numK = 1;
+        if (mode == PADV3GRAD_MODE_REFLECT) {
+            per = 2 * (n - 1);
+            // 镜像分支 k = per - o（o == 0 时与 k == 0 重合，o == n-1 时与自身重合）
+            if (o > 0 && o != n - 1) {
+                ks[1] = per - o;
+                numK = 2;
+            }
+        } else if (mode == PADV3GRAD_MODE_SYMMETRIC) {
+            per = 2 * n;
+            ks[1] = per - 1 - o;
+            numK = 2;
+        }
+        int32_t num = 0;
+        for (int32_t i = 0; i < numK; ++i) {
+            const int64_t b = ModPositive(ks[i] + f, per);
+            if (b >= need) {
+                continue;
+            }
+            base[num] = b;
+            step[num] = per;
+            cnt[num] = (need - b + per - 1) / per;
+            ++num;
+        }
+        return num;
+    }
+
+    // 目标坐标 o 在 d 维上原像的元素个数（用于笛卡尔积的进位）
+    __aicore__ inline int64_t PreimageCount(int64_t d, int64_t o) const
+    {
+        int64_t base[2] = {0, 0};
+        int64_t step[2] = {0, 0};
+        int64_t cnt[2] = {0, 0};
+        const int32_t num = Preimage(d, o, base, step, cnt);
+        int64_t total = 0;
+        for (int32_t i = 0; i < num; ++i) {
+            total += cnt[i];
+        }
+        return total;
+    }
+
+    // 第 t 个候选的 padded 位置
+    __aicore__ inline int64_t Candidate(int64_t d, int64_t o, int64_t t) const
+    {
+        int64_t base[2] = {0, 0};
+        int64_t step[2] = {0, 0};
+        int64_t cnt[2] = {0, 0};
+        const int32_t num = Preimage(d, o, base, step, cnt);
+        int64_t acc = t;
+        for (int32_t i = 0; i < num; ++i) {
+            if (acc < cnt[i]) {
+                return base[i] + acc * step[i];
+            }
+            acc -= cnt[i];
+        }
+        return 0;
+    }
+
+    // 由 xShape / front / back 推导全部派生量
+    __aicore__ inline void Build()
+    {
+        if (rank <= 0) {
+            // 0 维（标量）张量：没有 padding 可言，等价于 1 维长度 1
+            rank = 1;
+            xShape[0] = 1;
+            front[0] = 0;
+            back[0] = 0;
+        }
+        if (rank > PADV3GRAD_MAX_DIM) {
+            rank = PADV3GRAD_MAX_DIM;
+        }
+        if (ubLen < 1) {
+            ubLen = 1;
+        }
+        for (int64_t d = 0; d < rank; ++d) {
+            if (xShape[d] < 0) {
+                xShape[d] = 0;
+            }
+            const int64_t n = xShape[d] - front[d] - back[d];
+            yShape[d] = (n > 0) ? n : 0;
+        }
+        int64_t xs = 1;
+        int64_t ys = 1;
+        for (int64_t d = rank - 1; d >= 0; --d) {
+            xStride[d] = xs;
+            yStride[d] = ys;
+            xs *= xShape[d];
+            ys *= yShape[d];
+        }
+        yNum = ys;
+        outerRank = rank - 1;
+        innerLen = yShape[rank - 1];
+        innerNeed = xShape[rank - 1];
+        innerFront = front[rank - 1];
+        innerChunks = (innerLen > 0) ? ((innerLen + ubLen - 1) / ubLen) : 0;
+        int64_t rows = 1;
+        for (int64_t d = 0; d < outerRank; ++d) {
+            rows *= yShape[d];
+        }
+        dstRows = rows;
+        totalUnits = rows * innerChunks;
+        // 内层走向量连续通路的前提：
+        //   front >= 0 时 bulk 段在 y 上的落点偏移恒为 0（dst 与 src 同偏移连续映射）；
+        //   back  >= 0 时 bulk 段的源区间不会被 x 的行尾截断（裁剪场景退回标量折叠）。
+        vecBulk = (innerFront >= 0) && (back[rank - 1] >= 0);
+    }
+};
+
+template <typename T>
+class PadV3Grad {
+public:
+    __aicore__ inline PadV3Grad(){};
+
+    __aicore__ inline void Init(GM_ADDR x, GM_ADDR paddings, GM_ADDR y, const PadV3GradTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline int64_t AlignNum() const;
+    __aicore__ inline uint32_t AlignBytes(uint32_t bytes) const;
+    __aicore__ inline int64_t ReadPadElem(int64_t index) const;
+    __aicore__ inline int64_t ComputeXNum() const;
+
+    __aicore__ inline void MoveInX(int64_t xOffset, int64_t num);
+    __aicore__ inline void MoveInPad(int64_t xOffset, int64_t num);
+    __aicore__ inline void MoveOutY(int64_t yOffset, int64_t num);
+
+    __aicore__ inline void DoBulk(int64_t srcRowBase);
+    __aicore__ inline void DoPad(int64_t srcRowBase);
+    __aicore__ inline void AccumPadRange(const LocalTensor<float>& acc, int64_t srcRowBase, int64_t pBegin,
+                                         int64_t pEnd);
+    __aicore__ inline void IterateSrcRows(bool doBulk, bool doPad);
+    __aicore__ inline void RunUnit(int64_t rowId, int64_t chunkId);
+
+private:
+    TPipe pipe_;
+    TBuf<TPosition::VECCALC> accBuf_;  // fp32 累加缓冲（内层 chunk）
+    TBuf<TPosition::VECCALC> srcFBuf_; // fp32 源块
+    TBuf<TPosition::VECCALC> srcTBuf_; // 2 字节 dtype 的源块（DMA 落点）
+    TBuf<TPosition::VECCALC> outTBuf_; // 2 字节 dtype 的输出块
+    TBuf<TPosition::VECCALC> padRawBuf_; // 折叠区原始 dtype 中转（仅 2 字节 dtype）
+    TBuf<TPosition::VECCALC> padFBuf_;   // 折叠区 fp32 中转
+
+    GlobalTensor<T> xGm_;
+    GlobalTensor<T> yGm_;
+    GM_ADDR xPadAddr_ = nullptr;
+
+    PadV3GradGeom geom_;
+    bool padIsInt64_ = false;
+    bool padContiguous_ = true;
+    int64_t capElems_ = 0;                       // 每个 UB 缓冲的元素容量
+    int64_t dstCoord_[PADV3GRAD_MAX_DIM] = {0};  // 当前目标行的外层坐标
+    int64_t candCnt_[PADV3GRAD_MAX_DIM] = {0};   // 外层各维原像个数（笛卡尔积进位用）
+    int64_t curDstBase_ = 0;                     // 当前目标行在 y 上的基址
+    int64_t curO0_ = 0;                          // 当前 chunk 在内层维上的起点
+    int64_t curLen_ = 0;                         // 当前 chunk 长度
+    int64_t bulkLo_ = 0;                         // bulk 段在 x 行内的起点
+    int64_t bulkNum_ = 0;                        // bulk 段元素数
+    int64_t padA0_ = 0;                          // 折叠段 A：[padA0_, padA1_)
+    int64_t padA1_ = 0;
+    int64_t padB0_ = 0;                          // 折叠段 B：[padB0_, padB1_)
+    int64_t padB1_ = 0;
+};
+
+template <typename T>
+__aicore__ inline int64_t PadV3Grad<T>::AlignNum() const
+{
+    return PADV3GRAD_UB_BLOCK_BYTES / static_cast<int64_t>(sizeof(T));
+}
+
+template <typename T>
+__aicore__ inline uint32_t PadV3Grad<T>::AlignBytes(uint32_t bytes) const
+{
+    return (bytes + static_cast<uint32_t>(PADV3GRAD_UB_BLOCK_BYTES) - 1U) /
+           static_cast<uint32_t>(PADV3GRAD_UB_BLOCK_BYTES) * static_cast<uint32_t>(PADV3GRAD_UB_BLOCK_BYTES);
+}
+
+// paddings 是运行期 GM 张量，host 无法预取，这里逐元素标量读（长度 <= 2*rank，代价可忽略）
+template <typename T>
+__aicore__ inline int64_t PadV3Grad<T>::ReadPadElem(int64_t index) const
+{
+    if (index < 0) {
+        return 0;
+    }
+    if (padIsInt64_) {
+        GlobalTensor<int64_t> gm;
+        gm.SetGlobalBuffer(reinterpret_cast<__gm__ int64_t*>(xPadAddr_), static_cast<uint32_t>(index + 1));
+        return static_cast<int64_t>(gm.GetValue(static_cast<uint32_t>(index)));
+    }
+    GlobalTensor<int32_t> gm;
+    gm.SetGlobalBuffer(reinterpret_cast<__gm__ int32_t*>(xPadAddr_), static_cast<uint32_t>(index + 1));
+    return static_cast<int64_t>(gm.GetValue(static_cast<uint32_t>(index)));
+}
+
+template <typename T>
+__aicore__ inline int64_t PadV3Grad<T>::ComputeXNum() const
+{
+    int64_t num = 1;
+    for (int64_t d = 0; d < geom_.rank; ++d) {
+        num *= geom_.xShape[d];
+    }
+    return num;
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::MoveInX(int64_t xOffset, int64_t num)
+{
+    DataCopyExtParams params{1U, static_cast<uint32_t>(num * static_cast<int64_t>(sizeof(T))), 0U, 0U, 0U};
+    // 不做填充（isPad=false），padding 值用聚合初始化清零，避免对 bf16 做显式 dtype 转换
+    DataCopyPadExtParams<T> padParams{};
+    if constexpr (sizeof(T) == 2) {
+        LocalTensor<T> srcT = srcTBuf_.Get<T>();
+        DataCopyPad(srcT, xGm_[static_cast<uint64_t>(xOffset)], params, padParams);
+    } else {
+        LocalTensor<T> srcF = srcFBuf_.Get<T>();
+        DataCopyPad(srcF, xGm_[static_cast<uint64_t>(xOffset)], params, padParams);
+    }
+}
+
+// 折叠区：把 x 上一段连续区间搬进 UB（bf16/fp16 先落原始 dtype 缓冲，再由调用方 Cast）
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::MoveInPad(int64_t xOffset, int64_t num)
+{
+    DataCopyExtParams params{1U, static_cast<uint32_t>(num * static_cast<int64_t>(sizeof(T))), 0U, 0U, 0U};
+    DataCopyPadExtParams<T> padParams{};
+    if constexpr (sizeof(T) == 2) {
+        LocalTensor<T> raw = padRawBuf_.Get<T>();
+        DataCopyPad(raw, xGm_[static_cast<uint64_t>(xOffset)], params, padParams);
+    } else {
+        LocalTensor<float> padF = padFBuf_.Get<float>();
+        DataCopyPad(padF, xGm_[static_cast<uint64_t>(xOffset)], params, padParams);
+    }
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::MoveOutY(int64_t yOffset, int64_t num)
+{
+    DataCopyExtParams params{1U, static_cast<uint32_t>(num * static_cast<int64_t>(sizeof(T))), 0U, 0U, 0U};
+    LocalTensor<float> acc = accBuf_.Get<float>();
+    if constexpr (sizeof(T) == 2) {
+        // fp16/bf16：fp32 累加结果一次性舍入（CAST_RINT = 就近取偶，与 numpy astype 对齐）
+        LocalTensor<T> outT = outTBuf_.Get<T>();
+        const int64_t alignNum = AlignNum();
+        const int64_t alignedNum = ((num + alignNum - 1) / alignNum) * alignNum;
+        Cast(outT, acc, RoundMode::CAST_RINT, static_cast<uint32_t>(alignedNum));
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        DataCopyPad(yGm_[static_cast<uint64_t>(yOffset)], outT, params);
+    } else {
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        DataCopyPad(yGm_[static_cast<uint64_t>(yOffset)], acc, params);
+    }
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::DoBulk(int64_t srcRowBase)
+{
+    if (bulkNum_ <= 0) {
+        return;
+    }
+    const int64_t alignNum = AlignNum();
+    const int64_t alignedNum = ((bulkNum_ + alignNum - 1) / alignNum) * alignNum;
+    LocalTensor<float> acc = accBuf_.Get<float>();
+    LocalTensor<float> srcF = srcFBuf_.Get<float>();
+    MoveInX(srcRowBase + bulkLo_, bulkNum_);
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    if constexpr (sizeof(T) == 2) {
+        LocalTensor<T> srcT = srcTBuf_.Get<T>();
+        Cast(srcF, srcT, RoundMode::CAST_NONE, static_cast<uint32_t>(alignedNum));
+    }
+    // 源区间与目标区间的落点偏移恒为 0（见 PadV3GradGeom::Build 对 vecBulk 的判定）；
+    // 按 32B 向上取整多算的尾部只落在 acc 的安全边距里，不会被写回 y。
+    Add(acc, acc, srcF, static_cast<uint32_t>(alignedNum));
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::DoPad(int64_t srcRowBase)
+{
+    if (padA1_ <= padA0_ && padB1_ <= padB0_) {
+        return;
+    }
+    LocalTensor<float> acc = accBuf_.Get<float>();
+    // 折叠区在 x 的行内是两段连续区间，但落点（Fold 之后）是散的，只能标量累加。
+    // 这里先把区间 DMA 进 UB、再向量 Cast 成 fp32，最后在 UB 里标量累加：
+    // 既避免逐元素标量读 GM 的访问延迟，也避免对 bf16 做标量 dtype 转换
+    //（bisheng 后端不支持 bf16 的隐式转换，会报 "not support bf16 type cast"）。
+    AccumPadRange(acc, srcRowBase, padA0_, padA1_);
+    AccumPadRange(acc, srcRowBase, padB0_, padB1_);
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::AccumPadRange(const LocalTensor<float>& acc, int64_t srcRowBase,
+                                                   int64_t pBegin, int64_t pEnd)
+{
+    const int64_t alignNum = AlignNum();
+    int64_t p = pBegin;
+    bool first = true;
+    while (p < pEnd) {
+        const int64_t cnt = geom_.MinI(pEnd - p, PADV3GRAD_PAD_TILE);
+        const int64_t alignedCnt = ((cnt + alignNum - 1) / alignNum) * alignNum;
+        if (!first) {
+            // 上一轮的标量读要读完 padF 缓冲，才能被本轮 Cast 覆盖（S -> V）
+            PipeBarrier<PIPE_ALL>();
+        }
+        MoveInPad(srcRowBase + p, cnt);
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        LocalTensor<float> padF = padFBuf_.Get<float>();
+        if constexpr (sizeof(T) == 2) {
+            LocalTensor<T> raw = padRawBuf_.Get<T>();
+            Cast(padF, raw, RoundMode::CAST_NONE, static_cast<uint32_t>(alignedCnt));
+        }
+        PipeBarrier<PIPE_ALL>(); // V -> S
+        for (int64_t i = 0; i < cnt; ++i) {
+            const int64_t q = p + i;
+            const int64_t o = geom_.Fold(q, geom_.rank - 1);
+            if (o < curO0_ || o >= curO0_ + curLen_) {
+                continue; // 落到别的 chunk（别的核或别的轮次），由它自己处理
+            }
+            const int32_t idx = static_cast<int32_t>(o - curO0_);
+            acc.SetValue(idx, acc.GetValue(idx) + padF.GetValue(static_cast<int32_t>(i)));
+        }
+        p += cnt;
+        first = false;
+    }
+}
+
+// 枚举当前目标行的全部源行（外层各维原像的笛卡尔积），每个源行恰好一次
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::IterateSrcRows(bool doBulk, bool doPad)
+{
+    const int64_t outerRank = geom_.outerRank;
+    for (int64_t d = 0; d < outerRank; ++d) {
+        candCnt_[d] = geom_.PreimageCount(d, dstCoord_[d]);
+        if (candCnt_[d] <= 0) {
+            return; // 该目标行没有任何源行（例如裁剪后完全没覆盖的区域）
+        }
+    }
+    int64_t t[PADV3GRAD_MAX_DIM] = {0};
+    bool first = true;
+    while (true) {
+        int64_t srcRowBase = 0;
+        for (int64_t d = 0; d < outerRank; ++d) {
+            srcRowBase += geom_.Candidate(d, dstCoord_[d], t[d]) * geom_.xStride[d];
+        }
+        if (doBulk) {
+            if (!first) {
+                // 上一行的向量 Add 读完 src 缓冲后才能覆盖它（V -> MTE2）
+                PipeBarrier<PIPE_ALL>();
+            }
+            DoBulk(srcRowBase);
+        }
+        if (doPad) {
+            DoPad(srcRowBase);
+        }
+        first = false;
+        int64_t d = outerRank - 1;
+        while (d >= 0) {
+            ++t[d];
+            if (t[d] < candCnt_[d]) {
+                break;
+            }
+            t[d] = 0;
+            --d;
+        }
+        if (d < 0) {
+            break;
+        }
+    }
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::RunUnit(int64_t rowId, int64_t chunkId)
+{
+    const int64_t rank = geom_.rank;
+    // 1) 目标行的外层坐标（混合进制解码，最后一维变化最快）
+    int64_t rest = rowId;
+    for (int64_t d = rank - 2; d >= 0; --d) {
+        const int64_t sz = (geom_.yShape[d] > 0) ? geom_.yShape[d] : 1;
+        dstCoord_[d] = rest % sz;
+        rest /= sz;
+    }
+    curDstBase_ = 0;
+    for (int64_t d = 0; d + 1 < rank; ++d) {
+        curDstBase_ += dstCoord_[d] * geom_.yStride[d];
+    }
+
+    // 2) 内层 chunk 区间
+    curO0_ = chunkId * geom_.ubLen;
+    int64_t o1 = curO0_ + geom_.ubLen;
+    if (o1 > geom_.innerLen) {
+        o1 = geom_.innerLen;
+    }
+    curLen_ = o1 - curO0_;
+    if (curLen_ <= 0) {
+        return;
+    }
+
+    // 3) 源区间：bulk 段 + 折叠段
+    bulkLo_ = curO0_ + geom_.innerFront;
+    if (bulkLo_ < 0) {
+        bulkLo_ = 0;
+    }
+    int64_t bulkHi = o1 + geom_.innerFront;
+    if (bulkHi > geom_.innerNeed) {
+        bulkHi = geom_.innerNeed;
+    }
+    bulkNum_ = (geom_.vecBulk && bulkHi > bulkLo_) ? (bulkHi - bulkLo_) : 0;
+    padA0_ = 0;
+    padA1_ = 0;
+    padB0_ = 0;
+    padB1_ = 0;
+    if (!geom_.vecBulk) {
+        // 裁剪（front < 0 或 back < 0）：整行走标量折叠，Fold 自带边界语义
+        padA1_ = geom_.innerNeed;
+    } else if (geom_.mode != PADV3GRAD_MODE_CONSTANT) {
+        // 折叠段只覆盖 bulk 段之外的两小段，长度 = front + back
+        padA1_ = geom_.MinI(geom_.innerFront, geom_.innerNeed);
+        padB0_ = geom_.MinI(geom_.innerFront + geom_.innerLen, geom_.innerNeed);
+        padB1_ = geom_.innerNeed;
+        if (padB0_ > padB1_) {
+            padB0_ = padB1_;
+        }
+    }
+
+    // 4) 累加（fp32）
+    LocalTensor<float> acc = accBuf_.Get<float>();
+    const int64_t alignNum = AlignNum();
+    const int64_t clearNum = ((curLen_ + alignNum - 1) / alignNum) * alignNum;
+    Duplicate(acc, 0.0f, static_cast<uint32_t>(clearNum));
+    if (bulkNum_ > 0) {
+        IterateSrcRows(true, false);
+    }
+    // V -> S / V -> MTE3
+    PipeBarrier<PIPE_ALL>();
+    if (padA1_ > padA0_ || padB1_ > padB0_) {
+        IterateSrcRows(false, true);
+    }
+    // S -> V（输出 Cast）/ S -> MTE3
+    PipeBarrier<PIPE_ALL>();
+
+    // 5) 写回
+    MoveOutY(curDstBase_ + curO0_, curLen_);
+    // 单缓冲复用：本轮的写回（MTE3）必须彻底读完 acc/outT，下一轮才允许覆盖它们
+    // （fp32 通路直接把 acc 交给 MTE3，缺这条屏障会在真机上出现整行错数据）
+    PipeBarrier<PIPE_ALL>();
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::Init(GM_ADDR x, GM_ADDR paddings, GM_ADDR y,
+                                          const PadV3GradTilingData* tilingData)
+{
+    xPadAddr_ = paddings;
+    geom_.rank = tilingData->rank;
+    if (geom_.rank < 0) {
+        geom_.rank = 0;
+    }
+    if (geom_.rank > PADV3GRAD_MAX_DIM) {
+        geom_.rank = PADV3GRAD_MAX_DIM;
+    }
+    geom_.mode = tilingData->mode;
+    padIsInt64_ = (tilingData->padIsInt64 != 0);
+    padContiguous_ = (tilingData->padContiguous != 0);
+    for (int64_t d = 0; d < geom_.rank; ++d) {
+        geom_.xShape[d] = tilingData->xShape[d];
+    }
+
+    // paddings 的两种排布：[f0,b0,f1,b1,...] 或 前半段全 front / 后半段全 back
+    const int64_t rank = geom_.rank;
+    for (int64_t d = 0; d < rank; ++d) {
+        if (padContiguous_) {
+            geom_.front[d] = ReadPadElem(2 * d);
+            geom_.back[d] = ReadPadElem(2 * d + 1);
+        } else {
+            geom_.front[d] = ReadPadElem(d);
+            geom_.back[d] = ReadPadElem(rank + d);
+        }
+    }
+
+    geom_.ubLen = tilingData->ubFactor;
+    geom_.Build();
+
+    // GM 绑定：以整个 tensor 的长度建 buffer，搬运时用绝对元素偏移
+    const int64_t xNum = ComputeXNum();
+    const uint32_t xElemNum = static_cast<uint32_t>((xNum > 0) ? xNum : 1);
+    const uint32_t yElemNum = static_cast<uint32_t>((geom_.yNum > 0) ? geom_.yNum : 1);
+    xGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(x), xElemNum);
+    yGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(y), yElemNum);
+
+    // UB 划分：fp32 累加缓冲 + fp32 源块（2 字节 dtype 再加 16bit 源块与输出块）
+    //          + 折叠区中转（原始 dtype + fp32，各 PAD_TILE 个元素）
+    capElems_ = geom_.ubLen + PADV3GRAD_UB_MARGIN;
+    pipe_.InitBuffer(accBuf_, AlignBytes(static_cast<uint32_t>(capElems_ * 4)));
+    pipe_.InitBuffer(srcFBuf_, AlignBytes(static_cast<uint32_t>(capElems_ * 4)));
+    pipe_.InitBuffer(padFBuf_, AlignBytes(static_cast<uint32_t>(PADV3GRAD_PAD_TILE * 4)));
+    if constexpr (sizeof(T) == 2) {
+        const uint32_t halfBytes = AlignBytes(static_cast<uint32_t>(capElems_ * 2));
+        pipe_.InitBuffer(srcTBuf_, halfBytes);
+        pipe_.InitBuffer(outTBuf_, halfBytes);
+        pipe_.InitBuffer(padRawBuf_, AlignBytes(static_cast<uint32_t>(PADV3GRAD_PAD_TILE * 2)));
+    }
+}
+
+template <typename T>
+__aicore__ inline void PadV3Grad<T>::Process()
+{
+    if (geom_.totalUnits <= 0) {
+        return; // 空输出 / 无工作单元
+    }
+    int64_t blockNum = static_cast<int64_t>(GetBlockNum());
+    if (blockNum < 1) {
+        blockNum = 1;
+    }
+    const int64_t blockIdx = static_cast<int64_t>(GetBlockIdx());
+    const int64_t unitsPerCore = (geom_.totalUnits + blockNum - 1) / blockNum;
+    const int64_t start = blockIdx * unitsPerCore;
+    if (start >= geom_.totalUnits) {
+        return;
+    }
+    int64_t end = start + unitsPerCore;
+    if (end > geom_.totalUnits) {
+        end = geom_.totalUnits;
+    }
+    for (int64_t unit = start; unit < end; ++unit) {
+        const int64_t rowId = unit / geom_.innerChunks;
+        const int64_t chunkId = unit - rowId * geom_.innerChunks;
+        RunUnit(rowId, chunkId);
+    }
+}
+
+} // namespace NsPadV3Grad
+#endif // PADV3GRAD_H

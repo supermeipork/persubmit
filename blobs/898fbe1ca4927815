@@ -1,0 +1,537 @@
+/*!
+ * \file p_relu_grad_update.h
+ * \brief PReluGradUpdate 算子 kernel 类定义
+ *
+ * 计算语义（与内置 TBE 实现一致，见 samples/reference.py）：
+ *     dx     = features > 0 ? grads : grads * weights[channel]
+ *     update = features > 0 ? 0     : features * grads
+ * weights 为 [C]，按 features 的第 1 维广播（不是右对齐广播），
+ * 元素下标 i 对应通道 channel = (i / innerSize) % channelNum。
+ *
+ * 精度策略：内部统一用 fp32 计算，float16 / bfloat16 只在搬入搬出时各做一次 Cast，
+ * 与参考实现“先升 fp32 计算、再按输出 dtype 舍入”的做法保持一致。
+ *
+ * 调度模式：
+ *   MODE_PERIOD ：一个 batch 的权重周期 period = channelNum * innerSize 能整块放进 UB 时，
+ *                 把周期权重常驻 UB，主循环是平坦等长 tile，适合 innerSize 很小
+ *                 （例如 features 为二维 [N, C]）的场景；
+ *   MODE_CHANNEL：其余情况按通道平面循环，平面内权重为标量，适合常规 4D 特征图。
+ *
+ * 流水：采用“预取下一块 + 计算当前块”的两级流水，
+ *       LoadTile(只搬入并 EnQue) 在 Compute 之后、StoreTile 之前发起，
+ *       使下一块的 MTE2 与当前块的矢量计算、当前块的 MTE3 回写重叠。
+ */
+
+#ifndef PRELUGRADUPDATE_H
+#define PRELUGRADUPDATE_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "p_relu_grad_update_tiling_data.h"
+#include "p_relu_grad_update_tiling_key.h"
+
+namespace NsPReluGradUpdate {
+
+using namespace AscendC;
+
+constexpr int32_t BUFFER_NUM = 2;
+
+// 矢量指令一次 repeat 处理 256B，fp32 计算下是 64 个元素。所有参与矢量计算的元素个数统一
+// 按该粒度向上对齐：多算出来的尾部元素只落在 UB 里，搬回 GM 时仍只搬有效长度。
+constexpr int64_t ALIGN_ELEM = 64;
+
+// 说明：UB 内切片的起始偏移必须 32B 对齐（元素粒度 = 32/sizeof(CT)，见类内 kSliceAlignElem）。
+// 周期/多平面模式要求 innerSize 是该粒度的倍数，否则退回单平面 tile。
+
+constexpr int64_t MODE_CHANNEL = 0;
+constexpr int64_t MODE_PERIOD = 1;
+
+/* 【实测结论，勿踩】UB 内矢量/搬运算子的起始偏移必须满足 (offset*sizeof(CT))%32==0，
+ * 否则直接触发设备 trap（ACL 507035）。实测三例：
+ *   innerSize=7 → 平面偏移 7*4=28B  → trap（用例 c05）
+ *   innerSize=1 → 平面偏移 1*4=4B   → trap（用例 c12）
+ *   f16 计算时 innerSize=8 → 8*2=16B → trap（曾导致 [4,6,8] f16 用例挂死）
+ * 因此 odd-inner 场景不能靠「多平面 tile + 非对齐 Duplicate」提速，只能逐平面处理。 */
+
+// 轻量 type_traits：kernel 侧不依赖 <type_traits>，自己实现 is_same 足够
+template <typename A, typename B>
+struct IsSameTypeLocal {
+    static constexpr bool value = false;
+};
+template <typename A>
+struct IsSameTypeLocal<A, A> {
+    static constexpr bool value = true;
+};
+
+/* 计算精度类型 CT（compute type）：
+ *   float32  → CT = float；bfloat16 → CT = float（Compare/Select 对 bf16 无原生支持）。
+ *   float16  → 曾尝试 CT = half 的原生计算（可省 4 条 Cast、UB 减半），但实测在
+ *              [4,6,8] 这类小 shape 上触发设备 trap（ACL 507035），收益也只有 ~15%，
+ *              风险不可接受，故统一回退到 fp32 计算；改回 half 只需把下面
+ *              ComputeTypeOf<half> 的 type 改成 half（tiling 侧 compactCompute 同步打开）。 */
+template <typename T>
+struct ComputeTypeOf {
+    using type = float;
+};
+template <>
+struct ComputeTypeOf<float> {
+    using type = float;
+};
+template <>
+struct ComputeTypeOf<half> {
+    using type = float;
+};
+
+template <typename T>
+class PReluGradUpdate {
+public:
+    using CT = typename ComputeTypeOf<T>::type;                      // 计算精度类型（见 ComputeTypeOf）
+    static constexpr bool kNeedCast = !IsSameTypeLocal<T, CT>::value; // true 表示需要 Cast 到 CT 计算
+    /* 【调优点 6】矢量指令一次 repeat 固定 256B，换算成元素数跟计算类型有关：
+     * fp32 是 64 个，f16 是 128 个。Compare/Select 的掩码是「1 bit/元素」且按 repeat 对齐，
+     * 若仍按 64 对齐（f16 只覆盖半个 repeat），掩码位与元素会错位——实测表现为
+     * features<=0 的元素成片算错。这里按 CT 精确换算。 */
+    static constexpr int64_t kAlignElem = 256 / static_cast<int64_t>(sizeof(CT));
+    /* 【实测约束】UB 内切片起始偏移必须 32B 对齐 → 元素粒度 = 32 / sizeof(CT)。
+     * 当前所有 dtype 都用 fp32 计算（CT=float），因此为 8；
+     * 若将来把 f16 改成 CT=half，这里必须变成 16，否则平面起始偏移只有 16B 会 trap。 */
+    static constexpr int64_t kSliceAlignElem = 32 / static_cast<int64_t>(sizeof(CT));
+
+    __aicore__ inline PReluGradUpdate() {}
+
+    __aicore__ inline void Init(GM_ADDR grads, GM_ADDR features, GM_ADDR weights, GM_ADDR dx,
+        GM_ADDR update, const PReluGradUpdateTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline void InitBuffer();
+    __aicore__ inline void CopyWeightIn();
+    __aicore__ inline void BuildPeriodWeight();
+    __aicore__ inline void NextTile(int64_t offset, int64_t end, int64_t& length, int64_t& channel,
+        bool& multiPlane) const;
+    __aicore__ inline void LoadTile(int64_t offset, int64_t length);
+    __aicore__ inline void WaitTile(int64_t length);
+    __aicore__ inline void ComputeTile(int64_t length, int64_t channel, bool multiPlane);
+    __aicore__ inline void Compute(int64_t localOffset, int64_t length, CT weightScalar, bool useWeightTile);
+    __aicore__ inline void StoreTile(int64_t offset, int64_t length);
+
+    static __aicore__ inline int64_t AlignUpLocal(int64_t value, int64_t align)
+    {
+        return (value + align - 1) / align * align;
+    }
+
+private:
+    TPipe pipe;
+    TQue<QuePosition::VECIN, BUFFER_NUM> inputQueueG;
+    TQue<QuePosition::VECIN, BUFFER_NUM> inputQueueF;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outputQueueDx;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outputQueueUpd;
+
+    TBuf<TPosition::VECCALC> weightBuf;    // 原始通道权重，fp32，长度 channelNum
+    TBuf<TPosition::VECCALC> periodBuf;    // 单周期权重 tile，fp32，长度 channelNum * innerSize
+    TBuf<TPosition::VECCALC> maskBuf;      // Compare 结果掩码（1bit/元素）
+    TBuf<TPosition::VECCALC> castBuf;      // 16bit 输入时的 fp32 计算区（4 块 tile）
+    TBuf<TPosition::VECCALC> rawWeightBuf; // 16bit 输入时的权重暂存区
+
+    GlobalTensor<T> gradsGm;
+    GlobalTensor<T> featuresGm;
+    GlobalTensor<T> dxGm;
+    GlobalTensor<T> updateGm;
+    GlobalTensor<T> weightsGm;
+
+    LocalTensor<T> rawG;
+    LocalTensor<T> rawF;
+    LocalTensor<T> rawDx;
+    LocalTensor<T> rawUpd;
+    LocalTensor<CT> tileG;
+    LocalTensor<CT> tileF;
+    LocalTensor<CT> tileDx;
+    LocalTensor<CT> tileUpd;
+
+    const PReluGradUpdateTilingData* tiling = nullptr;
+    int64_t blockStart = 0;   // 本核负责的起始元素下标
+    int64_t blockLength = 0;  // 本核负责的元素个数
+    int64_t ubFactor = 0;     // 单次循环元素数
+    int64_t capacity = 0;     // 每块 UB tile 的容量（含尾部余量）
+    int64_t period = 0;       // channelNum * innerSize
+    bool usePeriodMode = false;
+    bool useMultiPlane = false;   // channel 模式下把多个完整平面打进同一个 tile
+
+    int64_t planesPerTile = 1;    // 一个 tile 覆盖的完整平面数
+    int64_t weightTileElems = 0;  // 权重 tile 元素数（0 表示不分配该 buffer）
+};
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::Init(GM_ADDR grads, GM_ADDR features, GM_ADDR weights,
+    GM_ADDR dx, GM_ADDR update, const PReluGradUpdateTilingData* tilingData)
+{
+    tiling = tilingData;
+    blockStart = static_cast<int64_t>(GetBlockIdx()) * tiling->blockFactor;
+    if (blockStart < tiling->totalNum) {
+        blockLength = tiling->totalNum - blockStart;
+        if (blockLength > tiling->blockFactor) {
+            blockLength = tiling->blockFactor;
+        }
+    } else {
+        blockLength = 0;
+    }
+    ubFactor = tiling->ubFactor;
+    // 尾部余量：周期模式下一个子块长度可能不是 ALIGN_ELEM 的整数倍，
+    // 会按 ALIGN_ELEM 向上对齐后多算一小段，这里预留一整块空间避免越界写。
+    capacity = AlignUpLocal(ubFactor, kAlignElem) + kAlignElem;
+    period = tiling->channelNum * tiling->innerSize;
+    usePeriodMode = (tiling->mode == MODE_PERIOD);
+
+    /* 【调优点 1】channel 模式下让一个 tile 覆盖多个完整平面。
+     * 原实现按通道平面切 tile，形如 [16,64,28,28]（innerSize=784）时每个 tile 只有 784 个元素，
+     * 每个 tile 都要付一次 Queue 同步 + MTE2 往返延迟（实测约 0.5us/tile），这块固定开销
+     * 占了 kernel 时间的大头（实测 18.6us 中约 20us/tile 模型可解释）。
+     * 把 K 个连续平面打进同一个 tile 后，每 tile 的有效元素数提升 K 倍，固定开销摊薄 K 倍；
+     * 权重 tile 用 Duplicate 按平面逐段生成（平面起始偏移 p*innerSize 满足 32B 对齐），
+     * 计算仍是整块连续向量运算，数值语义与逐平面完全一致。
+     * 约束：innerSize 必须是 8 的倍数（32B 对齐），否则退回单平面 tile。 */
+    if (usePeriodMode) {
+        weightTileElems = period;
+    } else if (tiling->innerSize % kSliceAlignElem == 0) {
+        /* 仅当平面起始偏移天然 32B 对齐时才做多平面 tile。
+         * innerSize 非对齐（inner=1..7 或非 8 倍数）时只能逐平面处理：
+         * 曾尝试「UB 槽位布局 + 一次 strided DataCopyPad 搬 K 个平面」，
+         * c05/c06/c12（小 blockCount）通过，但 c09（C=2048、inner=7、blockCount=256）
+         * 实测 53% 元素错位 —— 说明该 strided 槽位语义并不等价于「每块占 AlignUp(blockLen,32) 字节」，
+         * 在无法稳定验证前不启用，避免设备 trap 或静默错数。 */
+        planesPerTile = ubFactor / tiling->innerSize;
+        if (planesPerTile > 1) {
+            useMultiPlane = true;
+            weightTileElems = planesPerTile * tiling->innerSize;
+        }
+    }
+
+    gradsGm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(grads), tiling->totalNum);
+    featuresGm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(features), tiling->totalNum);
+    dxGm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(dx), tiling->totalNum);
+    updateGm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(update), tiling->totalNum);
+    weightsGm.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(weights), tiling->channelNum);
+
+    InitBuffer();
+    if (blockLength > 0) {
+        CopyWeightIn();
+        if (usePeriodMode) {
+            BuildPeriodWeight();
+        }
+    }
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::InitBuffer()
+{
+    // 4 组 queue 各 2 倍缓冲：fp32 计算下共 32B/元素
+    pipe.InitBuffer(inputQueueG, BUFFER_NUM, static_cast<uint32_t>(capacity * sizeof(T)));
+    pipe.InitBuffer(inputQueueF, BUFFER_NUM, static_cast<uint32_t>(capacity * sizeof(T)));
+    pipe.InitBuffer(outputQueueDx, BUFFER_NUM, static_cast<uint32_t>(capacity * sizeof(T)));
+    pipe.InitBuffer(outputQueueUpd, BUFFER_NUM, static_cast<uint32_t>(capacity * sizeof(T)));
+
+    // 通道权重常驻一份，供按平面取标量与构建周期 tile 使用
+    const int64_t weightAlloc = AlignUpLocal(tiling->channelNum, kSliceAlignElem) + kAlignElem;
+    pipe.InitBuffer(weightBuf, static_cast<uint32_t>(weightAlloc * sizeof(CT)));
+    /* 【调优点 2】权重 tile 的 UB 空间：周期模式按 period 分配；channel 多平面模式按
+     * K*innerSize 分配（tiling 侧已把这块 residentBytes 计入预算，见 tiling 的 ub1/ub2 迭代）。 */
+    if (weightTileElems > 0) {
+        const int64_t tileAlloc = AlignUpLocal(weightTileElems, kAlignElem) + kAlignElem;
+        pipe.InitBuffer(periodBuf, static_cast<uint32_t>(tileAlloc * sizeof(CT)));
+    }
+    // Compare 输出 1bit/元素，额外留 32B 对齐余量
+    pipe.InitBuffer(maskBuf, static_cast<uint32_t>(AlignUpLocal(capacity / 8 + 32, 32)));
+
+    if constexpr (kNeedCast) {
+        pipe.InitBuffer(castBuf, static_cast<uint32_t>(4 * capacity * sizeof(CT)));
+        pipe.InitBuffer(rawWeightBuf, static_cast<uint32_t>(weightAlloc * sizeof(T)));
+    }
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::CopyWeightIn()
+{
+    const uint32_t calcCount = static_cast<uint32_t>(AlignUpLocal(tiling->channelNum, kSliceAlignElem));
+    DataCopyExtParams params {1, static_cast<uint32_t>(tiling->channelNum * sizeof(T)), 0, 0, 0};
+    DataCopyPadExtParams<T> padParams {false, 0, 0, static_cast<T>(0.0f)};
+    LocalTensor<CT> weightF = weightBuf.Get<CT>();
+    LocalTensor<T> weightRaw;
+    if constexpr (!kNeedCast) {
+        // fp32 时计算区就是权重区，直接原地搬运
+        weightRaw = weightF;
+    } else {
+        weightRaw = rawWeightBuf.Get<T>();
+    }
+    DataCopyPad(weightRaw, weightsGm, params, padParams);
+
+    // MTE2 -> V：等权重搬入完成后再做 Cast / 原地整理
+    event_t copyEvent = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::MTE2_V));
+    SetFlag<HardEvent::MTE2_V>(copyEvent);
+    WaitFlag<HardEvent::MTE2_V>(copyEvent);
+    if constexpr (!kNeedCast) {
+        // 走一次矢量运算把权重放回 V 管道，便于随后按通道做标量读取
+        Muls(weightF, weightF, static_cast<CT>(1.0f), calcCount);
+    } else {
+        Cast<CT, T>(weightF, weightRaw, RoundMode::CAST_NONE, calcCount);
+    }
+    // V -> S：后续 GetValue 取标量前，必须保证矢量写入已可见
+    event_t scalarEvent = static_cast<event_t>(GetTPipePtr()->FetchEventID(HardEvent::V_S));
+    SetFlag<HardEvent::V_S>(scalarEvent);
+    WaitFlag<HardEvent::V_S>(scalarEvent);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::BuildPeriodWeight()
+{
+    LocalTensor<CT> dst = periodBuf.Get<CT>();
+    LocalTensor<CT> src = weightBuf.Get<CT>();
+    if (tiling->innerSize == 1) {
+        // features 为二维 [N, C]：一个周期就是通道权重向量本身，整块拷一次即可
+        Muls(dst, src, static_cast<CT>(1.0f), static_cast<uint32_t>(AlignUpLocal(tiling->channelNum, kSliceAlignElem)));
+        return;
+    }
+    // features 形如 [N, C, inner...]，周期内通道 j 占 [j * innerSize, (j + 1) * innerSize) 区间，
+    // 起始偏移 j * innerSize 为 32B 对齐（tiling 保证 innerSize 是 8 的倍数）
+    for (int64_t j = 0; j < tiling->channelNum; ++j) {
+        const CT weight = src.GetValue(static_cast<uint32_t>(j));
+        Duplicate(dst[static_cast<int32_t>(j * tiling->innerSize)], weight,
+            static_cast<uint32_t>(tiling->innerSize));
+    }
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::NextTile(int64_t offset, int64_t end, int64_t& length,
+    int64_t& channel, bool& multiPlane) const
+{
+    multiPlane = false;
+    if (usePeriodMode) {
+        // 平坦 tile，长度是 period 的整数倍（末块除外）
+        length = end - offset;
+        if (length > ubFactor) {
+            length = ubFactor;
+        }
+        channel = 0;
+        return;
+    }
+    const int64_t innerSize = tiling->innerSize;
+    const int64_t planeIndex = offset / innerSize;
+    channel = planeIndex % tiling->channelNum;
+
+    /* 【调优点 3】多平面 tile：从本平面起连续取 planesPerTile 个完整平面。
+     * 只有 offset 落在平面边界上时相位才与权重 tile 的布局对齐；
+     * 首块若落在平面中间（blockStart 不在平面边界）则退化为单平面 tile。 */
+    if (useMultiPlane && (offset % innerSize) == 0) {
+        int64_t groupEnd = (planeIndex + planesPerTile) * innerSize;
+        if (groupEnd > end) {
+            groupEnd = end;
+        }
+        length = groupEnd - offset;
+        if (length > ubFactor) {
+            length = ubFactor;
+        }
+        multiPlane = true;
+        return;
+    }
+
+    // 单平面兜底：一个 tile 不跨通道，长度受平面边界和 ubFactor 双重约束
+    int64_t planeEnd = (planeIndex + 1) * innerSize;
+    if (planeEnd > end) {
+        planeEnd = end;
+    }
+    length = planeEnd - offset;
+    if (length > ubFactor) {
+        length = ubFactor;
+    }
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::LoadTile(int64_t offset, int64_t length)
+{
+    // 只用局部句柄：EnQue 之后由 WaitTile 通过 DeQue 重新取回，
+    // 这样预取下一块不会覆盖当前块（仍在使用中）的句柄。
+    LocalTensor<T> g = inputQueueG.AllocTensor<T>();
+    LocalTensor<T> f = inputQueueF.AllocTensor<T>();
+    DataCopyExtParams params {1, static_cast<uint32_t>(length * sizeof(T)), 0, 0, 0};
+
+    DataCopyPadExtParams<T> padParams {false, 0, 0, static_cast<T>(0.0f)};
+    DataCopyPad(g, gradsGm[offset], params, padParams);
+    DataCopyPad(f, featuresGm[offset], params, padParams);
+    inputQueueG.EnQue(g);
+    inputQueueF.EnQue(f);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::WaitTile(int64_t length)
+{
+    rawG = inputQueueG.DeQue<T>();
+    rawF = inputQueueF.DeQue<T>();
+    rawDx = outputQueueDx.AllocTensor<T>();
+    rawUpd = outputQueueUpd.AllocTensor<T>();
+    if constexpr (!kNeedCast) {
+        // 同类型：计算区直接复用 queue 的 buffer，省掉一次搬移
+        tileG = rawG;
+        tileF = rawF;
+        tileDx = rawDx;
+        tileUpd = rawUpd;
+    } else {
+        LocalTensor<CT> base = castBuf.Get<CT>();
+        tileG = base[0];
+        tileF = base[static_cast<int32_t>(capacity)];
+        tileDx = base[static_cast<int32_t>(2 * capacity)];
+        tileUpd = base[static_cast<int32_t>(3 * capacity)];
+        const uint32_t calcCount = static_cast<uint32_t>(AlignUpLocal(length, kAlignElem));
+        Cast<CT, T>(tileG, rawG, RoundMode::CAST_NONE, calcCount);
+        Cast<CT, T>(tileF, rawF, RoundMode::CAST_NONE, calcCount);
+    }
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::Compute(int64_t localOffset, int64_t length, CT weightScalar,
+    bool useWeightTile)
+{
+    const uint32_t calcCount = static_cast<uint32_t>(AlignUpLocal(length, kAlignElem));
+    LocalTensor<CT> g = tileG[static_cast<int32_t>(localOffset)];
+    LocalTensor<CT> f = tileF[static_cast<int32_t>(localOffset)];
+    LocalTensor<CT> dx = tileDx[static_cast<int32_t>(localOffset)];
+    LocalTensor<CT> upd = tileUpd[static_cast<int32_t>(localOffset)];
+    LocalTensor<uint8_t> mask = maskBuf.Get<uint8_t>();
+
+    // mask = (features > 0)，1bit/元素
+    Compares(mask, f, static_cast<CT>(0.0f), CMPMODE::GT, calcCount);
+    // 先借用 upd 暂存 grads * weight：走权重 tile 时整块乘，单平面时用标量乘
+    if (useWeightTile) {
+        LocalTensor<CT> weightTile = periodBuf.Get<CT>();
+        Mul(upd, g, weightTile, calcCount);
+    } else {
+        Muls(upd, g, weightScalar, calcCount);
+    }
+    // dx = features > 0 ? grads : grads * weight
+    // Select 只做“二选一”，乘法必须在上一步算好，这里第二个候选操作数是 upd（grads*weight）而不是权重本身
+    Select(dx, mask, g, upd, SELMODE::VSEL_TENSOR_TENSOR_MODE, calcCount);
+    // update = features > 0 ? 0 : features * grads，等价于 min(features, 0) * grads：
+    // 既省掉一次掩码运算，也天然满足 features == 0 时 update 为 0 的语义。
+    Mins(upd, f, static_cast<CT>(0.0f), calcCount);
+    Mul(upd, upd, g, calcCount);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::ComputeTile(int64_t length, int64_t channel, bool multiPlane)
+{
+    if (usePeriodMode) {
+        // 周期模式下每个子块的计算起始地址都对应常驻权重 tile 的相位 0
+        for (int64_t sub = 0; sub < length; sub += period) {
+            int64_t subLength = length - sub;
+            if (subLength > period) {
+                subLength = period;
+            }
+            Compute(sub, subLength, static_cast<CT>(0.0f), true);
+        }
+        return;
+    }
+
+    if (multiPlane) {
+        /* 【调优点 4】为多平面 tile 逐平面铺权重：平面 p 覆盖 [p*innerSize, (p+1)*innerSize)，
+         * 起始偏移 p*innerSize 是 32B 对齐的（innerSize%8==0），因此可以用 Duplicate 分段填充。
+         * 末块可能只覆盖到某一平面的中间，此时该平面只填有效长度，未被覆盖的尾部是
+         * 不参与搬出的冗余元素，不影响正确性。 */
+        LocalTensor<CT> weightTile = periodBuf.Get<CT>();
+        LocalTensor<CT> weightRaw = weightBuf.Get<CT>();
+        const int64_t innerSize = tiling->innerSize;
+        const int64_t planes = (length + innerSize - 1) / innerSize;
+        for (int64_t p = 0; p < planes; ++p) {
+            int64_t segLength = length - p * innerSize;
+            if (segLength > innerSize) {
+                segLength = innerSize;
+            }
+            const int64_t ch = (channel + p) % tiling->channelNum;
+            const CT weight = weightRaw.GetValue(static_cast<uint32_t>(ch));
+            Duplicate(weightTile[static_cast<int32_t>(p * innerSize)], weight,
+                static_cast<uint32_t>(segLength));
+        }
+        Compute(0, length, static_cast<CT>(0.0f), true);
+        return;
+    }
+    Compute(0, length, weightBuf.Get<CT>().GetValue(static_cast<uint32_t>(channel)), false);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::StoreTile(int64_t offset, int64_t length)
+{
+    DataCopyExtParams params {1, static_cast<uint32_t>(length * sizeof(T)), 0, 0, 0};
+
+    if constexpr (!kNeedCast) {
+        // 结果已经写在 output queue 的 buffer 上，这里只需归还输入 buffer
+        inputQueueG.FreeTensor(rawG);
+        inputQueueF.FreeTensor(rawF);
+    } else {
+        const uint32_t calcCount = static_cast<uint32_t>(AlignUpLocal(length, kAlignElem));
+        Cast<T, CT>(rawDx, tileDx, RoundMode::CAST_RINT, calcCount);
+        Cast<T, CT>(rawUpd, tileUpd, RoundMode::CAST_RINT, calcCount);
+        inputQueueG.FreeTensor(rawG);
+        inputQueueF.FreeTensor(rawF);
+    }
+    outputQueueDx.EnQue(rawDx);
+    outputQueueUpd.EnQue(rawUpd);
+    rawDx = outputQueueDx.DeQue<T>();
+    rawUpd = outputQueueUpd.DeQue<T>();
+    DataCopyPad(dxGm[offset], rawDx, params);
+    DataCopyPad(updateGm[offset], rawUpd, params);
+    outputQueueDx.FreeTensor(rawDx);
+    outputQueueUpd.FreeTensor(rawUpd);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::Process()
+{
+    if (blockLength <= 0) {
+        return;
+    }
+    const int64_t end = blockStart + blockLength;
+    int64_t offset = blockStart;
+    int64_t length = 0;
+    int64_t channel = 0;
+    bool multiPlane = false;
+    NextTile(offset, end, length, channel, multiPlane);
+    if (length <= 0) {
+        return;
+    }
+    /* 【调优点】前导合并：先发首块数据的 MTE2，再做权重搬运与 Cast。
+     * 原实现是「权重搬运 -> 等 MTE2 -> Cast -> 等 V->S -> 再发首块数据」，前导里串了
+     * 三次管道往返；合并后权重与首块数据背靠背发出，只等一次，小 shape 上可省 0.5~1.5us。 */
+    LoadTile(offset, length);  // 首块搬入（MTE2）
+    CopyWeightIn();            // 权重搬入 + Cast（内部统一等待 MTE2）
+    if (usePeriodMode) {
+        BuildPeriodWeight();
+    }
+
+    while (offset < end) {
+        const int64_t curOffset = offset;
+        const int64_t curLength = length;
+        const int64_t curChannel = channel;
+        const bool curMultiPlane = multiPlane;
+        const int64_t nextOffset = curOffset + curLength;
+        int64_t nextLength = 0;
+        int64_t nextChannel = 0;
+        bool nextMultiPlane = false;
+        if (nextOffset < end) {
+            // 预取下一块的参数（含是否走多平面 tile），不能覆盖当前块的局部变量
+            NextTile(nextOffset, end, nextLength, nextChannel, nextMultiPlane);
+        }
+
+        WaitTile(curLength);                                   // 等当前块搬入完成（16bit 同时 cast 成 fp32）
+        ComputeTile(curLength, curChannel, curMultiPlane);     // 计算（矢量指令异步入队，不阻塞）
+        if (nextLength > 0) {
+            LoadTile(nextOffset, nextLength);                  // 预取下一块，MTE2 与当前块矢量计算重叠
+        }
+        StoreTile(curOffset, curLength);                       // 回写当前块，MTE3 与下一块 MTE2 重叠
+
+        offset = nextOffset;
+        length = nextLength;
+        channel = nextChannel;
+        multiPlane = nextMultiPlane;
+    }
+}
+
+} // namespace NsPReluGradUpdate
+#endif // PRELUGRADUPDATE_H
+

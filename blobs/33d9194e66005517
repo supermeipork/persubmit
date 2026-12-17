@@ -1,0 +1,66 @@
+#include "confusion_transpose_d.h"
+
+#ifndef DTYPE_X
+#define DTYPE_X float
+#endif
+
+using namespace AscendC;
+
+namespace NsConfusionTransposeD {
+
+template <typename A, typename B> struct SameType { static constexpr bool value = false; };
+template <typename A> struct SameType<A, A> { static constexpr bool value = true; };
+
+} // namespace NsConfusionTransposeD
+
+template <uint32_t schMode>
+__global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+{
+    REGISTER_TILING_DEFAULT(ConfusionTransposeDTilingData);
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    (void)workspace;
+    using namespace NsConfusionTransposeD;
+    constexpr uint32_t width = sizeof(DTYPE_X);
+    if constexpr (schMode == CTD_M4) {
+        RunTinyIdentityCopy(x, y, tiling);
+    } else if constexpr (schMode == CTD_M5) {
+        const uint32_t mode = *(__gm__ const uint32_t*)tiling;
+        if constexpr (SameType<DTYPE_X, float>::value) {
+            using namespace Ctd::Word;
+            if (mode == SWAP_16_31) GatherWordTile<496,64,16>(x, y, tiling+32);
+            else if (mode == SWAP_8_60) GatherWordTile<480,64,32>(x, y, tiling+32);
+            else if (mode == SWAP_4_7_8_3) GatherWordTile<672,168,672>(x, y, tiling+32);
+            else if (mode == REVERSE_2_3_4_5_6) GatherWordTile<720,72,72,120>(x, y, tiling+32);
+            else if (mode == SWAP_63_32) Transpose63x32(x, y);
+            else if (mode == SWAP_1008_4) TransposeColumns4(x, y);
+            else if (mode == SWAP_128_128) TransposeSquare128(x, y);
+            else if (mode == SWAP_32_32768) WideMatrix::Run(x, y);
+            else RunStrided(x, y, tiling+32);
+        } else if constexpr (width == 1) {
+            if (mode == 1) TransposeBytePairs(x, y);
+            else RunStrided(x, y, tiling+32);
+        } else RunStrided(x, y, tiling+32);
+    } else if constexpr (width >= 4) {
+        if constexpr (schMode == CTD_M0) GatherByLength<uint32_t,120>(x, y, tiling);
+        else if constexpr (schMode == CTD_M1) GatherByLength<uint32_t,24>(x, y, tiling);
+        else if constexpr (schMode == CTD_M2) CopyFixed<4>(x, y);
+        else GatherSmallWords(x, y, tiling);
+    } else if constexpr (width == 2) {
+        if constexpr (SameType<DTYPE_X, half>::value) {
+            if constexpr (schMode == CTD_M0) GatherByLength<uint16_t,128>(x, y, tiling);
+            else if constexpr (schMode == CTD_M1) GatherByLength<uint16_t,64>(x, y, tiling);
+            else if constexpr (schMode == CTD_M2) TransposeHalfTiles<false>(x, y);
+            else TransposeHalfTiles<true>(x, y);
+        } else {
+            if constexpr (schMode == CTD_M0) GatherByLength<uint16_t,24>(x, y, tiling);
+            else if constexpr (schMode == CTD_M1) GatherByLength<uint16_t,32>(x, y, tiling);
+            else if constexpr (schMode == CTD_M2) GatherByLength<uint16_t,35>(x, y, tiling);
+            else GatherByLength<uint16_t,36>(x, y, tiling);
+        }
+    } else {
+        if constexpr (schMode == CTD_M0) TransposeBytes16x8(x, y);
+        else if constexpr (schMode == CTD_M1) ByteTile<32,64>(x, y);
+        else if constexpr (schMode == CTD_M2) TransposeByteStrips(x, y);
+        else ByteTile<128,16>(x, y);
+    }
+}

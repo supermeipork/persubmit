@@ -1,0 +1,413 @@
+/*!
+ * \file p_relu_grad_update.h
+ * \brief PReluGradUpdate 算子 kernel 类定义
+ *
+ * 计算（与原 TBE 算子一致，逻辑值比较）：
+ *   dx     = features > 0 ? grads : weights_bc * grads
+ *   update = features > 0 ? 0     : features * grads
+ *
+ * 张量视图 [N, C, K]，K = prod(shape[2:])，行 row = (n, c) 内 K 个元素共用 weights[c]。
+ *
+ * 两条执行路径（由 tiling 的 usePattern 选择）：
+ *   1) 周期权重模板（usePattern = 1）
+ *      权重沿元素下标以 period = blockChannels * K 为周期重复，因此整块 UB 的权重向量
+ *      只需构造一次（每核一次 / 每通道 block 一次），之后每个 tile 直接复用。
+ *      适用于 K 能被 32B 对齐（K % 8 == 0）或 K == 1 的场景，覆盖绝大多数 shape。
+ *   2) 逐行标量（usePattern = 0）
+ *      权重按行取标量、用 Muls 参与计算，所有 UB 访问都在 buffer 起始地址进行，
+ *      天然满足 32B 对齐要求。用于 K 很大（超过一个 UB tile）或 K 不满足对齐的场景。
+ *
+ * 所有矢量运算在 fp32 上完成（输入 Cast 升精度、输出 Cast 回落），与 TBE 的
+ * "先 fp32 计算再按声明 dtype 舍入" 语义一致，f16/bf16 不会引入额外的舍入误差。
+ */
+
+#ifndef PRELUGRADUPDATE_H
+#define PRELUGRADUPDATE_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "p_relu_grad_update_tiling_data.h"
+
+namespace NsPReluGradUpdate {
+
+using namespace AscendC;
+
+constexpr int32_t BUFFER_NUM = 2;          // 队列多缓冲深度
+constexpr int64_t ALIGN_F32 = 8;           // 32B / sizeof(float)
+constexpr int64_t MASK_ALIGN_BYTES = 256;  // Compare 输出 mask 空间的 256B 对齐要求
+constexpr int64_t FLOAT_BUF_NUM = 8;       // gF/fF/t1/t2/dxF/upF/zero/wTile
+
+__aicore__ inline int64_t PReluAlignUp(int64_t value, int64_t align)
+{
+    return (value + align - 1) / align * align;
+}
+
+template <typename T>
+class PReluGradUpdate {
+public:
+    __aicore__ inline PReluGradUpdate(){};
+
+    __aicore__ inline void Init(GM_ADDR grads, GM_ADDR features, GM_ADDR weights, GM_ADDR dx,
+                                GM_ADDR update, const PReluGradUpdateTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline void CopyIn(int64_t offset, int64_t count);
+    __aicore__ inline void CopyOut(int64_t offset, int64_t count);
+    __aicore__ inline void ComputeTile(int64_t countAligned, float weight, bool useVectorWeight);
+    __aicore__ inline void ProcessOneTile(int64_t offset, int64_t count, float weight, bool useVectorWeight);
+    __aicore__ inline void BuildWeightPattern(int64_t channelBase, int64_t channelCount);
+    __aicore__ inline float GetWeight(int64_t channel);
+    __aicore__ inline void ProcessPatternPath(int64_t workBegin, int64_t workEnd);
+    __aicore__ inline void ProcessRowPath(int64_t workBegin, int64_t workEnd);
+    __aicore__ inline int64_t GetWorkTotal() const;
+
+private:
+    TPipe pipe_;
+    TQue<QuePosition::VECIN, BUFFER_NUM> inQueG_;
+    TQue<QuePosition::VECIN, BUFFER_NUM> inQueF_;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outQueDx_;
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outQueUp_;
+
+    TBuf<TPosition::VECCALC> calcBuf_;    // 8 个 fp32 工作区
+    TBuf<TPosition::VECCALC> maskBuf_;    // Compare 输出
+    TBuf<TPosition::VECCALC> weightBuf_;  // 权重预取（类型 T）
+    TBuf<TPosition::VECCALC> patBuf_;     // K == 1 时承载原始 dtype 权重向量
+
+    LocalTensor<float> gF_;
+    LocalTensor<float> fF_;
+    LocalTensor<float> t1_;
+    LocalTensor<float> t2_;
+    LocalTensor<float> dxF_;
+    LocalTensor<float> upF_;
+    LocalTensor<float> zero_;
+    LocalTensor<float> wTile_;
+    LocalTensor<uint8_t> mask_;
+    LocalTensor<T> wCache_;
+    LocalTensor<T> patRaw_;
+
+    GlobalTensor<T> gradsGm_;
+    GlobalTensor<T> featuresGm_;
+    GlobalTensor<T> weightsGm_;
+    GlobalTensor<T> dxGm_;
+    GlobalTensor<T> updateGm_;
+
+    int64_t totalNum_ = 0;
+    int64_t blockFactor_ = 1;
+    int64_t ubFactor_ = 0;
+    int64_t ubAligned_ = 0;
+    int64_t rows_ = 0;
+    int64_t channelNum_ = 1;
+    int64_t innerSize_ = 1;
+    int64_t blockChannels_ = 1;
+    int64_t channelBlocks_ = 1;
+    int64_t periodNum_ = 1;
+    int64_t usePattern_ = 0;
+    int64_t weightCacheNum_ = 0;
+};
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::Init(GM_ADDR grads, GM_ADDR features, GM_ADDR weights,
+                                                GM_ADDR dx, GM_ADDR update,
+                                                const PReluGradUpdateTilingData* tilingData)
+{
+    totalNum_ = tilingData->totalNum;
+    blockFactor_ = tilingData->blockFactor;
+    ubFactor_ = tilingData->ubFactor;
+    ubAligned_ = tilingData->ubAligned;
+    rows_ = tilingData->rows;
+    channelNum_ = tilingData->channelNum;
+    innerSize_ = tilingData->innerSize;
+    blockChannels_ = tilingData->blockChannels;
+    channelBlocks_ = tilingData->channelBlocks;
+    periodNum_ = tilingData->periodNum;
+    usePattern_ = tilingData->usePattern;
+    weightCacheNum_ = tilingData->weightCacheNum;
+
+    gradsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(grads));
+    featuresGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(features));
+    weightsGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(weights));
+    dxGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(dx));
+    updateGm_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(update));
+
+    if (totalNum_ <= 0 || ubAligned_ <= 0) {
+        return;
+    }
+
+    pipe_.InitBuffer(inQueG_, BUFFER_NUM, ubAligned_ * sizeof(T));
+    pipe_.InitBuffer(inQueF_, BUFFER_NUM, ubAligned_ * sizeof(T));
+    pipe_.InitBuffer(outQueDx_, BUFFER_NUM, ubAligned_ * sizeof(T));
+    pipe_.InitBuffer(outQueUp_, BUFFER_NUM, ubAligned_ * sizeof(T));
+
+    pipe_.InitBuffer(calcBuf_, FLOAT_BUF_NUM * ubAligned_ * static_cast<int64_t>(sizeof(float)));
+    pipe_.InitBuffer(maskBuf_, PReluAlignUp(ubAligned_, MASK_ALIGN_BYTES));
+    pipe_.InitBuffer(weightBuf_,
+                     (weightCacheNum_ > 0 ? weightCacheNum_ : 1) * static_cast<int64_t>(sizeof(T)));
+    pipe_.InitBuffer(patBuf_, ubAligned_ * static_cast<int64_t>(sizeof(T)));
+
+    LocalTensor<float> allF = calcBuf_.Get<float>();
+    gF_ = allF[0];
+    fF_ = allF[ubAligned_];
+    t1_ = allF[2 * ubAligned_];
+    t2_ = allF[3 * ubAligned_];
+    dxF_ = allF[4 * ubAligned_];
+    upF_ = allF[5 * ubAligned_];
+    zero_ = allF[6 * ubAligned_];
+    wTile_ = allF[7 * ubAligned_];
+
+    mask_ = maskBuf_.Get<uint8_t>();
+    patRaw_ = patBuf_.Get<T>();
+
+    // 常数 0，供 Compare 的右操作数与 Select 的零分支复用
+    Duplicate(zero_, 0.0f, ubAligned_);
+
+    // 权重预取：C 个元素能放进 8KB 时才缓存，否则退化到按需读 GM
+    if (weightCacheNum_ > 0) {
+        wCache_ = weightBuf_.Get<T>();
+        DataCopyExtParams copyParams{1, static_cast<uint32_t>(weightCacheNum_ * sizeof(T)), 0, 0, 0};
+        DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+        DataCopyPad(wCache_, weightsGm_, copyParams, padParams);
+    }
+}
+
+template <typename T>
+__aicore__ inline float PReluGradUpdate<T>::GetWeight(int64_t channel)
+{
+    if (channel < weightCacheNum_) {
+        return static_cast<float>(wCache_.GetValue(channel));
+    }
+    return static_cast<float>(weightsGm_.GetValue(channel));
+}
+
+/*!
+ * \brief 构造权重模板 wTile_[0, periodNum_ * channelCount * innerSize_)
+ *
+ * innerSize_ == 1 时整个周期就是权重向量本身，一次 GM->UB 搬运 + 一次 Cast 即可；
+ * innerSize_ > 1 时按通道逐个 Duplicate（调用方保证 innerSize_ % ALIGN_F32 == 0，
+ * 因此每次 Duplicate 的目标地址都满足 32B 对齐）。
+ */
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::BuildWeightPattern(int64_t channelBase, int64_t channelCount)
+{
+    const int64_t period = channelCount * innerSize_;
+    if (period <= 0) {
+        return;
+    }
+
+    if (innerSize_ == 1) {
+        // 权重向量即周期模板：GM -> patRaw_(T) -> Cast 到 fp32 工作区
+        DataCopyExtParams copyParams{1, static_cast<uint32_t>(channelCount * sizeof(T)), 0, 0, 0};
+        DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+        DataCopyPad(patRaw_, weightsGm_[channelBase], copyParams, padParams);
+        Cast(wTile_, patRaw_, RoundMode::CAST_NONE, PReluAlignUp(channelCount, ALIGN_F32));
+    } else {
+        for (int64_t i = 0; i < channelCount; ++i) {
+            Duplicate(wTile_[i * innerSize_], GetWeight(channelBase + i), innerSize_);
+        }
+    }
+
+    // 一个 tile 内包含 periodNum_ 个周期，模板整体复制 periodNum_ - 1 次
+    // （仅有 channelBlocks_ == 1 时 periodNum_ 才可能 > 1，此时 period 必然 32B 对齐）
+    for (int64_t i = 1; i < periodNum_; ++i) {
+        DataCopy(wTile_[i * period], wTile_[0], static_cast<uint32_t>(period));
+    }
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::CopyIn(int64_t offset, int64_t count)
+{
+    LocalTensor<T> gT = inQueG_.AllocTensor<T>();
+    LocalTensor<T> fT = inQueF_.AllocTensor<T>();
+
+    DataCopyExtParams copyParams{1, static_cast<uint32_t>(count * static_cast<int64_t>(sizeof(T))), 0, 0, 0};
+    DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+
+    DataCopyPad(gT, gradsGm_[offset], copyParams, padParams);
+    DataCopyPad(fT, featuresGm_[offset], copyParams, padParams);
+
+    inQueG_.EnQue(gT);
+    inQueF_.EnQue(fT);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::CopyOut(int64_t offset, int64_t count)
+{
+    LocalTensor<T> dxT = outQueDx_.DeQue<T>();
+    LocalTensor<T> upT = outQueUp_.DeQue<T>();
+
+    DataCopyExtParams copyParams{1, static_cast<uint32_t>(count * static_cast<int64_t>(sizeof(T))), 0, 0, 0};
+    DataCopyPad(dxGm_[offset], dxT, copyParams);
+    DataCopyPad(updateGm_[offset], upT, copyParams);
+
+    outQueDx_.FreeTensor(dxT);
+    outQueUp_.FreeTensor(upT);
+}
+
+/*!
+ * \brief 对一个 tile 的 countAligned 个元素完成计算
+ * \param weight           useVectorWeight == false 时使用的行权重标量
+ * \param useVectorWeight  true 表示权重来自 wTile_ 向量
+ */
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::ComputeTile(int64_t countAligned, float weight,
+                                                       bool useVectorWeight)
+{
+    LocalTensor<T> gT = inQueG_.DeQue<T>();
+    LocalTensor<T> fT = inQueF_.DeQue<T>();
+    LocalTensor<T> dxT = outQueDx_.AllocTensor<T>();
+    LocalTensor<T> upT = outQueUp_.AllocTensor<T>();
+
+    // 1. 升精度：所有矢量运算在 fp32 上完成。
+    //    T 已经是 float 时直接复用队列 buffer，省掉两次 Cast。
+    LocalTensor<float> gF = gF_;
+    LocalTensor<float> fF = fF_;
+    LocalTensor<float> dxDst = dxF_;
+    LocalTensor<float> upDst = upF_;
+    if constexpr (IsSameType<T, float>::value) {
+        gF = gT.template ReinterpretCast<float>();
+        fF = fT.template ReinterpretCast<float>();
+        dxDst = dxT.template ReinterpretCast<float>();
+        upDst = upT.template ReinterpretCast<float>();
+    } else {
+        Cast(gF_, gT, RoundMode::CAST_NONE, countAligned);
+        Cast(fF_, fT, RoundMode::CAST_NONE, countAligned);
+    }
+
+    // 2. mask = (features > 0)，逻辑值比较（非位级比较）
+    Compare(mask_, fF, zero_, CMPMODE::GT, countAligned);
+
+    // 3. dx = mask ? grads : weights * grads
+    if (useVectorWeight) {
+        Mul(t1_, gF, wTile_, countAligned);
+    } else {
+        Muls(t1_, gF, weight, countAligned);
+    }
+    Select(dxDst, mask_, gF, t1_, SELMODE::VSEL_TENSOR_TENSOR_MODE, countAligned);
+
+    // 4. update = mask ? 0 : features * grads
+    Mul(t1_, fF, gF, countAligned);
+    Select(upDst, mask_, zero_, t1_, SELMODE::VSEL_TENSOR_TENSOR_MODE, countAligned);
+
+    // 5. 按声明 dtype 舍入后搬出
+    if constexpr (!IsSameType<T, float>::value) {
+        Cast(dxT, dxF_, RoundMode::CAST_RINT, countAligned);
+        Cast(upT, upF_, RoundMode::CAST_RINT, countAligned);
+    }
+
+    inQueG_.FreeTensor(gT);
+    inQueF_.FreeTensor(fT);
+    outQueDx_.EnQue(dxT);
+    outQueUp_.EnQue(upT);
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::ProcessOneTile(int64_t offset, int64_t count, float weight,
+                                                          bool useVectorWeight)
+{
+    if (count <= 0) {
+        return;
+    }
+    CopyIn(offset, count);
+    ComputeTile(PReluAlignUp(count, ALIGN_F32), weight, useVectorWeight);
+    CopyOut(offset, count);
+}
+
+template <typename T>
+__aicore__ inline int64_t PReluGradUpdate<T>::GetWorkTotal() const
+{
+    if (usePattern_ == 0) {
+        return rows_;  // 工作单元 = 行
+    }
+    if (channelBlocks_ == 1) {
+        return (totalNum_ + ubFactor_ - 1) / ubFactor_;  // 工作单元 = tile
+    }
+    const int64_t batch = (channelNum_ > 0) ? (rows_ / channelNum_) : 0;
+    return batch * channelBlocks_;  // 工作单元 = (n, channelBlock)
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::ProcessPatternPath(int64_t workBegin, int64_t workEnd)
+{
+    if (channelBlocks_ == 1) {
+        // 整条权重周期覆盖全部通道，每核构造一次模板后所有 tile 复用
+        BuildWeightPattern(0, blockChannels_);
+        for (int64_t work = workBegin; work < workEnd; ++work) {
+            const int64_t offset = work * ubFactor_;
+            int64_t count = totalNum_ - offset;
+            if (count > ubFactor_) {
+                count = ubFactor_;
+            }
+            ProcessOneTile(offset, count, 0.0f, true);
+        }
+        return;
+    }
+
+    // 通道被切块：(n, cb) 为一个工作单元，每个单元重建一次模板
+    const int64_t batch = (channelNum_ > 0) ? (rows_ / channelNum_) : 0;
+    for (int64_t work = workBegin; work < workEnd; ++work) {
+        const int64_t n = work / channelBlocks_;
+        const int64_t cb = work - n * channelBlocks_;
+        if (n >= batch) {
+            continue;
+        }
+        const int64_t channelBase = cb * blockChannels_;
+        int64_t channelCount = channelNum_ - channelBase;
+        if (channelCount > blockChannels_) {
+            channelCount = blockChannels_;
+        }
+        const int64_t offset = (n * channelNum_ + channelBase) * innerSize_;
+        const int64_t count = channelCount * innerSize_;
+        BuildWeightPattern(channelBase, channelCount);
+        ProcessOneTile(offset, count, 0.0f, true);
+    }
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::ProcessRowPath(int64_t workBegin, int64_t workEnd)
+{
+    const int64_t ubStep = (ubFactor_ > 0) ? ubFactor_ : innerSize_;
+    for (int64_t row = workBegin; row < workEnd; ++row) {
+        const int64_t channel = row % channelNum_;
+        const float weight = GetWeight(channel);
+        const int64_t rowOffset = row * innerSize_;
+        for (int64_t pos = 0; pos < innerSize_; pos += ubStep) {
+            int64_t count = innerSize_ - pos;
+            if (count > ubStep) {
+                count = ubStep;
+            }
+            ProcessOneTile(rowOffset + pos, count, weight, false);
+        }
+    }
+}
+
+template <typename T>
+__aicore__ inline void PReluGradUpdate<T>::Process()
+{
+    if (totalNum_ <= 0 || ubAligned_ <= 0) {
+        return;
+    }
+
+    const int64_t workTotal = GetWorkTotal();
+    if (workTotal <= 0) {
+        return;
+    }
+
+    const int64_t blockIdx = static_cast<int64_t>(GetBlockIdx());
+    const int64_t workBegin = blockIdx * blockFactor_;
+    if (workBegin >= workTotal) {
+        return;
+    }
+    int64_t workEnd = workBegin + blockFactor_;
+    if (workEnd > workTotal) {
+        workEnd = workTotal;
+    }
+
+    if (usePattern_ == 1) {
+        ProcessPatternPath(workBegin, workEnd);
+    } else {
+        ProcessRowPath(workBegin, workEnd);
+    }
+}
+
+} // namespace NsPReluGradUpdate
+#endif // PRELUGRADUPDATE_H

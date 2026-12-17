@@ -1,0 +1,35 @@
+/*!
+ * \file strided_slice_grad_tiling_key.h
+ * \brief Tiling 模板参数定义
+ */
+
+#ifndef __STRIDEDSLICEGRAD_TILING_KEY_H__
+#define __STRIDEDSLICEGRAD_TILING_KEY_H__
+
+#include "ascendc/host_api/tiling/template_argument.h"
+
+// schMode 同时编码“dy 的数据类型”和“shape/begin/end/strides 的索引类型”：
+//   0/1/2 = fp16/fp32/bf16 配 int32 索引（op def 第 1 组 dtype）
+//   3/4/5 = fp16/fp32/bf16 配 int64 索引（op def 第 2/3 组 dtype）
+// 索引类型必须在编译期确定（kernel 侧按 TIdx 读 GM），所以两者都要进 tilingKey。
+#define STRIDEDSLICEGRAD_TPL_SCH_MODE_0 0 // fp16 + int32
+#define STRIDEDSLICEGRAD_TPL_SCH_MODE_1 1 // fp32 + int32
+#define STRIDEDSLICEGRAD_TPL_SCH_MODE_2 2 // bf16 + int32
+#define STRIDEDSLICEGRAD_TPL_SCH_MODE_3 3 // fp16 + int64
+#define STRIDEDSLICEGRAD_TPL_SCH_MODE_4 4 // fp32 + int64
+#define STRIDEDSLICEGRAD_TPL_SCH_MODE_5 5 // bf16 + int64
+
+ASCENDC_TPL_ARGS_DECL(
+    StridedSliceGrad,
+    ASCENDC_TPL_UINT_DECL(schMode, 4, ASCENDC_TPL_UI_LIST, STRIDEDSLICEGRAD_TPL_SCH_MODE_0,
+                          STRIDEDSLICEGRAD_TPL_SCH_MODE_1, STRIDEDSLICEGRAD_TPL_SCH_MODE_2,
+                          STRIDEDSLICEGRAD_TPL_SCH_MODE_3, STRIDEDSLICEGRAD_TPL_SCH_MODE_4,
+                          STRIDEDSLICEGRAD_TPL_SCH_MODE_5));
+
+ASCENDC_TPL_SEL(ASCENDC_TPL_ARGS_SEL(
+    ASCENDC_TPL_UINT_SEL(schMode, ASCENDC_TPL_UI_LIST, STRIDEDSLICEGRAD_TPL_SCH_MODE_0,
+                         STRIDEDSLICEGRAD_TPL_SCH_MODE_1, STRIDEDSLICEGRAD_TPL_SCH_MODE_2,
+                         STRIDEDSLICEGRAD_TPL_SCH_MODE_3, STRIDEDSLICEGRAD_TPL_SCH_MODE_4,
+                         STRIDEDSLICEGRAD_TPL_SCH_MODE_5)));
+
+#endif

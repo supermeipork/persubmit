@@ -1,0 +1,317 @@
+/*!
+ * \file strided_slice_grad.h
+ * \brief StridedSliceGrad 算子 kernel 类定义（v0：单核标量实现，正确性优先）
+ *
+ * 语义（与 TensorFlow StridedSliceGrad 完全一致）：
+ *   1) y = zeros(shape)，shape 为输入 0 的**值**；
+ *   2) 按 TF ValidateStridedSliceOp 的规则把 (begin,end,strides) + 5 个 mask 归一化成
+ *      每个 dense 维的 (start, stride, size)；
+ *   3) 把 dy（按 processing_shape 扁平排布）散射到 y 的
+ *      (start_0 + k_0*stride_0, ..., start_{R-1} + k_{R-1}*stride_{R-1}) 位置。
+ *
+ * v0 实现要点（保底）：
+ *   - 只开 1 个核（Process 里 GetBlockIdx()!=0 直接返回），避免"先清零后散射"的跨核竞态；
+ *   - 纯标量 GM 读写（GlobalTensor::GetValue/SetValue），dy/y 按元素字节宽度位拷贝，
+ *     不区分 fp16/bf16/fp32，免去浮点类型与 Cast；
+ *   - dy 顺序遍历 + odometer（k_0..k_{R-1}）增量维护 y 偏移，热循环无除法/取模。
+ * 性能优化（多核按 dense 维 0 切分、向量化清零、连续段 DataCopy）留到 tune 阶段。
+ */
+
+#ifndef STRIDEDSLICEGRAD_H
+#define STRIDEDSLICEGRAD_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "strided_slice_grad_tiling_data.h"
+#include "strided_slice_grad_tiling_key.h"
+
+namespace NsStridedSliceGrad {
+
+using namespace AscendC;
+
+constexpr int32_t SSG_MAX_RANK = 16;
+constexpr int64_t SSG_MAX_ELEMS = (1LL << 31);
+
+template <typename RAW>
+class StridedSliceGrad {
+public:
+    __aicore__ inline StridedSliceGrad(){};
+
+    __aicore__ inline void Init(GM_ADDR shape, GM_ADDR begin, GM_ADDR end, GM_ADDR strides, GM_ADDR dy,
+                               GM_ADDR y, const StridedSliceGradTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline int64_t ReadValue(__gm__ int8_t* base, int64_t index, bool is64) const;
+    __aicore__ inline int64_t ReadShape(int64_t index) const;
+    __aicore__ inline int64_t ReadSlice(__gm__ int8_t* base, int64_t index) const;
+    __aicore__ inline void ResolveDense();
+
+private:
+    __gm__ int8_t* shapePtr_ = nullptr;
+    __gm__ int8_t* beginPtr_ = nullptr;
+    __gm__ int8_t* endPtr_ = nullptr;
+    __gm__ int8_t* stridesPtr_ = nullptr;
+    __gm__ RAW* dyPtr_ = nullptr;
+    GlobalTensor<RAW> dyGm_;
+    GlobalTensor<RAW> yGm_;
+
+    int64_t yTotal_ = 0;
+    int64_t dyTotal_ = 1;
+    int64_t baseY_ = 0;
+    int32_t rank_ = 0;
+    int32_t specLen_ = 0;
+    int32_t idxIs64_ = 0;    // begin/end/strides 的整型宽度
+    int32_t shapeIs64_ = 0;  // shape 的整型宽度（可能不同）
+
+    uint32_t beginMaskSpec_ = 0;
+    uint32_t endMaskSpec_ = 0;
+    uint32_t ellipsisMask_ = 0;
+    uint32_t newAxisMask_ = 0;
+    uint32_t shrinkMaskSpec_ = 0;
+
+    uint32_t denseBeginMask_ = 0;
+    uint32_t denseEndMask_ = 0;
+    uint32_t denseShrinkMask_ = 0;
+
+    int64_t shapeVal_[SSG_MAX_RANK];
+    int64_t denseBegin_[SSG_MAX_RANK];
+    int64_t denseEnd_[SSG_MAX_RANK];
+    int64_t denseStride_[SSG_MAX_RANK];
+    int64_t denseSize_[SSG_MAX_RANK];
+    int64_t yStride_[SSG_MAX_RANK];
+    int64_t stepY_[SSG_MAX_RANK];
+    int64_t cursor_[SSG_MAX_RANK];
+};
+
+template <typename RAW>
+__aicore__ inline int64_t StridedSliceGrad<RAW>::ReadValue(__gm__ int8_t* base, int64_t index, bool is64) const
+{
+    const uint32_t i = static_cast<uint32_t>(index);
+    if (is64) {
+        return static_cast<int64_t>((reinterpret_cast<__gm__ int64_t*>(base))[i]);
+    }
+    return static_cast<int64_t>((reinterpret_cast<__gm__ int32_t*>(base))[i]);
+}
+
+template <typename RAW>
+__aicore__ inline int64_t StridedSliceGrad<RAW>::ReadShape(int64_t index) const
+{
+    return ReadValue(shapePtr_, index, shapeIs64_ != 0);
+}
+
+template <typename RAW>
+__aicore__ inline int64_t StridedSliceGrad<RAW>::ReadSlice(__gm__ int8_t* base, int64_t index) const
+{
+    return ReadValue(base, index, idxIs64_ != 0);
+}
+
+template <typename RAW>
+__aicore__ inline void StridedSliceGrad<RAW>::Init(GM_ADDR shape, GM_ADDR begin, GM_ADDR end, GM_ADDR strides,
+                                                   GM_ADDR dy, GM_ADDR y,
+                                                   const StridedSliceGradTilingData* tilingData)
+{
+    shapePtr_ = reinterpret_cast<__gm__ int8_t*>(shape);
+    beginPtr_ = reinterpret_cast<__gm__ int8_t*>(begin);
+    endPtr_ = reinterpret_cast<__gm__ int8_t*>(end);
+    stridesPtr_ = reinterpret_cast<__gm__ int8_t*>(strides);
+    dyPtr_ = reinterpret_cast<__gm__ RAW*>(dy);
+
+    yTotal_ = tilingData->yTotal;
+    rank_ = tilingData->rank;
+    specLen_ = tilingData->specLen;
+    idxIs64_ = tilingData->idxIs64;
+    shapeIs64_ = tilingData->shapeIs64;
+    beginMaskSpec_ = static_cast<uint32_t>(tilingData->beginMask);
+    endMaskSpec_ = static_cast<uint32_t>(tilingData->endMask);
+    ellipsisMask_ = static_cast<uint32_t>(tilingData->ellipsisMask);
+    newAxisMask_ = static_cast<uint32_t>(tilingData->newAxisMask);
+    shrinkMaskSpec_ = static_cast<uint32_t>(tilingData->shrinkMask);
+
+    denseBeginMask_ = 0;
+    denseEndMask_ = 0;
+    denseShrinkMask_ = 0;
+
+    yGm_.SetGlobalBuffer(reinterpret_cast<__gm__ RAW*>(y), static_cast<uint32_t>(yTotal_));
+    dyGm_.SetGlobalBuffer(dyPtr_, 1u);
+
+    if (rank_ > SSG_MAX_RANK || specLen_ > SSG_MAX_RANK - 1) {
+        return;  // 非法 rank：Process 里什么都不做（防御）
+    }
+    ResolveDense();
+}
+
+// 把稀疏 spec + mask 归一化成 dense 的 (begin/stride/size)，逐行对齐 TF ValidateStridedSliceOp。
+template <typename RAW>
+__aicore__ inline void StridedSliceGrad<RAW>::ResolveDense()
+{
+    // Step 1: 统计 ellipsis 与其后的 new_axis
+    bool ellipsisSeen = false;
+    int64_t numAddAfterEllipsis = 0;
+    for (int32_t i = 0; i < specLen_; ++i) {
+        const uint32_t bit = static_cast<uint32_t>(1u << i);
+        if (ellipsisSeen && ((newAxisMask_ & bit) != 0u)) {
+            numAddAfterEllipsis += 1;
+        }
+        if ((ellipsisMask_ & bit) != 0u) {
+            ellipsisSeen = true;
+        }
+    }
+    // 没有 ellipsis 时在末尾补一个（TF 同款做法）
+    uint32_t effectiveEllipsis = ellipsisMask_;
+    int32_t sparseDims = specLen_;
+    if (!ellipsisSeen) {
+        effectiveEllipsis |= static_cast<uint32_t>(1u << specLen_);
+        sparseDims += 1;
+    }
+
+    // Step 2: 展开成 dense spec（ellipsis 覆盖的维 = 整维切片；new_axis 不影响扁平布局）
+    int64_t fullIndex = 0;
+    for (int32_t i = 0; i < sparseDims; ++i) {
+        const uint32_t bit = static_cast<uint32_t>(1u << i);
+        if ((effectiveEllipsis & bit) != 0u) {
+            int64_t nextIndex = static_cast<int64_t>(rank_) - static_cast<int64_t>(sparseDims - i) + 1 +
+                                numAddAfterEllipsis;
+            if (nextIndex > static_cast<int64_t>(rank_)) {
+                nextIndex = static_cast<int64_t>(rank_);
+            }
+            for (; fullIndex < nextIndex; ++fullIndex) {
+                denseBegin_[fullIndex] = 0;
+                denseEnd_[fullIndex] = 0;
+                denseStride_[fullIndex] = 1;
+                denseBeginMask_ |= static_cast<uint32_t>(1u << fullIndex);
+                denseEndMask_ |= static_cast<uint32_t>(1u << fullIndex);
+            }
+        } else if ((newAxisMask_ & bit) != 0u) {
+            continue;
+        } else {
+            if (fullIndex >= static_cast<int64_t>(rank_)) {
+                break;
+            }
+            denseBegin_[fullIndex] = ReadSlice(beginPtr_, i);
+            denseEnd_[fullIndex] = ReadSlice(endPtr_, i);
+            denseStride_[fullIndex] = ReadSlice(stridesPtr_, i);
+            if ((beginMaskSpec_ & bit) != 0u) {
+                denseBeginMask_ |= static_cast<uint32_t>(1u << fullIndex);
+            }
+            if ((endMaskSpec_ & bit) != 0u) {
+                denseEndMask_ |= static_cast<uint32_t>(1u << fullIndex);
+            }
+            if ((shrinkMaskSpec_ & bit) != 0u) {
+                denseShrinkMask_ |= static_cast<uint32_t>(1u << fullIndex);
+            }
+            fullIndex += 1;
+        }
+    }
+
+    // Step 3: 逐维把 begin/end 归一化（负索引回绕 + clamp），算出 size 与 y 偏移
+    for (int32_t i = 0; i < rank_; ++i) {
+        const int64_t dimSize = ReadShape(i);
+        shapeVal_[i] = dimSize;
+        int64_t stride = denseStride_[i];
+        if (stride == 0) {
+            stride = 1;  // TF 对 0 stride 报错，这里兜底
+        }
+        const bool shrink = ((denseShrinkMask_ >> i) & 1u) != 0u;
+        const int64_t vr0 = (stride > 0) ? 0 : -1;
+        const int64_t vr1 = (stride > 0) ? dimSize : dimSize - 1;
+        int64_t begin = 0;
+        int64_t end = 0;
+        if (shrink) {
+            const int64_t raw = denseBegin_[i];
+            begin = (raw < 0) ? dimSize + raw : raw;
+            if (begin < 0) {
+                begin = 0;
+            }
+            if (begin >= dimSize) {
+                begin = (dimSize > 0) ? dimSize - 1 : 0;
+            }
+            end = begin + 1;
+            stride = 1;
+        } else {
+            if (((denseBeginMask_ >> i) & 1u) != 0u) {
+                begin = (stride > 0) ? vr0 : vr1;
+            } else {
+                const int64_t raw = denseBegin_[i];
+                const int64_t x = (raw < 0) ? dimSize + raw : raw;
+                begin = (x < vr0) ? vr0 : ((x > vr1) ? vr1 : x);
+            }
+            if (((denseEndMask_ >> i) & 1u) != 0u) {
+                end = (stride > 0) ? vr1 : vr0;
+            } else {
+                const int64_t raw = denseEnd_[i];
+                const int64_t x = (raw < 0) ? dimSize + raw : raw;
+                end = (x < vr0) ? vr0 : ((x > vr1) ? vr1 : x);
+            }
+        }
+        denseBegin_[i] = begin;
+        denseStride_[i] = stride;
+
+        const int64_t interval = end - begin;
+        int64_t size = 0;
+        if (interval != 0 && ((interval < 0) == (stride < 0))) {
+            // TF 的截断除法 + 余数判断（interval 与 stride 同号时结果非负）
+            size = interval / stride + (((interval % stride) != 0) ? 1 : 0);
+            if (size < 0) {
+                size = -size;
+            }
+        }
+        denseSize_[i] = size;
+    }
+
+    // Step 4: y 的扁平步长、起始偏移、每维增量，以及 dy 元素总数
+    int64_t stride = 1;
+    for (int32_t i = rank_ - 1; i >= 0; --i) {
+        yStride_[i] = stride;
+        stride *= shapeVal_[i];
+    }
+    baseY_ = 0;
+    dyTotal_ = 1;
+    for (int32_t i = 0; i < rank_; ++i) {
+        baseY_ += denseBegin_[i] * yStride_[i];
+        stepY_[i] = denseStride_[i] * yStride_[i];
+        cursor_[i] = 0;
+        dyTotal_ *= denseSize_[i];
+    }
+    if (dyTotal_ > SSG_MAX_ELEMS || dyTotal_ < 0) {
+        dyTotal_ = 0;
+    }
+    dyGm_.SetGlobalBuffer(dyPtr_, static_cast<uint32_t>(dyTotal_));
+}
+
+template <typename RAW>
+__aicore__ inline void StridedSliceGrad<RAW>::Process()
+{
+    if (GetBlockIdx() != 0) {
+        return;
+    }
+    if (rank_ > SSG_MAX_RANK || specLen_ > SSG_MAX_RANK - 1) {
+        return;
+    }
+    // 1) y 清零（单核标量；tune 阶段改多核 + 向量化）
+    for (int64_t i = 0; i < yTotal_; ++i) {
+        yGm_.SetValue(static_cast<uint32_t>(i), static_cast<RAW>(0));
+    }
+    // 2) dy 顺序遍历，odometer 增量维护 y 偏移，写入散射位置
+    if (dyTotal_ <= 0 || rank_ < 0) {
+        return;
+    }
+    int64_t yOff = baseY_;
+    int64_t flat = 0;
+    while (flat < dyTotal_) {
+        yGm_.SetValue(static_cast<uint32_t>(yOff), dyGm_.GetValue(static_cast<uint32_t>(flat)));
+        flat += 1;
+        for (int32_t d = rank_ - 1; d >= 0; --d) {
+            if (cursor_[d] + 1 < denseSize_[d]) {
+                cursor_[d] += 1;
+                yOff += stepY_[d];
+                break;
+            }
+            yOff -= cursor_[d] * stepY_[d];
+            cursor_[d] = 0;
+        }
+    }
+}
+
+} // namespace NsStridedSliceGrad
+#endif // STRIDEDSLICEGRAD_H

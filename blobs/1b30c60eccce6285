@@ -1,0 +1,223 @@
+/*!
+ * \file p_relu_grad_update_tiling.cpp
+ * \brief PReluGradUpdate 算子 Tiling 实现
+ */
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/p_relu_grad_update_tiling_data.h"
+#include "../op_kernel/p_relu_grad_update_tiling_key.h"
+
+namespace optiling {
+
+using Ops::Base::CeilDiv;
+using Ops::Base::CeilAlign;
+using Ops::Base::FloorDiv;
+using Ops::Base::FloorAlign;
+using Ops::Base::GetUbBlockSize;
+
+constexpr uint32_t WS_SYS_SIZE = 0U;
+constexpr int64_t TYPE_SIZE = 4;
+constexpr int64_t MIN_SPLIT_THRESHOLD = 1024;
+
+// UB 预留：部分空间用于 TQue/TBuf 的块对齐与系统开销，避免 UB 申请恰好打满
+constexpr int64_t UB_RESERVED_SIZE = 8192;
+// 通道块 < 该阈值时按周期模板切分（tile 内可跨多个通道块），否则按单通道块切分
+constexpr int64_t SMALL_INNER_THRESHOLD = 256;
+// ubFactor 的元素粒度对齐，保证每个 buffer 的字节数按 32B 对齐
+constexpr int64_t TILE_ELEM_ALIGN = 64;
+// 向量指令操作数起始地址要求 32B 对齐，fp32 权重模板下 32B == 8 个元素
+constexpr int64_t PATTERN_ALIGN_ELEM = 8;
+// kernel 侧 UB 占用系数：4 个 TQue（grads/features/dx/update）× BUFFER_NUM(2) = 8 份 dtype 数据
+constexpr int64_t QUEUE_BUFFER_TIMES = 8;
+// kernel 侧 fp32 中间 buffer 个数（gF/fF/tF/uF），float 通路可少用，这里按最大占用预留
+constexpr int64_t FLOAT_TMP_BUFFER_NUM = 4;
+// Compare/Select 掩码按元素 1 字节预留
+constexpr int64_t MASK_BYTES_PER_ELEM = 1;
+
+static const gert::Shape g_vec_1_shape = {1};
+
+static inline const gert::Shape EnsureNotScalar(const gert::Shape& in_shape) {
+    if (in_shape.GetDimNum() == 0) {
+        return g_vec_1_shape;
+    }
+    return in_shape;
+}
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    currentWorkspace[0] = WS_SYS_SIZE;
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus PReluGradUpdateTilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize;
+    int64_t coreNum;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+
+    OP_CHECK_IF(
+        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    PReluGradUpdateTilingData* tiling = context->GetTilingData<PReluGradUpdateTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+
+    // dx 与 grads 同形、update 与 features 同形，元素总数按 features 计算即可
+    auto featuresShapePtr = context->GetInputShape(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, featuresShapePtr);
+    gert::Shape featuresShape = EnsureNotScalar(featuresShapePtr->GetStorageShape());
+
+    int64_t totalNum = 1;
+    for (size_t i = 0; i < featuresShape.GetDimNum(); ++i) {
+        int64_t dim = featuresShape.GetDim(i);
+        if (dim <= 0) {
+            // 空 tensor 或运行时动态维（-1）：按空 tensor 处理，kernel 侧直接返回
+            totalNum = 0;
+            break;
+        }
+        totalNum *= dim;
+    }
+
+    // weights 形状为 [C]，按 [1, C, 1, ...] 沿 features 的第 1 维广播：
+    //   C     = features.shape[1]
+    //   inner = prod(features.shape[2:])，即同一个权重连续覆盖的元素个数
+    int64_t channelNum = 1;
+    int64_t innerSize = (totalNum > 0) ? totalNum : 1;
+    if (featuresShape.GetDimNum() >= 2) {
+        channelNum = (featuresShape.GetDim(1) > 0) ? featuresShape.GetDim(1) : 1;
+        innerSize = 1;
+        for (size_t i = 2; i < featuresShape.GetDimNum(); ++i) {
+            innerSize *= (featuresShape.GetDim(i) > 0) ? featuresShape.GetDim(i) : 0;
+        }
+        if (innerSize <= 0) {
+            innerSize = 1;
+        }
+    }
+
+    // 根据输入 dtype 选择 tilingKey：MODE_0 承载 float16/bfloat16（运行期用 dataType 再分派），
+    // MODE_1 承载 float32
+    int64_t dataType = PRELUGRADUPDATE_DTYPE_FP32;
+    int64_t typeSize = 4;
+    uint64_t tilingKey = GET_TPL_TILING_KEY(PRELUGRADUPDATE_TPL_SCH_MODE_1);
+    auto inputDesc = context->GetInputDesc(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, inputDesc);
+    ge::DataType inputDtype = inputDesc->GetDataType();
+    if (inputDtype == ge::DT_FLOAT16) {
+        dataType = PRELUGRADUPDATE_DTYPE_FP16;
+        typeSize = 2;
+        tilingKey = GET_TPL_TILING_KEY(PRELUGRADUPDATE_TPL_SCH_MODE_0);
+    } else if (inputDtype == ge::DT_BF16) {
+        dataType = PRELUGRADUPDATE_DTYPE_BF16;
+        typeSize = 2;
+        tilingKey = GET_TPL_TILING_KEY(PRELUGRADUPDATE_TPL_SCH_MODE_0);
+    }
+
+    if (totalNum <= 0) {
+        tiling->totalNum = 0;
+        tiling->blockFactor = 0;
+        tiling->ubFactor = 0;
+        tiling->channelNum = channelNum;
+        tiling->innerSize = innerSize;
+        tiling->dataType = dataType;
+        tiling->mode = PRELUGRADUPDATE_MODE_ROW;
+        context->SetBlockDim(1);
+        context->SetTilingKey(tilingKey);
+        return ge::GRAPH_SUCCESS;
+    }
+
+    // 每个元素在 UB 上的字节开销：8 份 dtype 数据 + 4 份 fp32 中间结果 + 1 字节掩码
+    const int64_t bytesPerElem =
+        QUEUE_BUFFER_TIMES * typeSize + FLOAT_TMP_BUFFER_NUM * static_cast<int64_t>(sizeof(float)) +
+        MASK_BYTES_PER_ELEM;
+    const int64_t availUb = static_cast<int64_t>(ubSize) - UB_RESERVED_SIZE;
+    int64_t capacity = availUb / bytesPerElem;
+    capacity = capacity / TILE_ELEM_ALIGN * TILE_ELEM_ALIGN;
+    if (capacity < TILE_ELEM_ALIGN) {
+        capacity = TILE_ELEM_ALIGN;
+    }
+
+    int64_t period = channelNum * innerSize;
+    int64_t ubFactor = capacity;
+    int64_t mode = PRELUGRADUPDATE_MODE_ROW;
+    if (innerSize < SMALL_INNER_THRESHOLD && innerSize % PATTERN_ALIGN_ELEM == 0 && period > 0) {
+        // 通道块很小（如 2 维输入 inner == 1）时，若仍按单通道块切分，向量指令长度会退化到
+        // 几个元素，吞吐极差。此时把 C*inner 作为一个周期，在 UB 中预构造 fp32 权重模板，
+        // 一个 tile 覆盖若干个完整周期，每个周期一条 Mul，向量长度恢复到 ubFactor 量级。
+        int64_t patBytes = period * static_cast<int64_t>(sizeof(float));
+        patBytes = (patBytes + 31) / 32 * 32;
+        int64_t capacityPat = (availUb - patBytes) / bytesPerElem;
+        if (capacityPat >= period) {
+            ubFactor = capacityPat / period * period;
+            mode = PRELUGRADUPDATE_MODE_PATTERN;
+        }
+    }
+
+    // 切分方式：
+    //   PATTERN 模式：以“一个周期（C*inner）”为单位均分，保证每个核的起始相位为 0；
+    //   ROW 模式：按元素数均分，允许通道块被核边界切开（kernel 会先补齐到通道块尾部再走整块），
+    //             这样即使通道块很大、通道数很少，也能把计算摊到所有核上。
+    int64_t blockFactor = 0;
+    int64_t blockDim = 1;
+    if (mode == PRELUGRADUPDATE_MODE_PATTERN) {
+        int64_t units = totalNum / period;
+        if (units <= 0) {
+            units = 1;
+        }
+        int64_t unitsPerCore = CeilDiv(units, coreNum);
+        blockFactor = unitsPerCore * period;
+        blockDim = CeilDiv(units, unitsPerCore);
+    } else {
+        blockFactor = CeilDiv(totalNum, coreNum);
+        blockDim = CeilDiv(totalNum, blockFactor);
+    }
+    if (blockDim < 1) {
+        blockDim = 1;
+    }
+    if (blockDim > coreNum) {
+        blockDim = coreNum;
+    }
+
+    tiling->totalNum = totalNum;
+    tiling->blockFactor = blockFactor;
+    tiling->ubFactor = ubFactor;
+    tiling->channelNum = channelNum;
+    tiling->innerSize = innerSize;
+    tiling->dataType = dataType;
+    tiling->mode = mode;
+
+    context->SetBlockDim(static_cast<uint32_t>(blockDim));
+    context->SetTilingKey(tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForPReluGradUpdate([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct PReluGradUpdateCompileInfo {};
+
+IMPL_OP_OPTILING(PReluGradUpdate).Tiling(PReluGradUpdateTilingFunc).TilingParse<PReluGradUpdateCompileInfo>(TilingParseForPReluGradUpdate);
+
+} // namespace optiling

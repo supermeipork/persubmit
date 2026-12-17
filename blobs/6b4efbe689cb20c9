@@ -1,0 +1,50 @@
+/*!
+ * \file strided_slice_grad.cpp
+ * \brief StridedSliceGrad 算子 kernel 入口
+ *
+ * tilingKey 只保留一路（MODE_0）：dy 的 dtype 不参与模板 tilingKey 分组，
+ * 而是由 tiling 下发的 dyType（0=fp16 / 1=bf16 / 2=fp32）在运行期三选一实例化。
+ * 这样做的原因：本版本运行期按 kernelList 注册函数句柄时只暴露 entry 0，
+ * 若把 fp32 放在第二个 tilingKey 上会出现 "GetFuncHandleByEntry ... funcEntry=1 is invalid"；
+ * 单 key + 运行期分支既能覆盖全部 dtype，又避开了该限制（同仓 PReluGradUpdate 亦采用此思路）。
+ * 索引张量（shape/begin/end/strides）的 int32 / int64 同样由 idxIsInt64 在运行期区分。
+ */
+
+#include "strided_slice_grad.h"
+
+enum class StridedSliceGradTilingKey : uint32_t
+{
+    TILING_KEY_STRIDEDSLICEGRAD_MODE_0 = 0,
+    TILING_KEY_STRIDEDSLICEGRAD_MODE_1 = 1,
+};
+
+template <uint32_t schMode>
+__global__ __aicore__ void strided_slice_grad(GM_ADDR shape, GM_ADDR begin, GM_ADDR end, GM_ADDR strides, GM_ADDR dy, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+{
+    REGISTER_TILING_DEFAULT(StridedSliceGradTilingData);
+    GET_TILING_DATA_WITH_STRUCT(StridedSliceGradTilingData, tilingData, tiling);
+    if constexpr (schMode == static_cast<uint32_t>(StridedSliceGradTilingKey::TILING_KEY_STRIDEDSLICEGRAD_MODE_0)) {
+        // dy 的 dtype 在运行期选择：0 = float16，1 = bfloat16，2 = float32
+        if (tilingData.dyType == 2) {
+            NsStridedSliceGrad::StridedSliceGrad<float> op;
+            op.Init(shape, begin, end, strides, dy, y, &tilingData);
+            op.Process();
+        } else if (tilingData.dyType == 1) {
+            NsStridedSliceGrad::StridedSliceGrad<bfloat16_t> op;
+            op.Init(shape, begin, end, strides, dy, y, &tilingData);
+            op.Process();
+        } else {
+            NsStridedSliceGrad::StridedSliceGrad<half> op;
+            op.Init(shape, begin, end, strides, dy, y, &tilingData);
+            op.Process();
+        }
+    }
+    if constexpr (schMode == static_cast<uint32_t>(StridedSliceGradTilingKey::TILING_KEY_STRIDEDSLICEGRAD_MODE_1)) {
+        // 预留通路：当前 tiling 不下发该 key（见文件头说明）
+        NsStridedSliceGrad::StridedSliceGrad<float> op;
+        op.Init(shape, begin, end, strides, dy, y, &tilingData);
+        op.Process();
+    }
+}
+
+

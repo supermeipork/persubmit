@@ -1,0 +1,30 @@
+/*!
+ * \file multilabel_margin_loss_tiling_data.h
+ * \brief tiling data struct
+ *
+ * host 侧 tiling 与 kernel 侧共用本结构，字段全部使用 int64_t，
+ * 便于 UT 直接按整数序列比对 tiling 结果。
+ */
+
+#ifndef _MULTILABELMARGINLOSS_TILING_DATA_H_
+#define _MULTILABELMARGINLOSS_TILING_DATA_H_
+
+#include <cstdint>
+
+/* host / kernel 共用的容量常量，保证两侧 UB 预算完全一致 */
+constexpr int64_t MML_ALIGN_ELEM = 8;        /* 32B / 4B */
+constexpr int64_t MML_MAX_CHUNK = 8192;      /* 单次向量循环处理的最大元素数 */
+constexpr int64_t MML_MAX_TGT_CHUNK = 2048;  /* target 行分块搬运的元素数 */
+constexpr int64_t MML_UB_RESERVE = 8192;     /* UB 预留字节数 */
+
+struct MultilabelMarginLossTilingData {
+    int64_t totalRows = 0;    /* N：样本数 */
+    int64_t classNum = 0;     /* C：类别数 */
+    int64_t targetNum = 0;    /* K：target 每行长度 */
+    int64_t rowsPerCore = 0;  /* 每核处理的样本数 */
+    int64_t chunkSize = 0;    /* 类别维度分块大小（2 的幂，>= 8） */
+    int64_t targetChunk = 0;  /* target 行分块大小 */
+    int64_t reduction = 0;    /* 0=none 1=mean 2=sum */
+    int64_t isBf16 = 0;       /* 1 表示 x 为 bfloat16 */
+};
+#endif

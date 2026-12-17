@@ -1,0 +1,154 @@
+/*!
+ * \file strided_slice_grad_tiling.cpp
+ * \brief StridedSliceGrad 算子 Tiling 实现
+ *
+ * v0（保底正确性优先）：host 只算"输出元素总数 + rank + spec 长度 + dtype 标记 + 5 个 mask"，
+ * 具体切片参数（ellipsis/new_axis/shrink/mask 的 dense 化）由 kernel 从 GM 读取
+ * shape/begin/end/strides 的值后在 device 侧推导，避免 host 侧多路值依赖。
+ */
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/strided_slice_grad_tiling_data.h"
+#include "../op_kernel/strided_slice_grad_tiling_key.h"
+
+namespace optiling {
+
+constexpr uint32_t WS_SYS_SIZE = 0U;
+constexpr int64_t SSG_MAX_RANK = 16;  // 与 op_kernel 的 SSG_MAX_RANK 对齐
+constexpr int64_t SSG_MAX_ELEMS = (1LL << 31);  // 标量循环 + uint32 GM 索引的保守上限
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    currentWorkspace[0] = WS_SYS_SIZE;
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus StridedSliceGradTilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize = 0;
+    int64_t coreNum = 0;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+    OP_CHECK_IF(
+        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    StridedSliceGradTilingData* tilingData = context->GetTilingData<StridedSliceGradTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tilingData);
+
+    // 输出 shape 由 infershape 读 shape 的值算出，这里直接取（tiling 侧免值依赖声明）。
+    // 注意：真机 CANN 的 TilingContext::GetOutputShape() 返回 const gert::StorageShape*，
+    // 要再取 GetStorageShape() 才是 gert::Shape（不是 Shape*）。
+    auto* yStorage = context->GetOutputShape(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, yStorage);
+    const gert::Shape& yShape = yStorage->GetStorageShape();
+    const size_t rank = yShape.GetDimNum();
+    OP_CHECK_IF(
+        static_cast<int64_t>(rank) > SSG_MAX_RANK,
+        OP_LOGE(context, "rank %zu exceeds supported %ld", rank, static_cast<long>(SSG_MAX_RANK)),
+        return ge::GRAPH_FAILED);
+
+    int64_t yTotal = 1;
+    for (size_t i = 0; i < rank; ++i) {
+        const int64_t dim = yShape.GetDim(i);
+        OP_CHECK_IF(
+            dim < 0,
+            OP_LOGE(context, "output shape dim %zu is unknown (-1); value-dependent shape unreadable", i),
+            return ge::GRAPH_FAILED);
+        if (dim == 0) {
+            yTotal = 0;
+            break;
+        }
+        yTotal *= dim;
+        OP_CHECK_IF(
+            yTotal > SSG_MAX_ELEMS,
+            OP_LOGE(context, "output elements %ld exceed supported %ld", static_cast<long>(yTotal),
+                    static_cast<long>(SSG_MAX_ELEMS)),
+            return ge::GRAPH_FAILED);
+    }
+
+    auto* stridesShape = context->GetInputShape(3);
+    OP_CHECK_NULL_WITH_CONTEXT(context, stridesShape);
+    const int64_t specLen = stridesShape->GetStorageShape().GetShapeSize();
+    OP_CHECK_IF(
+        specLen < 0 || specLen > SSG_MAX_RANK - 1,
+        OP_LOGE(context, "specLen %ld unsupported (max %ld)", static_cast<long>(specLen), static_cast<long>(SSG_MAX_RANK - 1)),
+        return ge::GRAPH_FAILED);
+
+    auto shapeDesc = context->GetInputDesc(0);
+    auto dyDesc = context->GetInputDesc(4);
+    OP_CHECK_NULL_WITH_CONTEXT(context, shapeDesc);
+    OP_CHECK_NULL_WITH_CONTEXT(context, dyDesc);
+    const auto idxType = shapeDesc->GetDataType();
+    OP_CHECK_IF(
+        idxType != ge::DT_INT32 && idxType != ge::DT_INT64,
+        OP_LOGE(context, "shape/begin/end/strides must be int32/int64"),
+        return ge::GRAPH_FAILED);
+    const auto dataType = dyDesc->GetDataType();
+    int32_t dataBytes = 0;
+    if (dataType == ge::DT_FLOAT) {
+        dataBytes = 4;
+    } else if (dataType == ge::DT_FLOAT16 || dataType == ge::DT_BF16) {
+        dataBytes = 2;
+    } else {
+        OP_LOGE(context, "dy dtype unsupported");
+        return ge::GRAPH_FAILED;
+    }
+
+    int64_t maskValue[5] = {0, 0, 0, 0, 0};
+    const gert::RuntimeAttrs* attrs = context->GetAttrs();
+    OP_CHECK_NULL_WITH_CONTEXT(context, attrs);
+    for (size_t i = 0; i < 5; ++i) {
+        const int64_t* value = attrs->GetAttrPointer<int64_t>(i);
+        maskValue[i] = (value == nullptr) ? 0 : *value;
+    }
+
+    tilingData->yTotal = yTotal;
+    tilingData->beginMask = maskValue[0];
+    tilingData->endMask = maskValue[1];
+    tilingData->ellipsisMask = maskValue[2];
+    tilingData->newAxisMask = maskValue[3];
+    tilingData->shrinkMask = maskValue[4];
+    tilingData->rank = static_cast<int32_t>(rank);
+    tilingData->specLen = static_cast<int32_t>(specLen);
+    tilingData->idxIs64 = (idxType == ge::DT_INT64) ? 1 : 0;
+    tilingData->dataBytes = dataBytes;
+
+    // v0：单核标量实现（先保证正确性）。多核/向量化在 tune 阶段做。
+    context->SetBlockDim(1);
+
+    uint64_t tilingKey = (dataBytes == 4) ? GET_TPL_TILING_KEY(STRIDEDSLICEGRAD_TPL_SCH_MODE_1)
+                                          : GET_TPL_TILING_KEY(STRIDEDSLICEGRAD_TPL_SCH_MODE_0);
+    context->SetTilingKey(tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForStridedSliceGrad([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct StridedSliceGradCompileInfo {};
+
+IMPL_OP_OPTILING(StridedSliceGrad).Tiling(StridedSliceGradTilingFunc).TilingParse<StridedSliceGradCompileInfo>(TilingParseForStridedSliceGrad);
+
+} // namespace optiling

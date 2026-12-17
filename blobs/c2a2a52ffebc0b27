@@ -1,0 +1,181 @@
+/*!
+ * \file quant_update_scatter_tiling.cpp
+ * \brief QuantUpdateScatter 算子 Tiling 实现
+ *
+ * 任务模型：把「行任务」作为最小粒度。行任务 (p, k) 表示将 updates[p,k,:]
+ * 量化后写回 var[p, idx[p]+k, :]。任务总数 = updates.dim0 * updates.axis 轴大小。
+ * 多核按行任务均衡切分（floor + remainder），每个核独立处理一段连续任务。
+ */
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/quant_update_scatter_tiling_data.h"
+#include "../op_kernel/quant_update_scatter_tiling_key.h"
+
+namespace optiling {
+
+using Ops::Base::CeilDiv;
+using Ops::Base::CeilAlign;
+using Ops::Base::FloorDiv;
+using Ops::Base::FloorAlign;
+using Ops::Base::GetUbBlockSize;
+
+constexpr uint32_t WS_SYS_SIZE = 0U;
+constexpr int64_t TYPE_SIZE = 4;
+// 单行任务 UB 占用（元素口径）：队列 in/out 双缓冲 2*(2+1) + 计算临时 4+4 + scale/zero 缓存 2+4+2+4 ≈ 27 字节/元素
+// 保守按 32 字节/元素估算，W 上限 4096 时约 128KB，落在 192KB UB 内
+constexpr int64_t MAX_ROW_LEN = 4096;
+
+static const gert::Shape g_vec_1_shape = {1};
+
+static inline const gert::Shape EnsureNotScalar(const gert::Shape& in_shape) {
+    if (in_shape.GetDimNum() == 0) {
+        return g_vec_1_shape;
+    }
+    return in_shape;
+}
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    currentWorkspace[0] = WS_SYS_SIZE;
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus QuantUpdateScatterTilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize;
+    int64_t coreNum;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+
+    OP_CHECK_IF(
+        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    QuantUpdateScatterTilingData* tiling = context->GetTilingData<QuantUpdateScatterTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+
+    // ---- 输入 shape（CANN 9.1.0: GetInputShape 返回 StorageShape*）----
+    const gert::StorageShape* varShape = context->GetInputShape(0);
+    const gert::StorageShape* indicesShape = context->GetInputShape(1);
+    const gert::StorageShape* updatesShape = context->GetInputShape(2);
+    const gert::StorageShape* scalesShape = context->GetInputShape(3);
+    OP_CHECK_NULL_WITH_CONTEXT(context, varShape);
+    OP_CHECK_NULL_WITH_CONTEXT(context, indicesShape);
+    OP_CHECK_NULL_WITH_CONTEXT(context, updatesShape);
+    OP_CHECK_NULL_WITH_CONTEXT(context, scalesShape);
+
+    const gert::Shape varS = varShape->GetStorageShape();
+    const gert::Shape updS = updatesShape->GetStorageShape();
+    const int64_t ndim = updS.GetDimNum();
+    OP_CHECK_IF(ndim < 3, OP_LOGE(context, "updates ndim must >= 3"), return ge::GRAPH_FAILED);
+    OP_CHECK_IF(varS.GetDimNum() != ndim,
+                OP_LOGE(context, "var ndim != updates ndim"), return ge::GRAPH_FAILED);
+
+    // ---- 属性（axis 归一为倒数第 2 维，quant_axis 归一为最后一维）----
+    int64_t axis = -2;
+    if (context->GetAttr("axis") != nullptr) {
+        axis = context->GetAttr("axis")->GetValue<int64_t>();
+    }
+    int64_t quantAxis = -1;
+    if (context->GetAttr("quant_axis") != nullptr) {
+        quantAxis = context->GetAttr("quant_axis")->GetValue<int64_t>();
+    }
+    int64_t ax = (axis % ndim + ndim) % ndim;
+    int64_t qax = (quantAxis % ndim + ndim) % ndim;
+    OP_CHECK_IF(ax != ndim - 2,
+                OP_LOGE(context, "内置实现仅支持 axis == -2"), return ge::GRAPH_FAILED);
+    OP_CHECK_IF(qax != ndim - 1,
+                OP_LOGE(context, "内置实现仅支持 quant_axis == -1"), return ge::GRAPH_FAILED);
+    bool reciprocal = false;
+    if (context->GetAttr("reciprocal_scale") != nullptr) {
+        reciprocal = context->GetAttr("reciprocal_scale")->GetValue<bool>();
+    }
+
+    // ---- 维度参数 ----
+    const int64_t W = updS.GetDim(ndim - 1);      // 量化长度（最后一维）
+    const int64_t K = updS.GetDim(ndim - 2);      // 块大小（axis 轴）
+    const int64_t P = updS.GetDim(0);             // updates dim0 == indices 长度
+    const int64_t varAxis = varS.GetDim(ndim - 2);
+    const int64_t varSize = varS.GetShapeSize();
+
+    // ---- 合法性校验 ----
+    OP_CHECK_IF(W <= 0 || K <= 0 || P <= 0,
+                OP_LOGE(context, "invalid updates shape"), return ge::GRAPH_FAILED);
+    // 文档约束：updates 最后一维 32B 对齐（int8 输出行按 32B 搬运）
+    OP_CHECK_IF(W % 32 != 0,
+                OP_LOGE(context, "updates last dim must be 32B aligned"), return ge::GRAPH_FAILED);
+    OP_CHECK_IF(W > MAX_ROW_LEN,
+                OP_LOGE(context, "row length exceeds UB budget, need row-chunk tiling"), return ge::GRAPH_FAILED);
+    const gert::Shape idxS = indicesShape->GetStorageShape();
+    OP_CHECK_IF(idxS.GetShapeSize() != P,
+                OP_LOGE(context, "indices length != updates dim0"), return ge::GRAPH_FAILED);
+
+    // ---- 行任务切分（floor + remainder 均衡）----
+    const int64_t totalTasks = P * K;
+    int64_t blockDim = coreNum;
+    if (blockDim > totalTasks) {
+        blockDim = totalTasks;
+    }
+    if (blockDim <= 0) {
+        blockDim = 1;
+    }
+    const int64_t tasksPerCore = totalTasks / blockDim;
+    const int64_t taskRemainder = totalTasks % blockDim;
+
+    // ---- 填充 tiling ----
+    tiling->totalTasks = totalTasks;
+    tiling->tasksPerCore = tasksPerCore;
+    tiling->taskRemainder = taskRemainder;
+    tiling->updP = P;
+    tiling->updK = K;
+    tiling->updW = W;
+    tiling->varAxis = varAxis;
+    tiling->varSize = varSize;
+    const auto* indicesDesc = context->GetInputDesc(1);
+    tiling->indicesType = (indicesDesc != nullptr && indicesDesc->GetDataType() == ge::DT_INT64) ? 1 : 0;
+    tiling->reciprocal = reciprocal ? 1 : 0;
+
+    context->SetBlockDim(blockDim);
+
+    // ---- 根据 updates dtype 选择 tilingKey ----
+    uint64_t tilingKey;
+    const auto* updatesDesc = context->GetInputDesc(2);
+    if (updatesDesc != nullptr && updatesDesc->GetDataType() == ge::DT_BF16) {
+        tilingKey = GET_TPL_TILING_KEY(QUANTUPDATESCATTER_TPL_SCH_MODE_1);
+    } else {
+        tilingKey = GET_TPL_TILING_KEY(QUANTUPDATESCATTER_TPL_SCH_MODE_0);
+    }
+    context->SetTilingKey(tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForQuantUpdateScatter([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct QuantUpdateScatterCompileInfo {};
+
+IMPL_OP_OPTILING(QuantUpdateScatter).Tiling(QuantUpdateScatterTilingFunc).TilingParse<QuantUpdateScatterCompileInfo>(TilingParseForQuantUpdateScatter);
+
+} // namespace optiling

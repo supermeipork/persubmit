@@ -1,0 +1,27 @@
+/*!
+ * \file quant_update_scatter_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _QUANTUPDATESCATTER_TILING_DATA_H_
+#define _QUANTUPDATESCATTER_TILING_DATA_H_
+
+struct QuantUpdateScatterTilingData {
+    int64_t totalTasks = 0;    // 行任务总数 = updates.dim0 * 中间维乘积 * updates.axis 轴大小
+    int64_t tasksPerCore = 0;  // 每核基础行任务数（整除部分）
+    int64_t taskRemainder = 0; // 余数任务（前 taskRemainder 个核各多 1 个）
+    int64_t updP = 0;          // updates 第 1 维大小（== indices 长度）
+    int64_t updK = 0;          // updates axis 轴大小（块大小）
+    int64_t updW = 0;          // updates 最后一维大小（量化长度，无对齐/上限约束）
+    int64_t updMid = 1;        // updates 中间维乘积（dim1..dim(ndim-3)，var 与 updates 逐维对齐）
+    int64_t varAxis = 0;       // var 的 axis 轴大小（行数）
+    int64_t varSize = 0;       // var 总元素数（用于 GM 长度设置）
+    int64_t indicesType = 0;   // 0=int32, 1=int64
+    int64_t reciprocal = 0;    // 0=除以 scale, 1=乘以 1/scale
+    int64_t maxWChunk = 4096;  // 行内分块最大长度（UB 预算决定；W 任意大小均支持，W>maxWChunk 时分块）
+    // 兼容模板 UT 引用的旧字段（kernel/host 均未使用，保持默认值）
+    int64_t totalNum = 0;
+    int64_t blockFactor = 1;
+    int64_t ubFactor = 0;
+};
+#endif

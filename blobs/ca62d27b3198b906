@@ -1,0 +1,5 @@
+#ifndef _CONFUSIONTRANSPOSED_TILING_DATA_H_
+#define _CONFUSIONTRANSPOSED_TILING_DATA_H_
+#include <cstdint>
+struct ConfusionTransposeDTilingData { uint32_t table[128]; };
+#endif

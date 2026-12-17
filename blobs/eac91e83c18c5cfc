@@ -1,0 +1,549 @@
+/*!
+ * \file strided_slice_grad.h
+ * \brief StridedSliceGrad 算子 kernel 类定义
+ */
+
+#ifndef STRIDEDSLICEGRAD_H
+#define STRIDEDSLICEGRAD_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "strided_slice_grad_tiling_data.h"
+#include "strided_slice_grad_tiling_key.h"
+
+namespace NsStridedSliceGrad {
+
+using namespace AscendC;
+
+constexpr int32_t BUFFER_NUM = 2;
+// TF 的 StridedSliceGrad 只处理 rank<=8（HANDLE_DIM(1..8)），更高 rank 结果无定义，这里按上限开数组
+constexpr int64_t MAX_RANK = 8;
+
+/*!
+ * \brief StridedSliceGrad kernel
+ *
+ * 语义（与内置 TBE 算子 / TensorFlow StridedSliceGrad 一致，见 samples/reference.py）：
+ *      y = zeros(shape);  y[begin:end:strides] = dy
+ * 五个 mask（begin/end/ellipsis/new_axis/shrink）的语义逐条对齐 TF 的
+ * ValidateStridedSliceOp（裁剪规则、负 stride 的默认端点、shrink 丢弃维度、ellipsis 展开）。
+ *
+ * ---- 设计要点（性能/正确性取舍都写在这里）----
+ * 1) spec 解析必须放 kernel：begin/end/strides 是运行时“数据输入”，host 在 tiling/infershape
+ *    阶段拿不到设备侧的值（且声明数据依赖会把 D2H 拖进图编译），因此 kernel 自己用
+ *    GlobalTensor::GetValue 读这 4 个小张量（rank<=8，标量指令，开销可忽略）。
+ * 2) 行(row)切分：从最后一维往前找最长的“整维覆盖”后缀（start==0 && step==1 && count==dim），
+ *    该后缀 L 个元素在 y 上连续、在 dy 上也连续。于是 y 被切成 rows = totalNum/L 个 row，
+ *    每个 row 恰好落在分界维 b 的一个坐标上 —— 该 row 要么整行来自 dy（连续 L 个元素），
+ *    要么整行全 0。任意 stride 的散射就此化成“整行拷贝 / 整行清零”两种批量操作，
+ *    不需要逐元素求余/除法（那是 TBE 之外最容易被性能拖死的写法）。
+ * 3) 每个 row 只做 O(1) 标量维护：odometer 进位（只有被进位的那一维重算 phase/j）、
+ *    有效维计数 bad、dy 偏移 dyOff 增量叠加。连续多行若在 y 与 dy 上都连续，就合并成一次大 DMA。
+ * 4) 各核按 y 行区间切分，每个 y 元素只被一个核写一次 —— 因此既不依赖 y 的初值（不需要
+ *    先把整块 y 清零再回填），也不需要任何跨核同步。
+ * 5) 纯数据搬移，不做任何算术：fp16/fp32/bf16 走同一套字节级搬运，dtype 只影响字节宽度，
+ *    所以精度与 golden 逐位一致（没有舍入误差来源）。
+ */
+template <typename T, typename TIdx>
+class StridedSliceGrad {
+public:
+    __aicore__ inline StridedSliceGrad(){};
+
+    __aicore__ inline void Init(GM_ADDR shape, GM_ADDR begin, GM_ADDR end, GM_ADDR strides, GM_ADDR dy, GM_ADDR y, const StridedSliceGradTilingData* tilingData);
+    __aicore__ inline void Process();
+
+private:
+    __aicore__ inline bool ResolveSpec();
+    __aicore__ inline void GetPhaseAndIndex(int64_t coord, int64_t start, int64_t step, int64_t& phase, int64_t& idx) const;
+    __aicore__ inline bool IsDimValid(int64_t dim, int64_t phase, int64_t idx) const;
+    __aicore__ inline void CopyRows(int64_t yOffset, int64_t dyOffset, int64_t elemNum);
+    __aicore__ inline void ZeroRows(int64_t yOffset, int64_t elemNum);
+
+private:
+    TPipe pipe;
+    TQue<QuePosition::VECIN, BUFFER_NUM> inQueue_;   // dy -> UB
+    TQue<QuePosition::VECOUT, BUFFER_NUM> outQueue_; // UB -> y
+
+    GlobalTensor<T> dyGM_;
+    GlobalTensor<T> yGM_;
+    GlobalTensor<TIdx> shapeGM_;
+    GlobalTensor<TIdx> beginGM_;
+    GlobalTensor<TIdx> endGM_;
+    GlobalTensor<TIdx> stridesGM_;
+
+    int64_t totalNum_ = 0;
+    int64_t blockFactor_ = 0;
+    int64_t ubFactor_ = 0;
+    int64_t rank_ = 0;
+    int64_t specLen_ = 0;
+    int64_t beginMask_ = 0;
+    int64_t endMask_ = 0;
+    int64_t ellipsisMask_ = 0;
+    int64_t newAxisMask_ = 0;
+    int64_t shrinkAxisMask_ = 0;
+
+    // 解析后的逐维信息（dense 化后，长度恒为 rank_）
+    int64_t dims_[MAX_RANK] = {0};      // y 每一维的大小
+    int64_t start_[MAX_RANK] = {0};     // 该维起点（已裁剪 / 已规范化为正索引）
+    int64_t step_[MAX_RANK] = {0};      // 该维步长（可负）
+    int64_t count_[MAX_RANK] = {0};     // 该维在 dy 里的长度
+    int64_t dyStride_[MAX_RANK] = {0};  // 该维在 dy 里的元素步长（shrink 维为 0：dy 里不存在该维）
+    int64_t shrinkDim_[MAX_RANK] = {0}; // 1 表示该维被 shrink（在 dy 里被丢弃）
+};
+
+template <typename T, typename TIdx>
+__aicore__ inline void StridedSliceGrad<T, TIdx>::Init(GM_ADDR shape, GM_ADDR begin, GM_ADDR end, GM_ADDR strides, GM_ADDR dy, GM_ADDR y, const StridedSliceGradTilingData* tilingData)
+{
+    totalNum_ = tilingData->totalNum;
+    blockFactor_ = tilingData->blockFactor;
+    ubFactor_ = tilingData->ubFactor;
+    rank_ = tilingData->rank;
+    specLen_ = tilingData->specLen;
+    beginMask_ = tilingData->beginMask;
+    endMask_ = tilingData->endMask;
+    ellipsisMask_ = tilingData->ellipsisMask;
+    newAxisMask_ = tilingData->newAxisMask;
+    shrinkAxisMask_ = tilingData->shrinkAxisMask;
+
+    if (totalNum_ < 0) {
+        totalNum_ = 0;
+    }
+    if (rank_ < 0) {
+        rank_ = 0;
+    }
+    if (specLen_ < 0) {
+        specLen_ = 0;
+    }
+
+    dyGM_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(dy), totalNum_);
+    yGM_.SetGlobalBuffer(reinterpret_cast<__gm__ T*>(y), totalNum_);
+    shapeGM_.SetGlobalBuffer(reinterpret_cast<__gm__ TIdx*>(shape), rank_);
+    beginGM_.SetGlobalBuffer(reinterpret_cast<__gm__ TIdx*>(begin), specLen_);
+    endGM_.SetGlobalBuffer(reinterpret_cast<__gm__ TIdx*>(end), specLen_);
+    stridesGM_.SetGlobalBuffer(reinterpret_cast<__gm__ TIdx*>(strides), specLen_);
+
+    // 空 tensor 场景 host 会把 ubFactor 置 0，此处直接跳过 UB 申请
+    if (ubFactor_ <= 0) {
+        return;
+    }
+    int64_t typeBytes = ubFactor_ * static_cast<int64_t>(sizeof(T));
+    pipe.InitBuffer(inQueue_, BUFFER_NUM, typeBytes);
+    pipe.InitBuffer(outQueue_, BUFFER_NUM, typeBytes);
+}
+
+/*!
+ * \brief 读 spec 并规范化为逐维 (start, step, count)
+ *
+ * 逐条对齐 TF v2.15 ValidateStridedSliceOp：
+ *   - 无 ellipsis 时在 spec 末尾补一个“虚拟 ellipsis”，把剩余 y 维整维覆盖；
+ *   - ellipsis 展开维数 = min(R - (n - i) + 1 + 其后 new_axis 个数, R)；
+ *   - begin_mask: stride>0 取 0，stride<0 取 dim-1；end_mask: stride>0 取 dim，stride<0 取 -1；
+ *   - 未置 mask 时：负数先 +dim，再裁到 [0,dim]（stride>0）或 [-1,dim-1]（stride<0）；
+ *   - shrink 维只看 begin（当绝对索引、负数 +dim），且 stride<=0 直接非法；
+ *   - count = span/step + (span%step!=0)，span 与 step 异号或为 0 时 count=0。
+ *
+ * 返回 false 表示构造非法（TF 会报 InvalidArgument），此时不做任何写，保持 y 不变。
+ */
+template <typename T, typename TIdx>
+__aicore__ inline bool StridedSliceGrad<T, TIdx>::ResolveSpec()
+{
+    const int64_t r = rank_;
+    const int64_t n = specLen_;
+    // TF 用 32bit mask，spec 长度必须 <32；rank 上限 8
+    if (r > MAX_RANK || n >= 32) {
+        return false;
+    }
+
+    // y 的每一维大小来自 shape 输入的“值”
+    for (int64_t d = 0; d < r; ++d) {
+        int64_t v = static_cast<int64_t>(shapeGM_.GetValue(static_cast<uint64_t>(d)));
+        if (v < 0) {
+            return false;
+        }
+        dims_[d] = v;
+    }
+
+    // ---- 隐式 ellipsis ----
+    int64_t ellipsisPos = -1;
+    for (int64_t i = 0; i < n; ++i) {
+        if (((ellipsisMask_ >> i) & 1) != 0) {
+            ellipsisPos = i;
+            break;
+        }
+    }
+    int64_t specLoop = n;
+    if (ellipsisPos < 0) {
+        ellipsisPos = n; // 末尾虚拟 ellipsis
+        specLoop = n + 1;
+    }
+    int64_t newAxisAfterEllipsis = 0;
+    for (int64_t i = ellipsisPos + 1; i < n; ++i) {
+        if (((newAxisMask_ >> i) & 1) != 0) {
+            ++newAxisAfterEllipsis;
+        }
+    }
+
+    int64_t denseBegin[MAX_RANK] = {0};
+    int64_t denseEnd[MAX_RANK] = {0};
+    int64_t denseStep[MAX_RANK] = {1};
+    int64_t denseBeginMask[MAX_RANK] = {0};
+    int64_t denseEndMask[MAX_RANK] = {0};
+    int64_t denseShrink[MAX_RANK] = {0};
+
+    // ---- sparse spec -> dense（按 spec 顺序逐个消耗 y 维，new_axis 不消耗）----
+    int64_t full = 0;
+    for (int64_t i = 0; i < specLoop; ++i) {
+        if (i == ellipsisPos) {
+            int64_t next = r - (specLoop - i) + 1 + newAxisAfterEllipsis;
+            if (next > r) {
+                next = r;
+            }
+            if (next < full) {
+                next = full;
+            }
+            for (int64_t j = full; j < next; ++j) {
+                denseBegin[j] = 0;
+                denseEnd[j] = 0;
+                denseStep[j] = 1;
+                denseBeginMask[j] = 1;
+                denseEndMask[j] = 1;
+            }
+            full = next;
+        } else if (((newAxisMask_ >> i) & 1) != 0) {
+            // new_axis：dy 里多一个长度 1 的维，不消耗 y 维，也不影响 dy 的元素步长
+            continue;
+        } else {
+            if (full >= r) {
+                return false; // spec 项多于 y 维
+            }
+            denseBegin[full] = static_cast<int64_t>(beginGM_.GetValue(static_cast<uint64_t>(i)));
+            denseEnd[full] = static_cast<int64_t>(endGM_.GetValue(static_cast<uint64_t>(i)));
+            denseStep[full] = static_cast<int64_t>(stridesGM_.GetValue(static_cast<uint64_t>(i)));
+            denseBeginMask[full] = (beginMask_ >> i) & 1;
+            denseEndMask[full] = (endMask_ >> i) & 1;
+            denseShrink[full] = (shrinkAxisMask_ >> i) & 1;
+            ++full;
+        }
+    }
+    if (full != r) {
+        return false;
+    }
+
+    // ---- 规范化为 (start, step, count) ----
+    for (int64_t d = 0; d < r; ++d) {
+        const int64_t st = denseStep[d];
+        const int64_t dim = dims_[d];
+        if (st == 0) {
+            return false;
+        }
+        const int64_t validLo = (st > 0) ? 0 : -1;
+        const int64_t validHi = (st > 0) ? dim : (dim - 1);
+        int64_t b = denseBegin[d];
+        int64_t e = denseEnd[d];
+
+        if (denseShrink[d] != 0) {
+            if (st <= 0) {
+                return false; // shrink 只允许 stride>0
+            }
+            int64_t x = (b < 0) ? (b + dim) : b;
+            if (x < 0 || x >= dim) {
+                return false;
+            }
+            start_[d] = x;
+            step_[d] = 1;
+            count_[d] = 1;
+            shrinkDim_[d] = 1;
+        } else {
+            if (denseBeginMask[d] != 0) {
+                b = (st > 0) ? validLo : validHi;
+            } else {
+                b = (b < 0) ? (b + dim) : b;
+                b = (b < validLo) ? validLo : ((b > validHi) ? validHi : b);
+            }
+            if (denseEndMask[d] != 0) {
+                e = (st > 0) ? validHi : validLo;
+            } else {
+                e = (e < 0) ? (e + dim) : e;
+                e = (e < validLo) ? validLo : ((e > validHi) ? validHi : e);
+            }
+            const int64_t span = e - b;
+            int64_t cnt = 0;
+            if (span != 0 && ((span < 0) == (st < 0))) {
+                cnt = span / st + ((span % st != 0) ? 1 : 0);
+            }
+            start_[d] = b;
+            step_[d] = st;
+            count_[d] = cnt;
+        }
+    }
+
+    // dy 每一维的元素步长：spec 顺序 == y 维顺序（new_axis 长度为 1 不改变步长乘积），
+    // 于是从最内层往外累乘即可；shrink 维在 dy 里不存在，步长记 0（其 j 贡献恒为 0）。
+    int64_t cur = 1;
+    for (int64_t d = r - 1; d >= 0; --d) {
+        if (shrinkDim_[d] != 0) {
+            dyStride_[d] = 0;
+            continue;
+        }
+        dyStride_[d] = cur;
+        cur *= count_[d];
+    }
+    return true;
+}
+
+/*!
+ * \brief 由坐标求 (phase, j)：coord = start + j*step + phase，phase ∈ [0, |step|)
+ */
+template <typename T, typename TIdx>
+__aicore__ inline void StridedSliceGrad<T, TIdx>::GetPhaseAndIndex(int64_t coord, int64_t start, int64_t step, int64_t& phase, int64_t& idx) const
+{
+    const int64_t absStep = (step > 0) ? step : -step;
+    if (absStep <= 0) {
+        phase = 0;
+        idx = 0;
+        return;
+    }
+    const int64_t delta = coord - start;
+    int64_t ph = delta % absStep;
+    if (ph < 0) {
+        ph += absStep;
+    }
+    phase = ph;
+    idx = (delta - ph) / step; // (delta-ph) 必为 step 的整数倍，除法精确
+}
+
+template <typename T, typename TIdx>
+__aicore__ inline bool StridedSliceGrad<T, TIdx>::IsDimValid(int64_t dim, int64_t phase, int64_t idx) const
+{
+    return (count_[dim] > 0) && (phase == 0) && (idx >= 0) && (idx < count_[dim]);
+}
+
+/*!
+ * \brief 整行拷贝：从 dy 连续区搬到 y 连续区，按 ubFactor 分块，双缓冲流水
+ */
+template <typename T, typename TIdx>
+__aicore__ inline void StridedSliceGrad<T, TIdx>::CopyRows(int64_t yOffset, int64_t dyOffset, int64_t elemNum)
+{
+    // UB->UB 拷贝要求 32B 对齐长度；尾块向上取整多拷几个元素（不写回 GM，安全，因为 buffer 按 ubFactor 分配
+    // 且 ubFactor 是 32B 元素数整数倍）
+    constexpr int64_t ALIGN_ELEM = 32 / static_cast<int64_t>(sizeof(T));
+    int64_t done = 0;
+    while (done < elemNum) {
+        int64_t num = elemNum - done;
+        if (num > ubFactor_) {
+            num = ubFactor_;
+        }
+        const uint32_t byteLen = static_cast<uint32_t>(num * static_cast<int64_t>(sizeof(T)));
+        DataCopyExtParams copyParams{1, byteLen, 0, 0, 0};
+        DataCopyPadExtParams<T> padParams{false, 0, 0, 0};
+
+        LocalTensor<T> inLocal = inQueue_.AllocTensor<T>();
+        DataCopyPad(inLocal, dyGM_[dyOffset + done], copyParams, padParams);
+        inQueue_.EnQue(inLocal);
+
+        inLocal = inQueue_.DeQue<T>();
+        LocalTensor<T> outLocal = outQueue_.AllocTensor<T>();
+        int64_t alignNum = (num + ALIGN_ELEM - 1) / ALIGN_ELEM * ALIGN_ELEM;
+        if (alignNum > ubFactor_) {
+            alignNum = num;
+        }
+        DataCopy(outLocal, inLocal, static_cast<uint32_t>(alignNum));
+        outQueue_.EnQue(outLocal);
+        inQueue_.FreeTensor(inLocal);
+
+        outLocal = outQueue_.DeQue<T>();
+        DataCopyPad(yGM_[yOffset + done], outLocal, copyParams);
+        outQueue_.FreeTensor(outLocal);
+        done += num;
+    }
+}
+
+/*!
+ * \brief 整行清零：按位宽清零（half/bf16=2B、float=4B），全 0 位模式与 dtype 无关
+ */
+template <typename T, typename TIdx>
+__aicore__ inline void StridedSliceGrad<T, TIdx>::ZeroRows(int64_t yOffset, int64_t elemNum)
+{
+    int64_t done = 0;
+    while (done < elemNum) {
+        int64_t num = elemNum - done;
+        if (num > ubFactor_) {
+            num = ubFactor_;
+        }
+        const uint32_t byteLen = static_cast<uint32_t>(num * static_cast<int64_t>(sizeof(T)));
+        DataCopyExtParams copyParams{1, byteLen, 0, 0, 0};
+
+        // 清零长度按 32B 向上补齐（只多写 UB，不写 GM）：MTE3 搬出时会按 32B 粒度读 UB，
+        // 补齐区是确定性的 0，避免尾部填充读到上一轮的脏数据
+        constexpr int64_t ALIGN_ELEM = 32 / static_cast<int64_t>(sizeof(T));
+        int64_t fillNum = (num + ALIGN_ELEM - 1) / ALIGN_ELEM * ALIGN_ELEM;
+        if (fillNum > ubFactor_) {
+            fillNum = num;
+        }
+
+        LocalTensor<T> outLocal = outQueue_.AllocTensor<T>();
+        if constexpr (sizeof(T) == 2) {
+            Duplicate(outLocal.template ReinterpretCast<int16_t>(), static_cast<int16_t>(0), static_cast<uint32_t>(fillNum));
+        } else {
+            Duplicate(outLocal.template ReinterpretCast<int32_t>(), static_cast<int32_t>(0), static_cast<uint32_t>(fillNum));
+        }
+        outQueue_.EnQue(outLocal);
+
+        outLocal = outQueue_.DeQue<T>();
+        DataCopyPad(yGM_[yOffset + done], outLocal, copyParams);
+        outQueue_.FreeTensor(outLocal);
+        done += num;
+    }
+}
+
+template <typename T, typename TIdx>
+__aicore__ inline void StridedSliceGrad<T, TIdx>::Process()
+{
+    if (totalNum_ <= 0 || ubFactor_ <= 0 || blockFactor_ <= 0) {
+        return;
+    }
+    if (!ResolveSpec()) {
+        return; // 非法 spec：TF 同样不产出有效结果
+    }
+
+    // ---- 行切分：最长“整维覆盖”后缀 ----
+    int64_t fullTail = 0;
+    for (int64_t d = rank_ - 1; d >= 0; --d) {
+        if (start_[d] == 0 && step_[d] == 1 && count_[d] == dims_[d]) {
+            ++fullTail;
+        } else {
+            break;
+        }
+    }
+    const int64_t dSplit = rank_ - fullTail;
+    const int64_t b = dSplit - 1; // 分界维；-1 表示整个 y 就是一行
+    int64_t rowLen = 1;
+    for (int64_t d = dSplit; d < rank_; ++d) {
+        if (dims_[d] <= 0) {
+            return;
+        }
+        rowLen *= dims_[d];
+    }
+    if (rowLen <= 0) {
+        return;
+    }
+    const int64_t rows = totalNum_ / rowLen;
+
+    // ---- 本核负责的 y 行区间：按元素区间向上取整到行边界，保证每个元素恰好被一个核写 ----
+    const int64_t blockIdx = static_cast<int64_t>(GetBlockIdx());
+    int64_t lo = blockIdx * blockFactor_;
+    if (lo >= totalNum_) {
+        return;
+    }
+    int64_t hi = lo + blockFactor_;
+    if (hi > totalNum_) {
+        hi = totalNum_;
+    }
+    int64_t rowLo = (lo + rowLen - 1) / rowLen;
+    int64_t rowHi = (hi + rowLen - 1) / rowLen;
+    if (rowHi > rows) {
+        rowHi = rows;
+    }
+    if (rowLo >= rowHi) {
+        return;
+    }
+
+    // ---- 起始行状态：坐标分解 + 每维 (phase, j) + 无效维计数 + dy 偏移 ----
+    int64_t coord[MAX_RANK] = {0};
+    int64_t phase[MAX_RANK] = {0};
+    int64_t jIdx[MAX_RANK] = {0};
+    int64_t rem = rowLo;
+    for (int64_t d = b; d >= 0; --d) {
+        if (dims_[d] <= 0) {
+            return;
+        }
+        coord[d] = rem % dims_[d];
+        rem /= dims_[d];
+    }
+    int64_t invalidDims = 0;
+    int64_t dyOff = 0;
+    for (int64_t d = 0; d <= b; ++d) {
+        GetPhaseAndIndex(coord[d], start_[d], step_[d], phase[d], jIdx[d]);
+        if (!IsDimValid(d, phase[d], jIdx[d])) {
+            ++invalidDims;
+        }
+        dyOff += jIdx[d] * dyStride_[d];
+    }
+
+    // ---- 主循环：按行推进，连续同类行合并成一次批量操作 ----
+    bool haveRun = false;
+    bool runIsCopy = false;
+    int64_t runRowStart = 0;
+    int64_t runDyStart = 0;
+    int64_t runRows = 0;
+
+    for (int64_t row = rowLo; row < rowHi; ++row) {
+        const bool isCopy = (invalidDims == 0);
+        // 连续的“拷贝行”只有在 dy 侧也连续时才能并块（负 stride 时 dy 偏移递减，只能逐行拷）
+        const bool canExtend = haveRun && (runIsCopy == isCopy) &&
+                               (!isCopy || (dyOff == runDyStart + runRows * rowLen));
+        if (haveRun && !canExtend) {
+            if (runIsCopy) {
+                CopyRows(runRowStart * rowLen, runDyStart, runRows * rowLen);
+            } else {
+                ZeroRows(runRowStart * rowLen, runRows * rowLen);
+            }
+            haveRun = false;
+        }
+        if (!haveRun) {
+            runIsCopy = isCopy;
+            runRowStart = row;
+            runDyStart = dyOff;
+            runRows = 0;
+            haveRun = true;
+        }
+        ++runRows;
+
+        if (row + 1 >= rowHi) {
+            break;
+        }
+
+        // odometer 前进一行：只有发生进位的那一维需要重建 (phase, j)
+        for (int64_t d = b; d >= 0; --d) {
+            const int64_t oldIdx = jIdx[d];
+            const int64_t st = step_[d];
+            const int64_t absStep = (st > 0) ? st : -st;
+            ++coord[d];
+            bool wrapped = false;
+            if (coord[d] >= dims_[d]) {
+                coord[d] = 0;
+                GetPhaseAndIndex(0, start_[d], st, phase[d], jIdx[d]);
+                wrapped = true;
+            } else {
+                ++phase[d];
+                if (phase[d] >= absStep) {
+                    phase[d] = 0;
+                    jIdx[d] += (st > 0) ? 1 : -1;
+                }
+            }
+            dyOff += (jIdx[d] - oldIdx) * dyStride_[d];
+            if (!wrapped) {
+                break;
+            }
+        }
+
+        // 重新统计无效维（rank<=8，O(rank) 的保守实现，避免增量维护出错）
+        invalidDims = 0;
+        for (int64_t d = 0; d <= b; ++d) {
+            if (!IsDimValid(d, phase[d], jIdx[d])) {
+                ++invalidDims;
+                break;
+            }
+        }
+    }
+
+    if (haveRun) {
+        if (runIsCopy) {
+            CopyRows(runRowStart * rowLen, runDyStart, runRows * rowLen);
+        } else {
+            ZeroRows(runRowStart * rowLen, runRows * rowLen);
+        }
+    }
+}
+
+} // namespace NsStridedSliceGrad
+#endif // STRIDEDSLICEGRAD_H

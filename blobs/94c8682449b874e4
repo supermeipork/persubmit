@@ -1,0 +1,18 @@
+/*!
+ * \file p_relu_grad_update_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _PRELUGRADUPDATE_TILING_DATA_H_
+#define _PRELUGRADUPDATE_TILING_DATA_H_
+
+struct PReluGradUpdateTilingData {
+    int64_t totalNum = 0;     // 总元素数量（features 展平后的总元素数 = N*C*innerSize）
+    int64_t blockFactor = 1;  // 每个核处理的元素数量（= blockSeg * innerSize）
+    int64_t ubFactor = 0;     // 每次 UB 循环处理的元素数量（单个通道段内的子块长度）
+    int64_t channels = 0;     // 通道数 C（weights 长度）
+    int64_t innerSize = 1;    // 通道维之后的元素数 = H*W*...（每个通道的连续元素数）
+    int64_t blockSeg = 0;     // 每个核处理的通道段数量（每段 innerSize 个元素）
+    int64_t totalSeg = 0;     // 总通道段数量 = N*C（用于防止末核越界）
+};
+#endif

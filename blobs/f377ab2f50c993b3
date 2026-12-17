@@ -1,0 +1,35 @@
+/*!
+ * \file quant_update_scatter.cpp
+ * \brief QuantUpdateScatter 算子 kernel 入口
+ */
+
+#include "quant_update_scatter.h"
+
+// tilingKey 与 (updates, quant_scales, quant_zero_points) 的 dtype 组合一一对应，
+// 与 op_host/quant_update_scatter_def.cpp 中的两组 DataType 列表保持一致：
+//   MODE_0: updates=fp16   quant_scales=fp32   quant_zero_points=int32（indices 通常为 int32）
+//   MODE_1: updates=bf16   quant_scales=bf16   quant_zero_points=bf16（indices 通常为 int64）
+// indices 的 dtype 不参与模板实例化，由 tiling 的 idxIs64 标志在运行期区分，避免组合爆炸。
+enum class QuantUpdateScatterTilingKey : uint32_t
+{
+    TILING_KEY_QUANTUPDATESCATTER_MODE_0 = 0,
+    TILING_KEY_QUANTUPDATESCATTER_MODE_1 = 1,
+};
+
+template <uint32_t schMode>
+__global__ __aicore__ void quant_update_scatter(GM_ADDR var, GM_ADDR indices, GM_ADDR updates, GM_ADDR quant_scales, GM_ADDR quant_zero_points, GM_ADDR var_out, GM_ADDR workspace, GM_ADDR tiling)
+{
+    REGISTER_TILING_DEFAULT(QuantUpdateScatterTilingData);
+    GET_TILING_DATA_WITH_STRUCT(QuantUpdateScatterTilingData, tilingData, tiling);
+    if constexpr (schMode == static_cast<uint32_t>(QuantUpdateScatterTilingKey::TILING_KEY_QUANTUPDATESCATTER_MODE_0)) {
+        NsQuantUpdateScatter::QuantUpdateScatter<half, float, int32_t> op;
+        op.Init(var, indices, updates, quant_scales, quant_zero_points, var_out, &tilingData);
+        op.Process();
+    }
+    if constexpr (schMode == static_cast<uint32_t>(QuantUpdateScatterTilingKey::TILING_KEY_QUANTUPDATESCATTER_MODE_1)) {
+        NsQuantUpdateScatter::QuantUpdateScatter<bfloat16_t, bfloat16_t, bfloat16_t> op;
+        op.Init(var, indices, updates, quant_scales, quant_zero_points, var_out, &tilingData);
+        op.Process();
+    }
+}
+

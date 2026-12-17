@@ -1,0 +1,749 @@
+#ifndef CONFUSIONTRANSPOSED_H
+#define CONFUSIONTRANSPOSED_H
+
+#include "kernel_operator.h"
+#include "kernel_tiling/kernel_tiling.h"
+#include "confusion_transpose_d_tiling_data.h"
+#include "confusion_transpose_d_tiling_key.h"
+
+namespace NsConfusionTransposeD {
+
+using namespace AscendC;
+
+template <uint32_t Bytes>
+__aicore__ inline void CopyFixed(GM_ADDR x, GM_ADDR y)
+{
+    LocalTensor<uint8_t> buf(TPosition::VECIN, 0, (Bytes + 31U) & ~31U);
+    GlobalTensor<uint8_t> gx, gy;
+    gx.SetGlobalBuffer(x, Bytes);
+    gy.SetGlobalBuffer(y, Bytes);
+    if constexpr (Bytes == 480) {
+        // Let the first 256 bytes drain while MTE2 fetches the final 224.
+        DataCopy(buf, gx, DataCopyParams{1, 8, 0, 0});
+        SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID1);
+        DataCopy(buf[256], gx[256], DataCopyParams{1, 7, 0, 0});
+        SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID1);
+        DataCopy(gy, buf, DataCopyParams{1, 8, 0, 0});
+        WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+        DataCopy(gy[256], buf[256], DataCopyParams{1, 7, 0, 0});
+        return;
+    }
+    if constexpr (Bytes % 32U == 0U) {
+        DataCopy(buf, gx, DataCopyParams{1, Bytes / 32U, 0, 0});
+    } else {
+        DataCopyPad(buf, gx, DataCopyExtParams{1, Bytes, 0, 0, 0}, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+    }
+    SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+    if constexpr (Bytes % 32U == 0U) {
+        DataCopy(gy, buf, DataCopyParams{1, Bytes / 32U, 0, 0});
+    } else {
+        DataCopyPad(gy, buf, DataCopyExtParams{1, Bytes, 0, 0, 0});
+    }
+}
+
+// Tiling carries exactly the gather offsets, rounded up to whole UB blocks.
+// No scalar dereference of tiling is needed. One body per transfer length
+// handles every rank and permutation of that length.
+template <typename T, uint32_t N>
+__aicore__ inline void GatherByLength(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
+{
+    constexpr uint32_t bytes = N * sizeof(T);
+    // Load only the blocks containing real offsets. Initialize the
+    // remainder of the physical vector in UB while MTE2 is busy.
+    constexpr uint32_t aligned = (N + 7U) & ~7U;
+    constexpr uint32_t lanes = sizeof(T) == 4 && N <= 64 ? 64 : 128;
+    static_assert(N > 0 && aligned <= CTD_RAW_TABLE_MAX, "Offset table exceeds tiling capacity");
+    LocalTensor<uint8_t> in(TPosition::VECIN, 0, 512);
+    LocalTensor<uint8_t> out(TPosition::VECOUT, 768, 512);
+    LocalTensor<uint32_t> offsets(TPosition::VECIN, 1536, 128);
+    GlobalTensor<uint8_t> gx, gy;
+    GlobalTensor<uint32_t> index;
+    gx.SetGlobalBuffer(x, bytes);
+    gy.SetGlobalBuffer(y, bytes);
+    index.SetGlobalBuffer((__gm__ uint32_t*)tiling, aligned);
+    if constexpr (bytes % 32 == 0)
+        DataCopy(in, gx, DataCopyParams{1, bytes / 32, 0, 0});
+    else
+        DataCopyPad(in, gx, DataCopyExtParams{1, bytes, 0, 0, 0}, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+    DataCopy(offsets, index, DataCopyParams{1, aligned / 8, 0, 0});
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    if constexpr (aligned < lanes)
+        Duplicate<uint32_t>(offsets[aligned], 0U, lanes - aligned);
+    if constexpr (sizeof(T) == 2 && N < 128)
+        Duplicate<uint16_t>(out.ReinterpretCast<uint16_t>(), static_cast<uint16_t>(0), 128);
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    Gather(out.ReinterpretCast<T>(), in.ReinterpretCast<T>(), offsets, 0U, N);
+    ResetMask();
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    if constexpr (bytes % 32 == 0)
+        DataCopy(gy, out, DataCopyParams{1, bytes / 32, 0, 0});
+    else
+        DataCopyPad(gy, out, DataCopyExtParams{1, bytes, 0, 0, 0});
+}
+
+__aicore__ inline void Xpose2x5Bytes(uint64_t r0, uint64_t r1, uint64_t& lo8, uint64_t& hi2)
+{
+    lo8 = ((r0 & 0xFFULL)) | ((r1 & 0xFFULL) << 8) | (((r0 >> 8) & 0xFFULL) << 16) | (((r1 >> 8) & 0xFFULL) << 24) |
+          (((r0 >> 16) & 0xFFULL) << 32) | (((r1 >> 16) & 0xFFULL) << 40) | (((r0 >> 24) & 0xFFULL) << 48) |
+          (((r1 >> 24) & 0xFFULL) << 56);
+    hi2 = ((r0 >> 32) & 0xFFULL) | (((r1 >> 32) & 0xFFULL) << 8);
+}
+
+__aicore__ inline void TransposeBytePairs(GM_ADDR x, GM_ADDR y)
+{
+    LocalTensor<uint8_t> in(TPosition::VECIN, 0U, 32U);
+    LocalTensor<uint8_t> out(TPosition::VECOUT, 256U, 32U);
+    GlobalTensor<uint8_t> gx;
+    gx.SetGlobalBuffer((__gm__ uint8_t*)x, 30U);
+    GlobalTensor<uint8_t> gy;
+    gy.SetGlobalBuffer((__gm__ uint8_t*)y, 30U);
+    DataCopyExtParams ep{1, 30U, 0, 0, 0};
+    DataCopyPad(in, gx, ep, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+    SetFlag<HardEvent::MTE2_S>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_S>(EVENT_ID0);
+    const __ubuf__ uint64_t* s64 = (const __ubuf__ uint64_t*)in.GetPhyAddr();
+    __ubuf__ uint64_t* d64 = (__ubuf__ uint64_t*)out.GetPhyAddr();
+    uint64_t w0 = s64[0], w1 = s64[1], w2 = s64[2], w3 = s64[3];
+    uint64_t a0, a1, b0, b1, c0, c1;
+    Xpose2x5Bytes(w0, (w0 >> 40) | (w1 << 24), a0, a1);
+    Xpose2x5Bytes(w1 >> 16, (w1 >> 56) | (w2 << 8), b0, b1);
+    Xpose2x5Bytes((w2 >> 32) | (w3 << 32), w3 >> 8, c0, c1);
+    d64[0] = a0;
+    d64[1] = a1 | (b0 << 16);
+    d64[2] = (b0 >> 48) | (b1 << 16) | (c0 << 32);
+    d64[3] = (c0 >> 32) | (c1 << 32);
+    SetFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::S_MTE3>(EVENT_ID0);
+    DataCopyPad(gy, out, ep);
+}
+
+// Pad the 8-byte source rows in UB, then compact the low 16 bytes of
+// the first eight transposed rows into one aligned 128-byte store.
+__aicore__ inline void TransposeBytes16x8(GM_ADDR x, GM_ADDR y)
+{
+    GlobalTensor<uint8_t> gx, gy;
+    gx.SetGlobalBuffer(x, 128);
+    gy.SetGlobalBuffer(y, 128);
+    LocalTensor<uint8_t> src(TPosition::VECIN, 0, 512);
+    LocalTensor<uint8_t> dst(TPosition::VECOUT, 1024, 512);
+    LocalTensor<uint8_t> packed(TPosition::VECOUT, 2048, 128);
+    LocalTensor<uint16_t> pat(TPosition::VECIN, 3072, 16);
+    DataCopyPad(src, gx, DataCopyExtParams{16, 8, 0, 0, 0}, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    // Only the low half of each destination row is populated.
+    Duplicate<uint16_t>(dst.ReinterpretCast<uint16_t>(), static_cast<uint16_t>(0), 256);
+    Duplicate<uint16_t>(pat, static_cast<uint16_t>(0x00ff), 16);
+    uint64_t s[16], d[16];
+#pragma unroll
+    for (uint32_t i = 0; i < 16; i++) {
+        s[i] = (uint64_t)src.GetPhyAddr() + i * 32;
+        d[i] = (uint64_t)dst.GetPhyAddr() + i * 32;
+    }
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    TransDataTo5HDParams p;
+    p.repeatTimes = 1;
+    p.srcRepStride = p.dstRepStride = 0;
+    p.dstHighHalf = p.srcHighHalf = false;
+    TransDataTo5HD<uint8_t>(d, s, p);
+    uint64_t reserved = 0;
+    GatherMaskParams gm(1, 1, 8, 0);
+    GatherMask(packed.ReinterpretCast<uint16_t>(), dst.ReinterpretCast<uint16_t>(), pat, false, 0U, gm, reserved);
+    ResetMask();
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    DataCopy(gy, packed, DataCopyParams{1, 4, 0, 0});
+}
+
+__aicore__ inline void RunTinyIdentityCopy(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
+{
+    uint64_t h0 = ((__gm__ const uint64_t*)tiling)[0];
+    uint32_t totalBytes = static_cast<uint32_t>(h0);
+    uint32_t isAligned = static_cast<uint32_t>(h0 >> 32);
+    if (totalBytes == 0U) return;
+    GlobalTensor<uint8_t> gx;
+    gx.SetGlobalBuffer((__gm__ uint8_t*)x, totalBytes);
+    GlobalTensor<uint8_t> gy;
+    gy.SetGlobalBuffer((__gm__ uint8_t*)y, totalBytes);
+    LocalTensor<uint8_t> ub(TPosition::VECIN, 0U, (totalBytes + 31U) & ~31U);
+    if (isAligned != 0U) {
+        DataCopyParams cp{1, static_cast<uint16_t>(totalBytes >> 5), 0, 0};
+        DataCopy(ub, gx, cp);
+        SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+        DataCopy(gy, ub, cp);
+    } else {
+        DataCopyExtParams ep{1, totalBytes, 0, 0, 0};
+        DataCopyPad(ub, gx, ep, DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+        SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+        DataCopyPad(gy, ub, ep);
+    }
+}
+
+// Byte and half-word vector transpose kernels
+// ---------------------------------------------------------------------------
+
+// Form 16 absolute row addresses per instruction. The source and
+// destination half selectors identify the two halves of a 32-byte block.
+template <uint32_t Rows, uint32_t Cols>
+__aicore__ inline void ByteTile(GM_ADDR x, GM_ADDR y)
+{
+    static_assert((Rows == 32 && Cols == 64) || (Rows == 128 && Cols == 16), "Invalid byte tile");
+    constexpr uint32_t bytes = Rows * Cols;
+    constexpr uint32_t outBase = Rows * 64 + 256;
+    uint64_t blk = Cols == 64 ? 0 : GetBlockIdx();
+    GlobalTensor<uint8_t> gx, gy;
+    gx.SetGlobalBuffer(x, Rows * 64);
+    gy.SetGlobalBuffer(y + blk * bytes, bytes);
+    LocalTensor<uint8_t> in(TPosition::VECIN, 0, Rows * 64);
+    LocalTensor<uint8_t> out(TPosition::VECOUT, outBase, bytes);
+    DataCopy(in, gx, DataCopyParams{1, Rows * 2, 0, 0});
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+
+    uint64_t lo[16], hi[16], dst[16];
+#pragma unroll
+    for (uint32_t i = 0; i < 16; ++i) {
+        lo[i] = i * 64 + (blk / 2) * 32;
+        hi[i] = lo[i] + 1024;
+        dst[i] = outBase + i * Rows;
+    }
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    // VA0/1 hold the output rows, VA2/3 the input rows. Keep the
+    // output list for both halves. For the second tile, start with
+    // the input list already in VA2/3, then switch back to lo.
+    if ASCEND_IS_AIV {
+        set_va_reg_sb(VA0, dst);
+        set_va_reg_sb(VA1, dst + 8);
+        set_va_reg_sb(VA2, lo);
+        set_va_reg_sb(VA3, lo + 8);
+        if constexpr (Cols == 64) {
+            scatter_vnchwconv_b8(VA0, VA2, 2, 32, 1, false, false);
+            PipeBarrier<PIPE_V>();
+            set_va_reg_sb(VA2, hi);
+            set_va_reg_sb(VA3, hi + 8);
+            scatter_vnchwconv_b8(VA0, VA2, 2, 32, 1, true, false);
+#pragma unroll
+            for (uint32_t j = 0; j < 16; ++j) dst[j] += 16 * Rows;
+            set_va_reg_sb(VA0, dst);
+            set_va_reg_sb(VA1, dst + 8);
+            scatter_vnchwconv_b8(VA0, VA2, 2, 32, 1, true, true);
+            PipeBarrier<PIPE_V>();
+            set_va_reg_sb(VA2, lo);
+            set_va_reg_sb(VA3, lo + 8);
+            scatter_vnchwconv_b8(VA0, VA2, 2, 32, 1, false, true);
+        } else {
+            if (blk & 1U) scatter_vnchwconv_b8(VA0, VA2, 4, 1, 64, false, true);
+            else scatter_vnchwconv_b8(VA0, VA2, 4, 1, 64, false, false);
+            PipeBarrier<PIPE_V>();
+            set_va_reg_sb(VA2, hi);
+            set_va_reg_sb(VA3, hi + 8);
+            if (blk & 1U) scatter_vnchwconv_b8(VA0, VA2, 4, 1, 64, true, true);
+            else scatter_vnchwconv_b8(VA0, VA2, 4, 1, 64, true, false);
+        }
+    }
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    DataCopy(gy, out, DataCopyParams{1, bytes / 32, 0, 0});
+}
+
+// One AIV handles 128 rows by 512 adjacent bytes. Transpose 16-bit
+// pairs first, then separate the two bytes into successive output rows.
+__aicore__ inline void TransposeByteStrips(GM_ADDR x, GM_ADDR y)
+{
+    constexpr uint32_t pitch = 17;     // 16 data blocks and one bank skew
+    constexpr uint32_t pairPitch = 9;  // 8 data blocks and one bank skew
+    constexpr uint32_t stage = 128 * pitch * 32;
+    constexpr uint32_t paired = 256 * pairPitch * 32;
+    constexpr uint32_t bytes = 128 * 512;
+    constexpr uint32_t chunk = bytes / 2;
+    constexpr uint32_t store = chunk / 2;
+    constexpr uint32_t dstBase = 256;
+    constexpr uint32_t srcBase = dstBase + paired;
+    static_assert(srcBase + stage <= 192 * 1024 && stage >= 2 * chunk, "UB overflow");
+    static_assert(bytes / store == 4 && store % 256 == 0, "Invalid output partition");
+
+    uint32_t blk = GetBlockIdx();
+    LocalTensor<uint8_t> src(TPosition::VECIN, srcBase, stage);
+    LocalTensor<uint8_t> dst(TPosition::VECOUT, dstBase, paired);
+    LocalTensor<uint16_t> mask(TPosition::VECIN, 0, 128);
+    GlobalTensor<uint8_t> gx, gy;
+    gx.SetGlobalBuffer(x + blk * 512, 128 * 16384 - blk * 512);
+    gy.SetGlobalBuffer(y + blk * bytes, bytes);
+#pragma unroll
+    for (uint32_t q = 0; q < 8; ++q) {
+        DataCopy(src[q * 16 * pitch * 32], gx[q * 16 * 16384], DataCopyParams{16, 16, 496, 1});
+        SetFlag<HardEvent::MTE2_V>(static_cast<event_t>(q));
+    }
+
+    Duplicate<uint16_t>(mask, static_cast<uint16_t>(0x00ff), 128);
+#pragma unroll
+    for (uint32_t c = 0; c < 2; ++c) {
+        uint32_t skew = c * paired / 4 + 128;
+        Duplicate<uint16_t>(dst.ReinterpretCast<uint16_t>()[skew], static_cast<uint16_t>(0), 16, 128, 1, pairPitch);
+    }
+    PipeBarrier<PIPE_V>();
+    SetDeqScale(1.0f, 0, false);
+    // q owns block q in every 9-block output row. Distinct q never
+    // overwrite one another. Wait for all eight transposes before
+    // reading the paired rows or reusing the input tile as scratch.
+#pragma unroll
+    for (uint32_t q = 0; q < 8; ++q) {
+        uint64_t in[16], out[16];
+#pragma unroll
+        for (uint32_t j = 0; j < 16; ++j) {
+            in[j] = srcBase + (16 * q + j) * pitch * 32;
+            out[j] = dstBase + (q + j * pairPitch) * 32;
+        }
+        WaitFlag<HardEvent::MTE2_V>(static_cast<event_t>(q));
+        if ASCEND_IS_AIV {
+            set_va_reg_sb(VA0, out);
+            set_va_reg_sb(VA1, out + 8);
+            set_va_reg_sb(VA2, in);
+            set_va_reg_sb(VA3, in + 8);
+            scatter_vnchwconv_b16(VA0, VA2, 16, 16 * pairPitch, 1);
+        }
+    }
+    PipeBarrier<PIPE_V>();
+    SetVectorMask<uint16_t>(128);
+    auto tmp = (__ubuf__ uint16_t*)src.GetPhyAddr();
+    auto bits = (__ubuf__ uint16_t*)mask.GetPhyAddr();
+    auto pairs = (__ubuf__ uint16_t*)dst.GetPhyAddr();
+    auto words = (__ubuf__ int16_t*)src.GetPhyAddr();
+    auto out = (__ubuf__ uint8_t*)dst.GetPhyAddr();
+
+#pragma unroll
+    for (uint32_t c = 0; c < 2; ++c) {
+        uint32_t base = c * (paired / 2);
+        // Per repeat, AND writes words [0,128) and SHR [128,256).
+        // The following conversion needs both halves to be ready.
+        if ASCEND_IS_AIV {
+            vand(tmp, pairs + base / 2, bits, 128, 1, 1, 1, 16, pairPitch, 0);
+            vshr(tmp + 128, pairs + base / 2, static_cast<uint32_t>(8), 128, 1, 1, 16, pairPitch, false);
+        }
+        PipeBarrier<PIPE_V>();
+#pragma unroll
+        for (uint32_t part = 0; part < 2; ++part) {
+            uint32_t offset = part * store;
+            // Each narrowed word is in [0,255]. Serialize low and high
+            // writes because they update the same physical blocks.
+            if ASCEND_IS_AIV {
+                vconv_deqs162b8l(out + base + offset, words + offset, store / 256, 1, 2, 8, 16);
+                PipeBarrier<PIPE_V>();
+                vconv_deqs162b8h(out + base + offset, words + offset + 16, store / 256, 1, 2, 8, 16);
+            }
+            event_t ev = static_cast<event_t>(c * 2 + part);
+            SetFlag<HardEvent::V_MTE3>(ev);
+            WaitFlag<HardEvent::V_MTE3>(ev);
+            DataCopy(gy[c * chunk + offset], dst[base + offset], DataCopyParams{1, store / 32, 0, 0});
+        }
+        // Finish all reads of the shared scratch before replacing it.
+        // MTE3 reads dst only and can keep draining the previous half.
+        if (c == 0) PipeBarrier<PIPE_V>();
+    }
+}
+
+// Use four 16-column strips. A core processes a quadrant of a 256 x 128
+// matrix or two complete 256 x 64 matrices. An extra 32-byte UB block on
+// each output row prevents bank conflicts during the 16-bit transpose.
+template <bool Batched>
+__aicore__ inline void TransposeHalfTiles(GM_ADDR x, GM_ADDR y)
+{
+    constexpr uint32_t count = Batched ? 2 : 1;
+    constexpr uint32_t cols = Batched ? 64 : 128;
+    constexpr uint32_t rows = Batched ? 256 : 128;
+    constexpr uint32_t pitch = rows + 16;
+    constexpr uint32_t inSize = rows * cols;
+    constexpr uint32_t outSize = 64 * pitch;
+    static_assert((inSize + outSize) * count * 2 <= 192 * 1024, "UB overflow");
+    uint32_t blk = GetBlockIdx();
+    uint32_t first = Batched ? blk * 2 : 0;
+    uint32_t row = Batched ? 0 : (blk % 2) * rows;
+    uint32_t col = Batched ? 0 : (blk / 2) * 64;
+    GlobalTensor<uint16_t> gx, gy;
+    gx.SetGlobalBuffer((__gm__ uint16_t*)x + (first * 256 + row) * cols, count * inSize);
+    gy.SetGlobalBuffer((__gm__ uint16_t*)y + (first * cols + col) * 256 + row, count * 64 * 256 - row);
+    LocalTensor<uint16_t> src(TPosition::VECIN, 0, count * inSize);
+    LocalTensor<uint16_t> dst(TPosition::VECOUT, count * inSize * 2, count * outSize);
+#pragma unroll
+    for (uint32_t b = 0; b < count; ++b) {
+        DataCopy(src[b * inSize], gx[b * inSize], DataCopyParams{1, inSize / 16, 0, 0});
+        SetFlag<HardEvent::MTE2_V>(static_cast<event_t>(b));
+    }
+#pragma unroll
+    for (uint32_t b = 0; b < count; ++b) {
+#pragma unroll
+        for (uint32_t i = 0; i < 4; ++i) {
+            uint64_t sb = b * inSize / 16 + i + static_cast<uint64_t>(col) / 16;
+            uint32_t db = (count * inSize + b * outSize) / 16 + i * pitch;
+            uint64_t in[16], out[16];
+#pragma unroll
+            for (uint32_t j = 0; j < 16; ++j) {
+                in[j] = (sb + (cols / 16) * j) * 32;
+                out[j] = (db + (pitch / 16) * j) * 32;
+            }
+            TransDataTo5HDParams p;
+            p.repeatTimes = rows / 16;
+            p.dstRepStride = 1;
+            p.srcRepStride = cols;
+            p.srcHighHalf = false;
+            p.dstHighHalf = false;
+            if (i == 0) WaitFlag<HardEvent::MTE2_V>(static_cast<event_t>(b));
+            // Each unbatched strip writes a different set of 16 rows.
+            if constexpr (Batched) {
+                TransDataTo5HD<uint16_t>(out, in, p);
+            } else if ASCEND_IS_AIV {
+                set_va_reg_sb(VA0, out);
+                set_va_reg_sb(VA1, out + 8);
+                set_va_reg_sb(VA2, in);
+                set_va_reg_sb(VA3, in + 8);
+                scatter_vnchwconv_b16(VA0, VA2, rows / 16, 1, cols);
+            }
+            event_t ev = static_cast<event_t>(b * 4 + i);
+            SetFlag<HardEvent::V_MTE3>(ev);
+            WaitFlag<HardEvent::V_MTE3>(ev);
+            DataCopy(gy[b * 256 * cols + i * 16 * 256], dst[b * outSize + i * 16 * pitch],
+                     DataCopyParams{16, rows / 16, 1, (256 - rows) / 16});
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Split the output on cache-line boundaries. A partial first/last row
+// never touches another core's interval. Rows in UB use 32-byte slots.
+// Large runs are tiled to keep the padded buffer within 64 KiB.
+__aicore__ inline void RunStrided(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
+{
+    constexpr uint32_t capacity = 65536;
+    const __gm__ uint32_t* d = (__gm__ const uint32_t*)tiling;
+    const uint32_t bytes = d[0], row = d[1], rows = d[2], pitch = d[3], outer = d[4];
+    const uint32_t id = GetBlockIdx(), count = GetBlockNum();
+    const uint32_t chunk = (((bytes - 1U) / count + 128U) & ~127U);
+    const uint32_t first = id * chunk;
+    if (first >= bytes) return;
+    const uint32_t limit = bytes - first < chunk ? bytes : first + chunk;
+    GlobalTensor<uint8_t> gx, gy;
+    gx.SetGlobalBuffer(x, bytes);
+    gy.SetGlobalBuffer(y, bytes);
+    LocalTensor<uint8_t> buf(TPosition::VECIN, 0, capacity);
+    const uint32_t space = row > capacity ? 1U : capacity / ((row + 31U) & ~31U);
+    for (uint32_t pos = first; pos < limit;) {
+        const uint32_t line = pos / row;
+        const uint32_t offset = pos % row;
+        const uint32_t k = line % rows;
+        uint32_t src = k * pitch + offset;
+        uint32_t group = line / rows;
+        for (uint32_t i = 0; i < outer; ++i) {
+            uint32_t dim = d[5 + 2 * i];
+            src += (group % dim) * d[6 + 2 * i];
+            group /= dim;
+        }
+        uint32_t span = row - offset;
+        if (span > limit - pos) span = limit - pos;
+        if (span > capacity) span = capacity;
+        uint32_t batch = 1;
+        if (span == row) {
+            batch = (limit - pos) / row;
+            if (batch > rows - k) batch = rows - k;
+            if (batch > space) batch = space;
+        }
+        const uint16_t n = static_cast<uint16_t>(batch);
+        const uint32_t gap = batch == 1 ? 0 : pitch - row;
+        DataCopyPad(buf, gx[src], DataCopyExtParams{n, span, gap, 0U, 0U},
+                    DataCopyPadExtParams<uint8_t>{false, 0, 0, 0});
+        SetFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_MTE3>(EVENT_ID0);
+        DataCopyPad(gy[pos], buf, DataCopyExtParams{n, span, 0U, 0U, 0U});
+        SetFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE3_MTE2>(EVENT_ID0);
+        pos += span * batch;
+    }
+}
+
+template <bool SeparateRows = false>
+__aicore__ inline void RunVnchw32Block(uint64_t inBase, uint64_t outBase, uint32_t inRowBytes, uint32_t outRowBytes,
+                                       uint8_t repTimes, uint16_t dstRep, uint16_t srcRep)
+{
+    uint64_t src[16], dst[16];
+#pragma unroll
+    for (uint32_t i = 0U; i < 16U; ++i) src[i] = inBase + i * inRowBytes;
+#pragma unroll
+    for (uint32_t c = 0U; c < 8U; ++c) {
+        dst[2U * c] = outBase + c * outRowBytes;
+        dst[2U * c + 1U] = outBase + c * outRowBytes + 32U;
+    }
+    TransDataTo5HDParams p;
+    p.dstHighHalf = false;
+    p.srcHighHalf = false;
+    p.repeatTimes = repTimes;
+    p.dstRepStride = dstRep;
+    p.srcRepStride = srcRep;
+    if constexpr (SeparateRows) {
+        if ASCEND_IS_AIV {
+            set_va_reg_sb(VA0, dst);
+            set_va_reg_sb(VA1, dst + 8);
+            set_va_reg_sb(VA2, src);
+            set_va_reg_sb(VA3, src + 8);
+            scatter_vnchwconv_b32(VA0, VA2, repTimes, dstRep, srcRep);
+        }
+    } else {
+        TransDataTo5HD<uint32_t>(dst, src, p);
+    }
+}
+
+__aicore__ inline void GenTreeAdds(LocalTensor<int32_t>& off, uint32_t initCnt, uint32_t totalCnt, int32_t step)
+{
+    for (uint32_t s = initCnt; s < totalCnt; s <<= 1U) {
+        uint32_t cnt = (totalCnt - s < s) ? (totalCnt - s) : s;
+        Adds(off[s], off[0], step, static_cast<int32_t>(cnt));
+        step <<= 1;
+    }
+}
+
+// Expand one tile of indices by constant byte increments. The second
+// expansion is used when an outer axis has a different input stride.
+template <uint32_t N, uint32_t Seed, uint32_t Step, uint32_t Group = N>
+__aicore__ inline void GatherWordTile(GM_ADDR x, GM_ADDR y, GM_ADDR tiling)
+{
+    static_assert(Seed % 8 == 0 && Seed <= Group && Group <= N && N <= 1024 && N % 8 == 0, "Invalid gather tile");
+    LocalTensor<uint32_t> src(TPosition::VECIN, 0, 1024);
+    constexpr uint32_t pad = Seed >= 128 ? 256 : 0;
+    LocalTensor<uint32_t> dst(TPosition::VECOUT, 4096 + pad, 1024);
+    LocalTensor<int32_t> off(TPosition::VECIN, 8192 + 2 * pad, 1024);
+    GlobalTensor<uint32_t> gx, gy;
+    gx.SetGlobalBuffer((__gm__ uint32_t*)x, N);
+    gy.SetGlobalBuffer((__gm__ uint32_t*)y, N);
+    DataCopy(src, gx, DataCopyParams{1, N / 8, 0, 0});
+    constexpr bool repeat = Group == N;
+    if constexpr (Seed == 168) {
+        LocalTensor<half> packed(TPosition::VECIN, 13056, 192);
+        GlobalTensor<half> indices;
+        indices.SetGlobalBuffer((__gm__ half*)tiling, 192);
+        DataCopy(packed, indices, DataCopyParams{1, 12, 0, 0});
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        Cast(off, packed, RoundMode::CAST_RINT, 192);
+    } else {
+        GlobalTensor<int32_t> indices;
+        indices.SetGlobalBuffer((__gm__ int32_t*)tiling, Seed);
+        DataCopy(off, indices, DataCopyParams{1, Seed / 8, 0, 0});
+        SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        if constexpr (N % 64 != 0 && !repeat) Duplicate<int32_t>(off[N], 0, 64 - N % 64);
+        WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    }
+    if constexpr (repeat) {
+        static_assert(Seed == 64 || (Seed == 168 && N == 4 * Seed), "Unsupported gather group");
+        static_assert((N + Seed - 1) / Seed <= 8, "Not enough transfer events");
+        PipeBarrier<PIPE_V>();
+        auto indices = (__ubuf__ uint32_t*)off.GetPhyAddr();
+        auto out = (__ubuf__ uint32_t*)dst.GetPhyAddr();
+        uint32_t data = static_cast<uint32_t>((uint64_t)src.GetPhyAddr());
+#pragma unroll
+        for (uint32_t k = 0; k < (N + Seed - 1) / Seed; ++k) {
+            const uint32_t start = k * Seed;
+            const uint32_t length = start + Seed <= N ? Seed : N - start;
+            // Each chunk is an independent 32-byte aligned output range.
+            if ASCEND_IS_AIV {
+                if (length >= 64) {
+                    set_vector_mask(0, ~0ULL);
+                    vgather(out + start, indices, data + k * Step, 8, length / 64);
+                }
+                if (length % 64 != 0) {
+                    const uint32_t tail = length / 64 * 64;
+                    set_vector_mask(0, (1ULL << (length % 64)) - 1);
+                    vgather(out + start + tail, indices + tail, data + k * Step, 8, 1);
+                }
+            }
+            if constexpr (Seed == 64) {
+                const auto ev = static_cast<event_t>(k);
+                SetFlag<HardEvent::V_MTE3>(ev);
+                WaitFlag<HardEvent::V_MTE3>(ev);
+                DataCopy(gy[start], dst[start], DataCopyParams{1, static_cast<uint16_t>(length / 8), 0, 0});
+            }
+        }
+        ResetMask();
+        if constexpr (Seed != 64) {
+            SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+            DataCopy(gy, dst, DataCopyParams{1, N / 8, 0, 0});
+        }
+        return;
+    }
+    GenTreeAdds(off, Seed, Group, Step);
+    if constexpr (Group != N) GenTreeAdds(off, Group, N, 4);
+    Gather(dst, src, off.ReinterpretCast<uint32_t>(), 0, N);
+    ResetMask();
+    SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+    DataCopy(gy, dst, DataCopyParams{1, N / 8, 0, 0});
+}
+
+__aicore__ inline void TransposeSquare128(GM_ADDR x, GM_ADDR y)
+{
+    uint32_t blk = GetBlockIdx();
+    if (blk >= 4U) return;
+    uint32_t g = blk >> 1;
+    uint32_t h = blk & 1U;
+    LocalTensor<uint32_t> in(TPosition::VECIN, 0U, 4608U);
+    LocalTensor<uint32_t> out(TPosition::VECOUT, 20480U, 4608U);
+    GlobalTensor<uint32_t> gx;
+    gx.SetGlobalBuffer((__gm__ uint32_t*)x + static_cast<uint64_t>(h * 64U) * 128U + g * 64U, 64U * 128U);
+    DataCopy(in, gx, DataCopyParams{64, 8, 8, 1});
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    GlobalTensor<uint32_t> gy;
+    gy.SetGlobalBuffer((__gm__ uint32_t*)y + static_cast<uint64_t>(g * 64U) * 128U + h * 64U, 64U * 128U);
+    DataCopyParams cw{8, 8, 1, 8};
+#pragma unroll
+    for (uint32_t gb = 0U; gb < 8U; ++gb) {
+        if (gb == 0) WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+        RunVnchw32Block<true>(gb * 32, 20480 + gb * 8 * 288, 288, 288, 4, 2, 144);
+        event_t ev = (gb & 1U) ? EVENT_ID3 : EVENT_ID2;
+        SetFlag<HardEvent::V_MTE3>(ev);
+        WaitFlag<HardEvent::V_MTE3>(ev);
+        DataCopy(gy[gb * 1024U], out[gb * 576U], cw);
+    }
+}
+
+// Two cores read the matrix once each. GatherMask patterns 3 to 6
+// extract the four columns and allow the first store to overlap the second gather.
+__aicore__ inline void TransposeColumns4(GM_ADDR x, GM_ADDR y)
+{
+    uint32_t col = GetBlockIdx() * 2;
+    LocalTensor<uint32_t> in(TPosition::VECIN, 0, 4032);
+    LocalTensor<uint32_t> out(TPosition::VECOUT, 16640, 2016);
+    GlobalTensor<uint32_t> gx, gy;
+    gx.SetGlobalBuffer((__gm__ uint32_t*)x, 4032);
+    gy.SetGlobalBuffer((__gm__ uint32_t*)y + col * 1008, 2016);
+    DataCopy(in, gx, DataCopyParams{1, 504, 0, 0});
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    GatherMaskParams gm(1, 63, 8, 0);
+#pragma unroll
+    for (uint32_t i = 0; i < 2; ++i) {
+        uint64_t reserved = 0;
+        GatherMask(out[i * 1008], in, static_cast<uint8_t>(3 + col + i), false, 0U, gm, reserved);
+        SetFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        WaitFlag<HardEvent::V_MTE3>(EVENT_ID0);
+        DataCopy(gy[i * 1008], out[i * 1008], DataCopyParams{1, 126, 0, 0});
+    }
+    ResetMask();
+}
+
+__aicore__ inline void Transpose63x32(GM_ADDR x, GM_ADDR y)
+{
+    uint32_t blk = GetBlockIdx();
+    if (blk >= 2U) return;
+    LocalTensor<uint32_t> in(TPosition::VECIN, 0U, 2048U);
+    LocalTensor<uint32_t> out(TPosition::VECOUT, 8448U, 2048U);
+    LocalTensor<uint32_t> packed(TPosition::VECOUT, 20480U, 1024U);
+    LocalTensor<uint32_t> pat(TPosition::VECIN, 16640U, 32U);
+    GlobalTensor<uint32_t> gx;
+    gx.SetGlobalBuffer((__gm__ uint32_t*)x, 2016U);
+    GlobalTensor<uint32_t> gy;
+    gy.SetGlobalBuffer((__gm__ uint32_t*)y + blk * 1008U, 1008U);
+    DataCopy(in, gx, DataCopyParams{1, 252, 0, 0});
+    SetFlag<HardEvent::MTE2_V>(EVENT_ID0);
+    // VNCHW processes groups of 16 rows. Clear the extra row before
+    // transposing, then use a 63-bit mask to keep the original extent.
+    auto padding = (__ubuf__ uint64_t*)in.GetPhyAddr() + 2016 / 2;
+#pragma unroll
+    for (uint32_t j = 0; j < 16; ++j) padding[j] = 0;
+    *(__ubuf__ uint64_t*)pat.GetPhyAddr() = 0x7fffffffffffffffULL;
+    SetFlag<HardEvent::S_V>(EVENT_ID0);
+    WaitFlag<HardEvent::S_V>(EVENT_ID0);
+    WaitFlag<HardEvent::MTE2_V>(EVENT_ID0);
+#pragma unroll
+    for (uint32_t k = 0; k < 2; ++k) {
+        RunVnchw32Block(blk * 64 + k * 32, 8448 + k * 2048, 128, 256, 4, 2, 64);
+        PipeBarrier<PIPE_V>();
+        uint64_t reserved = 0;
+        GatherMaskParams gm(1, 8, 8, 0);
+        GatherMask(packed[k * 504], out[k * 512], pat, false, 0U, gm, reserved);
+        auto ev = static_cast<event_t>(k);
+        SetFlag<HardEvent::V_MTE3>(ev);
+        WaitFlag<HardEvent::V_MTE3>(ev);
+        DataCopy(gy[k * 504], packed[k * 504], DataCopyParams{1, 63, 0, 0});
+    }
+    ResetMask();
+}
+
+// Issue three strided reads before the first transpose. One additional
+// read reuses the first input buffer after the vector unit releases it.
+// Adjacent cores read adjacent columns in a 32 x 32768 matrix.
+struct WideMatrix {
+    static constexpr uint32_t N = 256;
+    static constexpr uint32_t Depth = 3;
+    static constexpr uint32_t Stores = 2;
+    static constexpr uint32_t stride = N + 8;
+    static constexpr uint32_t srcSize = 32 * stride;
+    static constexpr uint32_t dstSize = N * 32;
+    static constexpr uint32_t tiles = 1024 / N;
+    static_assert((srcSize * Depth + dstSize * Stores) * 4 <= 192 * 1024, "UB overflow");
+
+    template <uint32_t K>
+    __aicore__ static inline uint32_t Offset(uint32_t blk)
+    {
+        return blk + K * 32;
+    }
+
+    template <uint32_t K>
+    __aicore__ static inline void Read(GlobalTensor<uint32_t>& gx, LocalTensor<uint32_t>& src, uint32_t blk)
+    {
+        constexpr uint32_t slot = K % Depth;
+        constexpr event_t ev = static_cast<event_t>(slot);
+        if constexpr (K >= Depth) WaitFlag<HardEvent::V_MTE2>(ev);
+        // Signal each set of 16 rows as it arrives so the vector unit
+        // can start transposing the first half during the second DMA.
+        DataCopyParams rows{16, N / 8, (32768 - N) / 8, 1};
+        DataCopy(src[slot * srcSize], gx[Offset<K>(blk) * N], rows);
+        SetFlag<HardEvent::MTE2_V>(static_cast<event_t>(slot + 4));
+        DataCopy(src[slot * srcSize + 16 * stride], gx[Offset<K>(blk) * N + 16 * 32768], rows);
+        SetFlag<HardEvent::MTE2_V>(ev);
+    }
+
+    template <uint32_t K>
+    __aicore__ static inline void Transpose(GlobalTensor<uint32_t>& gy, LocalTensor<uint32_t>& src,
+                                            LocalTensor<uint32_t>& dst, uint32_t blk)
+    {
+        constexpr uint32_t in = K % Depth;
+        constexpr uint32_t out = K % Stores;
+        constexpr event_t read = static_cast<event_t>(in);
+        constexpr event_t write = static_cast<event_t>(out);
+        WaitFlag<HardEvent::MTE2_V>(static_cast<event_t>(in + 4));
+        if constexpr (K >= Stores) WaitFlag<HardEvent::MTE3_V>(write);
+        uint64_t ib = (uint64_t)src.GetPhyAddr() + in * srcSize * 4;
+        uint64_t ob = (uint64_t)dst.GetPhyAddr() + out * dstSize * 4;
+        RunVnchw32Block(ib, ob, stride * 4, 128, N / 8, 32, 1);
+        WaitFlag<HardEvent::MTE2_V>(read);
+        RunVnchw32Block(ib + 16 * stride * 4, ob + 64, stride * 4, 128, N / 8, 32, 1);
+        if constexpr (K + Depth < tiles) SetFlag<HardEvent::V_MTE2>(read);
+        SetFlag<HardEvent::V_MTE3>(write);
+        WaitFlag<HardEvent::V_MTE3>(write);
+        DataCopy(gy[Offset<K>(blk) * dstSize], dst[out * dstSize], DataCopyParams{1, N * 4, 0, 0});
+        if constexpr (K + Stores < tiles) SetFlag<HardEvent::MTE3_V>(write);
+    }
+
+    __aicore__ static inline void Run(GM_ADDR x, GM_ADDR y)
+    {
+        uint32_t blk = GetBlockIdx();
+        GlobalTensor<uint32_t> gx, gy;
+        gx.SetGlobalBuffer((__gm__ uint32_t*)x, 32 * 32768);
+        gy.SetGlobalBuffer((__gm__ uint32_t*)y, 32 * 32768);
+        LocalTensor<uint32_t> src(TPosition::VECIN, 0, Depth * srcSize);
+        LocalTensor<uint32_t> dst(TPosition::VECOUT, Depth * srcSize * 4, Stores * dstSize);
+        Read<0>(gx, src, blk);
+        Read<1>(gx, src, blk);
+        Read<2>(gx, src, blk);
+        Transpose<0>(gy, src, dst, blk);
+        Read<3>(gx, src, blk);
+        Transpose<1>(gy, src, dst, blk);
+        Transpose<2>(gy, src, dst, blk);
+        Transpose<3>(gy, src, dst, blk);
+    }
+};
+
+} // namespace NsConfusionTransposeD
+
+#endif

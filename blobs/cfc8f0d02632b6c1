@@ -1,0 +1,73 @@
+/*!
+ * \file strided_slice_grad_infershape.cpp
+ * \brief StridedSliceGrad 算子形状推导实现
+ */
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+
+using namespace ge;
+
+namespace ops {
+
+namespace {
+constexpr int64_t kMaxRank = 32;
+}
+
+// 输出 y 的 shape 就是输入 shape 张量的**值**（值依赖输入，索引 0）。
+// 依赖声明见文件末尾 .InputsDataDependency({0})：运行期（非常量）输入会在
+// infershape 执行前 D2H 到 host，因此这里可以安全读值。
+static ge::graphStatus InferShapeStridedSliceGrad(gert::InferShapeContext* context)
+{
+    gert::Shape* outputShape = context->GetOutputShape(0);
+    if (outputShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    const gert::Shape* specShape = context->GetInputShape(0);
+    if (specShape == nullptr || specShape->GetDimNum() != 1) {
+        return ge::GRAPH_FAILED;
+    }
+    const int64_t rank = specShape->GetDim(0);
+    if (rank < 0 || rank > kMaxRank) {
+        return ge::GRAPH_FAILED;
+    }
+    const gert::Tensor* shapeTensor = context->GetInputTensor(0);
+    if (shapeTensor == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    outputShape->SetDimNum(static_cast<size_t>(rank));
+    // 注意：真机 CANN 的 gert::Tensor 只提供 template GetData<T>()（没有无模板重载），
+    // 必须按 dtype 显式给模板实参（-std=c++11 下也要求这样写）。
+    if (shapeTensor->GetDataType() == ge::DT_INT64) {
+        const int64_t* values = shapeTensor->GetData<int64_t>();
+        if (values == nullptr) {
+            return ge::GRAPH_FAILED;
+        }
+        for (int64_t i = 0; i < rank; ++i) {
+            if (values[i] < 0) {
+                return ge::GRAPH_FAILED;
+            }
+            outputShape->SetDim(static_cast<size_t>(i), values[i]);
+        }
+    } else if (shapeTensor->GetDataType() == ge::DT_INT32) {
+        const int32_t* values = shapeTensor->GetData<int32_t>();
+        if (values == nullptr) {
+            return ge::GRAPH_FAILED;
+        }
+        for (int64_t i = 0; i < rank; ++i) {
+            if (values[i] < 0) {
+                return ge::GRAPH_FAILED;
+            }
+            outputShape->SetDim(static_cast<size_t>(i), static_cast<int64_t>(values[i]));
+        }
+    } else {
+        return ge::GRAPH_FAILED;
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(StridedSliceGrad)
+    .InferShape(InferShapeStridedSliceGrad)
+    .InputsDataDependency({0});
+
+} // namespace ops

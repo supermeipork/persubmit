@@ -1,0 +1,51 @@
+/*!
+ * \file multilabel_margin_loss_infershape.cpp
+ * \brief MultilabelMarginLoss 算子形状推导实现
+ *
+ * y 的 shape 由 reduction 决定：
+ *   none        -> [N]（逐样本 loss，N 为 x 的首维）
+ *   mean / sum  -> [1]（单元素）
+ * is_target 与 x 同 shape（[N, C]）。
+ */
+
+#include <cstring>
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+
+using namespace ge;
+
+namespace ops {
+
+static ge::graphStatus InferShapeMultilabelMarginLoss(gert::InferShapeContext* context)
+{
+    const gert::Shape* xShape = context->GetInputShape(0);
+    gert::Shape* yShape = context->GetOutputShape(0);
+    gert::Shape* isTargetShape = context->GetOutputShape(1);
+    if (xShape == nullptr || yShape == nullptr || isTargetShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+
+    bool reductionNone = false;
+    auto attrs = context->GetAttrs();
+    if (attrs != nullptr) {
+        const char* reductionStr = attrs->GetAttrPointer<char>(0);
+        if (reductionStr != nullptr && strcmp(reductionStr, "none") == 0) {
+            reductionNone = true;
+        }
+    }
+
+    yShape->SetDimNum(1);
+    if (reductionNone && xShape->GetDimNum() >= 2) {
+        yShape->SetDim(0, xShape->GetDim(0));
+    } else {
+        yShape->SetDim(0, 1);
+    }
+
+    *isTargetShape = *xShape;
+    return ge::GRAPH_SUCCESS;
+}
+
+IMPL_OP_INFERSHAPE(MultilabelMarginLoss).InferShape(InferShapeMultilabelMarginLoss);
+
+} // namespace ops

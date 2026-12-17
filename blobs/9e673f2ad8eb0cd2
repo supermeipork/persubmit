@@ -1,0 +1,136 @@
+/*!
+ * \file confusion_transpose_d.cpp
+ * \brief Clean-Slate v8.4: 6-TPL + 512B TilingData + Per-Dtype DTYPE_X Fatbin Elimination
+ */
+#include "confusion_transpose_d.h"
+
+#ifndef DTYPE_X
+#define DTYPE_X float
+#endif
+
+using namespace AscendC;
+
+namespace NsConfusionTransposeD {
+
+template <typename A, typename B> struct SameType { static constexpr bool value = false; };
+template <typename A> struct SameType<A, A> { static constexpr bool value = true; };
+
+template <typename T, bool isInt> struct IsSignedInt { static constexpr bool value = false; };
+template <typename T> struct IsSignedInt<T, true> {
+    static constexpr bool value = (static_cast<T>(-1) < static_cast<T>(0));
+};
+
+template <typename T>
+struct DtypeTag {
+    static constexpr bool isFloat  = SameType<T, float>::value;
+    static constexpr bool isHalf   = SameType<T, half>::value;
+    static constexpr bool isInt16  = SameType<T, int16_t>::value;
+    static constexpr bool isUint16 = SameType<T, uint16_t>::value;
+    static constexpr bool isBf16   = (sizeof(T) == 2U) && !isHalf && !isInt16 && !isUint16;
+    static constexpr bool isInt8   = (sizeof(T) == 1U) && IsSignedInt<T, sizeof(T) == 1U>::value;
+    static constexpr bool isUint8  = (sizeof(T) == 1U) && !isInt8;
+    static constexpr bool isInt32  = (sizeof(T) == 4U) && !isFloat && IsSignedInt<T, (sizeof(T) == 4U) && !isFloat>::value;
+    static constexpr bool isUint32 = (sizeof(T) == 4U) && !isFloat && !isInt32;
+    static constexpr bool isInt64  = (sizeof(T) == 8U) && IsSignedInt<T, sizeof(T) == 8U>::value;
+    static constexpr bool isUint64 = (sizeof(T) == 8U) && !isInt64;
+};
+
+} // namespace NsConfusionTransposeD
+
+template <uint32_t schMode>
+__global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+{
+    REGISTER_TILING_DEFAULT(ConfusionTransposeDTilingData);
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    (void)workspace;
+
+    using Tag = NsConfusionTransposeD::DtypeTag<DTYPE_X>;
+
+    if constexpr (Tag::isFloat) {
+        if constexpr (schMode == 0U) {
+            NsConfusionTransposeD::RunFp32HeavyAdds(x, y, tiling);
+        } else if constexpr (schMode == 1U) {
+            NsConfusionTransposeD::RunExactCopy4B(x, y);
+        } else if constexpr (schMode == 2U) {
+            NsConfusionTransposeD::RunTinyIdentityCopy(x, y, tiling);
+        } else if constexpr (schMode == 3U) {
+            NsConfusionTransposeD::RunTiny4BGather(x, y, tiling);
+        }
+    } else if constexpr (Tag::isHalf) {
+        if constexpr (schMode == 0U) {
+            NsConfusionTransposeD::RunExactGatherOnChip2B<256U, 128U, 32U>(x, y);
+        } else if constexpr (schMode == 1U) {
+            NsConfusionTransposeD::RunExactGatherOnChip2B<128U, 64U, 16U>(x, y);
+        } else if constexpr (schMode == 2U) {
+            NsConfusionTransposeD::RunC30Vnchw(x, y);
+        } else if constexpr (schMode == 3U) {
+            NsConfusionTransposeD::RunC32Vnchw(x, y);
+        } else if constexpr (schMode == 4U) {
+            NsConfusionTransposeD::RunGeneric2BOrFallback(x, y, tiling);
+        }
+    } else if constexpr (Tag::isBf16) {
+        if constexpr (schMode == 0U) {
+            NsConfusionTransposeD::RunBf16Id2(x, y);
+        } else if constexpr (schMode == 1U) {
+            NsConfusionTransposeD::RunBf16Id12(x, y);
+        } else if constexpr (schMode == 4U) {
+            NsConfusionTransposeD::RunGeneric2BOrFallback(x, y, tiling);
+        }
+    } else if constexpr (Tag::isInt8) {
+        if constexpr (schMode == 0U) {
+            NsConfusionTransposeD::RunExactC3(x, y);
+        } else if constexpr (schMode == 1U) {
+            NsConfusionTransposeD::RunC28Vnchw(x, y);
+        } else if constexpr (schMode == 2U) {
+            NsConfusionTransposeD::RunC33Vnchw(x, y);
+        } else if constexpr (schMode == 4U) {
+            NsConfusionTransposeD::RunGeneric1BOrFallback(x, y, tiling);
+        }
+    } else if constexpr (Tag::isUint8) {
+        if constexpr (schMode == 0U) {
+            NsConfusionTransposeD::RunExactC7Swar(x, y);
+        } else if constexpr (schMode == 1U) {
+            NsConfusionTransposeD::RunC49Vnchw(x, y);
+        } else if constexpr (schMode == 4U) {
+            NsConfusionTransposeD::RunGeneric1BOrFallback(x, y, tiling);
+        }
+    } else if constexpr (Tag::isInt16) {
+        if constexpr (schMode == 0U) {
+            NsConfusionTransposeD::RunC4OnChip(x, y);
+        } else if constexpr (schMode == 4U) {
+            NsConfusionTransposeD::RunGeneric2BOrFallback(x, y, tiling);
+        }
+    } else if constexpr (Tag::isUint16) {
+        if constexpr (schMode == 0U) {
+            NsConfusionTransposeD::RunU16Id8(x, y);
+        } else if constexpr (schMode == 4U) {
+            NsConfusionTransposeD::RunGeneric2BOrFallback(x, y, tiling);
+        }
+    } else if constexpr (Tag::isInt32) {
+        if constexpr (schMode == 0U) {
+            NsConfusionTransposeD::RunC5OnChip(x, y);
+        } else if constexpr (schMode == 1U) {
+            NsConfusionTransposeD::RunExactCopy4B(x, y);
+        } else if constexpr (schMode == 4U) {
+            NsConfusionTransposeD::RunGeneric4B8BOrFallback(x, y, tiling);
+        }
+    } else if constexpr (Tag::isUint32) {
+        if constexpr (schMode == 0U) {
+            NsConfusionTransposeD::RunExactGather<24U, 6U, 4U, false>(x, y, tiling);
+        } else if constexpr (schMode == 4U) {
+            NsConfusionTransposeD::RunGeneric4B8BOrFallback(x, y, tiling);
+        }
+    } else if constexpr (Tag::isInt64) {
+        if constexpr (schMode == 0U) {
+            NsConfusionTransposeD::RunC6OnChip(x, y);
+        } else if constexpr (schMode == 4U) {
+            NsConfusionTransposeD::RunGeneric4B8BOrFallback(x, y, tiling);
+        }
+    } else {
+        if constexpr (schMode == 0U) {
+            NsConfusionTransposeD::RunExactGather<96U, 24U, 4U, true>(x, y, tiling);
+        } else if constexpr (schMode == 4U) {
+            NsConfusionTransposeD::RunGeneric4B8BOrFallback(x, y, tiling);
+        }
+    }
+}

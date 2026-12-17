@@ -1,0 +1,21 @@
+/*!
+ * \file p_relu_grad_update_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _PRELUGRADUPDATE_TILING_DATA_H_
+#define _PRELUGRADUPDATE_TILING_DATA_H_
+
+struct PReluGradUpdateTilingData {
+    int64_t totalNum = 0;        // 参与计算的元素总数 = rowNum * inner
+    int64_t inner = 1;           // 每行（单个通道）元素数
+    int64_t channelNum = 1;      // C = features.shape[1] = weights.shape[0]
+    int64_t rowNum = 0;          // 行数 = N * C
+    int64_t ubFactor = 128;      // 单次搬入 UB 的元素数（128 的倍数：fp32=512B / f16=256B，满足 256B 向量宽度）
+    int64_t tilesPerRow = 1;     // 每行切分块数 = ceil(inner / ubFactor)
+    int64_t totalChunks = 0;     // 全局块数 = rowNum * tilesPerRow
+    int64_t chunksPerCore = 0;   // 每核基础块数 = floor(totalChunks / blockDim)
+    int64_t weightCacheLen = 1;  // UB 内权重缓存窗口的元素数 = min(C, 1024)
+    int64_t chunkRemainder = 0;  // 前 chunkRemainder 个核各多分 1 块（floor+remainder 均衡分配）
+};
+#endif

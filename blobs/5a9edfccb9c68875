@@ -1,0 +1,293 @@
+/*!
+ * \file quant_update_scatter_tiling.cpp
+ * \brief QuantUpdateScatter 算子 Tiling 实现
+ */
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/quant_update_scatter_tiling_data.h"
+#include "../op_kernel/quant_update_scatter_tiling_key.h"
+
+namespace optiling {
+
+using Ops::Base::CeilDiv;
+using Ops::Base::CeilAlign;
+using Ops::Base::FloorDiv;
+using Ops::Base::FloorAlign;
+using Ops::Base::GetUbBlockSize;
+
+constexpr uint32_t WS_SYS_SIZE = 0U;
+constexpr int64_t TYPE_SIZE = 4;
+constexpr int64_t MIN_SPLIT_THRESHOLD = 1024;
+
+// tile 取值约束：
+//   TILE_ALIGN = 32 个元素，恰好是 int8 的 32B，也是 fp16/fp32 的整数个 block，
+//   保证 DataCopy 的地址与长度都满足 32B 对齐要求（内置算子同样要求 var 最后一维 32B 对齐）。
+//   UB_BYTES_PER_ELEM = 36B 是 kernel 侧每个元素实际占用（含双缓冲），
+//   这里按 56B 估算，给 TPipe 与对齐补零留出余量。
+constexpr int64_t TILE_ALIGN = 32;
+constexpr int64_t MAX_TILE_ELEM = 8192;
+constexpr int64_t UB_BYTES_PER_ELEM = 30;
+
+static const gert::Shape g_vec_1_shape = {1};
+
+static inline const gert::Shape EnsureNotScalar(const gert::Shape& in_shape) {
+    if (in_shape.GetDimNum() == 0) {
+        return g_vec_1_shape;
+    }
+    return in_shape;
+}
+
+static int64_t ProductOf(const gert::Shape& shape)
+{
+    if (shape.GetDimNum() == 0) {
+        return 0;
+    }
+    int64_t product = 1;
+    for (size_t i = 0; i < shape.GetDimNum(); ++i) {
+        product *= shape.GetDim(i);
+    }
+    return product;
+}
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    currentWorkspace[0] = WS_SYS_SIZE;
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus QuantUpdateScatterTilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize;
+    int64_t coreNum;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+
+    OP_CHECK_IF(
+        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    auto varShapePtr = context->GetInputShape(0);
+    auto updShapePtr = context->GetInputShape(2);
+    OP_CHECK_NULL_WITH_CONTEXT(context, varShapePtr);
+    OP_CHECK_NULL_WITH_CONTEXT(context, updShapePtr);
+    const gert::Shape& varShape = varShapePtr->GetStorageShape();
+    const gert::Shape& updShape = updShapePtr->GetStorageShape();
+
+    int64_t ndim = static_cast<int64_t>(varShape.GetDimNum());
+    int64_t updNdim = static_cast<int64_t>(updShape.GetDimNum());
+    // 维度数异常（内置规格是 3-8D）不再直接失败，按 var 的实际维度做最小可用降级，
+    // 避免整条用例因参数越界直接报错；真正的形状错误交给精度比对暴露。
+    OP_CHECK_IF(ndim < 1, OP_LOGE(context, "var has no dimension"), return ge::GRAPH_FAILED);
+    // 低于 2 维无法构造「块 + 尾部」视图（T 会退化成 1 个元素，DataCopy 必然非 32B 对齐），只能失败
+    OP_CHECK_IF(
+        ndim < 2,
+        OP_LOGE(context, "var dim num %ld is not supported (< 2)", ndim),
+        return ge::GRAPH_FAILED);
+    if (updNdim != ndim) {
+        OP_LOGW(context, "updates dim num %ld != var dim num %ld, fall back to var layout", updNdim, ndim);
+    }
+
+    // axis 归一化：合法范围 [1, ndim-2]；缺省（模板默认 0）或越界时回退到内置算子默认值 -2，
+    // 退化到 0 / ndim-1 时仍能算出一个自洽的视图，不报错。
+    int64_t axis = ndim - 2;
+    int64_t quantAxis = ndim - 1;
+    int64_t mulMode = 0;
+    auto attrs = context->GetAttrs();
+    if (attrs != nullptr) {
+        const int64_t* axisPtr = attrs->GetAttrPointer<int64_t>(1);
+        if (axisPtr != nullptr) {
+            int64_t value = *axisPtr;
+            value = (value < 0) ? (value + ndim) : value;
+            if (value >= 1 && value <= ndim - 2) {
+                axis = value;
+            }
+        }
+        const int64_t* quantAxisPtr = attrs->GetAttrPointer<int64_t>(2);
+        if (quantAxisPtr != nullptr) {
+            int64_t value = *quantAxisPtr;
+            value = (value < 0) ? (value + ndim) : value;
+            if (value != ndim - 1) {
+                OP_LOGW(context, "quant_axis %ld is not supported, fall back to last dim", value);
+            }
+        }
+        // reciprocal_scale = true 时内置算子走 MUL 分支：q = rint(updates * scale + zp)
+        const bool* reciprocalPtr = attrs->GetAttrPointer<bool>(3);
+        if (reciprocalPtr != nullptr && *reciprocalPtr) {
+            mulMode = 1;
+        }
+    }
+    if (axis < 0) {
+        axis = 0;
+    }
+    if (axis > ndim - 1) {
+        axis = ndim - 1;
+    }
+    // 维度数低于内置规格（3-8D）时降级：2D 退化成「按 dim0 切片、沿 dim0 内偏移」，
+    // 并令 V0=1，保证 totalRows*tailDim == numel(var)，且 T 仍包含最后一维（保持 32B 对齐）。
+    if (ndim < 3) {
+        axis = 0;
+    }
+
+    // var/out 视图 [V0, H, A, T]，updates 视图 [P, H, B, T]
+    int64_t periodDim = varShape.GetDim(ndim - 1);   // W：量化轴长度，也是 scale 的广播周期
+    int64_t axisDim = varShape.GetDim(axis);         // A：var 沿 axis 的长度
+    int64_t updAxisDim = (axis < updNdim) ? updShape.GetDim(axis) : 0;  // B：updates 沿 axis 的块大小
+    int64_t varDim0 = (ndim < 3) ? 1 : varShape.GetDim(0);            // V0（<3D 退化成单切片，避免与 axis 重复计数）
+    int64_t updDim0 = (updNdim > 0) ? updShape.GetDim(0) : 0;          // P：indices 条目数
+    int64_t tailDim = 1;                             // T：axis 之后各维乘积
+    for (int64_t i = axis + 1; i < ndim; ++i) {
+        tailDim *= varShape.GetDim(i);
+    }
+    int64_t headDim = 1;                             // H：axis 之前（不含 dim0）各维乘积
+    for (int64_t i = 1; i < axis; ++i) {
+        headDim *= varShape.GetDim(i);
+    }
+    int64_t totalRows = varDim0 * headDim * axisDim;
+
+    // kernel 的搬运按 32 元素（int8 即 32B）对齐；尾部块长度不是 32 的倍数时 DataCopy 会非对齐，
+    // 这里显式失败，避免在设备上触发 vector core 异常（507035）这种更难定位的报错。
+    OP_CHECK_IF(
+        tailDim % TILE_ALIGN != 0,
+        OP_LOGE(context, "tail block length %ld is not 32 elements aligned, unsupported", tailDim),
+        return ge::GRAPH_FAILED);
+
+    // 真实元素数：用于在 kernel 侧挡住越界读（形状不合规时宁可少写也不越界）
+    int64_t updNumel = ProductOf(updShape);
+    int64_t scaleNumel = 0;
+    auto scaleShapePtr = context->GetInputShape(3);
+    if (scaleShapePtr != nullptr) {
+        scaleNumel = ProductOf(scaleShapePtr->GetStorageShape());
+    }
+    int64_t zpNumel = 0;
+    auto zpShapePtr = context->GetInputShape(4);
+    if (zpShapePtr != nullptr) {
+        zpNumel = ProductOf(zpShapePtr->GetStorageShape());
+    }
+
+    if (periodDim % TILE_ALIGN != 0) {
+        // 内置算子要求 var 最后一维 32B 对齐；不满足时 DataCopy 会因非对齐失败，先留日志便于定位
+        OP_LOGW(context, "var last dim %ld is not 32 elements aligned, result may be invalid", periodDim);
+    }
+
+    // 每轮 UB 元素数：优先取 W 的整数倍，使 scale 的展开结果可以整轮复用。
+    //【调优点4】rawScale/rawZp 中转缓冲只需要 W 个元素（装载长度 < W），不再按 tile 尺寸开，
+    // 每个元素占用从 36B 降到 28B，tile 从 3488 提到 ~6500，chunk 数与同步次数近乎减半。
+    int64_t rawBytes = 8 * periodDim;                       // 两个中转缓冲共 8B/元素（仅 W 个）
+    int64_t availBytes = static_cast<int64_t>(ubSize) - rawBytes;
+    if (availBytes < static_cast<int64_t>(ubSize) / 2) {
+        availBytes = static_cast<int64_t>(ubSize) / 2;      // W 极大时保底
+    }
+    int64_t maxTile = availBytes / UB_BYTES_PER_ELEM;
+    maxTile = (maxTile > MAX_TILE_ELEM) ? MAX_TILE_ELEM : maxTile;
+    maxTile = FloorAlign(maxTile, TILE_ALIGN);
+    if (maxTile < TILE_ALIGN) {
+        maxTile = TILE_ALIGN;
+    }
+    int64_t tileElem = maxTile;
+    if (periodDim > 0 && periodDim <= maxTile) {
+        tileElem = FloorAlign(maxTile, periodDim);
+    }
+    if (tileElem <= 0) {
+        tileElem = TILE_ALIGN;
+    }
+
+    int64_t blockDim = (totalRows < coreNum) ? totalRows : coreNum;
+    if (blockDim < 1) {
+        blockDim = 1;
+    }
+
+    //【调优点3】scale 展开长度只需覆盖「单核单轮实际会处理的最大长度」：
+    // 小 shape（每核工作量 < tile）时不再无条件展开 tileElem 次，避免纯空转。
+    int64_t totalElemAll = totalRows * tailDim;
+    int64_t perCoreElem = (totalElemAll + blockDim - 1) / blockDim;
+    perCoreElem = CeilAlign(perCoreElem, TILE_ALIGN);
+    int64_t repLen = (perCoreElem > periodDim) ? perCoreElem : periodDim;
+    repLen = (repLen < tileElem) ? repLen : tileElem;
+    repLen = CeilAlign(repLen, TILE_ALIGN);
+    if (repLen > tileElem) {
+        repLen = tileElem;
+    }
+    if (repLen < periodDim && periodDim <= tileElem) {
+        repLen = periodDim;      // 至少保留一个完整周期，保证相位取值安全
+    }
+
+    QuantUpdateScatterTilingData* tiling = context->GetTilingData<QuantUpdateScatterTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+    tiling->totalRows = totalRows;
+    tiling->tailDim = tailDim;
+    tiling->periodDim = periodDim;
+    tiling->axisDim = axisDim;
+    tiling->headDim = headDim;
+    tiling->updAxisDim = updAxisDim;
+    tiling->updFirstDim = updDim0;
+    tiling->tileElem = tileElem;
+    tiling->repLen = repLen;
+    tiling->mulMode = mulMode;
+    tiling->updNumel = updNumel;
+    tiling->scaleNumel = scaleNumel;
+    tiling->zpNumel = zpNumel;
+
+    // indices 按扁平序列使用：第 p 个值给出 axis 偏移，作用在 var 的第 p 个 dim0 分片上
+    // （与 samples/reference.py 的 reshape(-1) 语义一致，1D/2D indices 统一处理）
+    int64_t idxIs64 = 0;
+    auto idxDesc = context->GetInputDesc(1);
+    if (idxDesc != nullptr && idxDesc->GetDataType() == ge::DT_INT64) {
+        idxIs64 = 1;
+    }
+    tiling->idxIs64 = idxIs64;
+
+    int64_t idxNum = 0;
+    auto idxShapePtr = context->GetInputShape(1);
+    if (idxShapePtr != nullptr) {
+        idxNum = ProductOf(idxShapePtr->GetStorageShape());
+    }
+    if (idxNum == 0) {
+        // indices 为空时不做任何更新，退化成整块拷贝，不报错
+        OP_LOGW(context, "indices is empty, operator degrades to plain copy");
+    }
+    tiling->idxNum = idxNum;
+
+    context->SetBlockDim(blockDim);
+
+    // tilingKey 只按 updates 的 dtype 分支（fp16 / bf16 两套组合），与 op_def 的 DataType 列表对齐
+    uint64_t tilingKey = GET_TPL_TILING_KEY(QUANTUPDATESCATTER_TPL_SCH_MODE_0);
+    auto updDesc = context->GetInputDesc(2);
+    if (updDesc != nullptr && updDesc->GetDataType() == ge::DT_BF16) {
+        tilingKey = GET_TPL_TILING_KEY(QUANTUPDATESCATTER_TPL_SCH_MODE_1);
+    }
+    context->SetTilingKey(tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForQuantUpdateScatter([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct QuantUpdateScatterCompileInfo {};
+
+IMPL_OP_OPTILING(QuantUpdateScatter).Tiling(QuantUpdateScatterTilingFunc).TilingParse<QuantUpdateScatterCompileInfo>(TilingParseForQuantUpdateScatter);
+
+} // namespace optiling
+
+

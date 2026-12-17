@@ -1,0 +1,24 @@
+/*!
+ * \file strided_slice_grad_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _STRIDEDSLICEGRAD_TILING_DATA_H_
+#define _STRIDEDSLICEGRAD_TILING_DATA_H_
+
+// 说明：本算子的切分参数全部在 kernel 侧由 shape/begin/end/strides 的**值**推导，
+// host 侧只传"总量 + rank + spec 长度 + dtype 标记 + 5 个 mask 属性"。
+// 注意：host 与 kernel 共用本结构，字段顺序即 tiling 二进制布局，只能在末尾追加。
+struct StridedSliceGradTilingData {
+    int64_t yTotal = 0;        // 输出 y 的元素总数 = prod(shape)
+    int64_t beginMask = 0;     // attr begin_mask
+    int64_t endMask = 0;       // attr end_mask
+    int64_t ellipsisMask = 0;  // attr ellipsis_mask
+    int64_t newAxisMask = 0;   // attr new_axis_mask
+    int64_t shrinkMask = 0;    // attr shrink_axis_mask
+    int32_t rank = 0;          // len(shape)（输出 rank）
+    int32_t specLen = 0;       // len(begin) = len(end) = len(strides)
+    int32_t idxIs64 = 0;       // shape/begin/end/strides 的整型宽度：0=int32，1=int64
+    int32_t dataBytes = 2;     // dy/y 元素字节数：2=fp16/bf16，4=fp32
+    int32_t shapeIs64 = 0;     // shape 张量整型宽度：0=int32，1=int64（可与 begin/end/strides 不同）
+};

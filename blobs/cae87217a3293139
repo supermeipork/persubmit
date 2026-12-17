@@ -1,0 +1,8 @@
+#ifndef _CONFUSIONTRANSPOSED_TILING_DATA_H_
+#define _CONFUSIONTRANSPOSED_TILING_DATA_H_
+#include <cstdint>
+struct ConfusionTransposeDTilingData {
+    uint32_t d[4];
+};
+static_assert(sizeof(ConfusionTransposeDTilingData) == 16U, "16B TilingData");
+#endif

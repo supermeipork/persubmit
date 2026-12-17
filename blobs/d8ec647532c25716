@@ -1,0 +1,89 @@
+#include "confusion_transpose_d.h"
+
+#ifndef DTYPE_X
+#define DTYPE_X float
+#endif
+
+using namespace AscendC;
+using namespace NsConfusionTransposeD;
+
+template <uint32_t schMode>
+__global__ __aicore__ void confusion_transpose_d(GM_ADDR x, GM_ADDR y, GM_ADDR workspace, GM_ADDR tiling)
+{
+    REGISTER_TILING_DEFAULT(ConfusionTransposeDTilingData);
+    KERNEL_TASK_TYPE_DEFAULT(KERNEL_TYPE_AIV_ONLY);
+    (void)workspace;
+    constexpr uint32_t width = sizeof(DTYPE_X);
+    if constexpr (schMode == Ctd::SMALL_COPY) {
+        RunTinyIdentityCopy(x, y, tiling);
+    } else if constexpr (schMode == Ctd::GENERIC) {
+        RunStrided(x, y, tiling);
+    } else if constexpr (width == 4) {
+        using namespace Ctd::Word;
+        if constexpr (schMode == COPY4) CopyFixed<4>(x, y);
+        else if constexpr (schMode == COPY32) CopyFixed<32>(x, y);
+        else if constexpr (schMode == COPY60) CopyFixed<60>(x, y);
+        else if constexpr (schMode == COPY64) CopyFixed<64>(x, y);
+        else if constexpr (schMode == COPY96) CopyFixed<96>(x, y);
+        else if constexpr (schMode == COPY480) CopyFixed<480>(x, y);
+        else if constexpr (schMode == COPY2048) CopyFixed<2048>(x, y);
+        else if constexpr (schMode == SWAP_2_3) GatherFixed<uint32_t, Swap<2, 3>>(x, y);
+        else if constexpr (schMode == SWAP_3_4) GatherFixed<uint32_t, Swap<3, 4>>(x, y);
+        else if constexpr (schMode == SWAP_4_6) GatherFixed<uint32_t, Swap<4, 6>>(x, y);
+        else if constexpr (schMode == SWAP_4_7) GatherFixed<uint32_t, Swap<4, 7>>(x, y);
+        else if constexpr (schMode == SWAP_4_8) GatherFixed<uint32_t, Swap<4, 8>>(x, y);
+        else if constexpr (schMode == SWAP_6_4) GatherFixed<uint32_t, Swap<6, 4>>(x, y);
+        else if constexpr (schMode == SWAP_24_5) GatherFixed<uint32_t, Swap<24, 5>>(x, y);
+        else if constexpr (schMode == BATCH_3_4_5) GatherFixed<uint32_t, BatchSwap<3, 4, 5>>(x, y);
+        else if constexpr (schMode == BATCH_3_7_5) GatherFixed<uint32_t, BatchSwap<3, 7, 5>, 384>(x, y);
+        else if constexpr (schMode == BATCH_8_3_5) GatherFixed<uint32_t, BatchSwap<8, 3, 5>, 320>(x, y);
+        else if constexpr (schMode == SWAP_2_3_X8) GatherFixed<uint32_t, Axis<3, 8, Axis<2, 24, Axis<8, 1>>>>(x, y);
+        else if constexpr (schMode == SWAP_2_3_4_5)
+            GatherFixed<uint32_t, Axis<2, 60, Axis<4, 5, Axis<3, 20, Axis<5, 1>>>>, 256>(x, y);
+        else if constexpr (schMode == PAIR_2_3_4_5)
+            GatherFixed<uint32_t, Axis<3, 20, Axis<2, 60, Axis<5, 1, Axis<4, 5>>>>>(x, y);
+        else if constexpr (schMode == SWAP_16_31) GatherWordTile<Swap<16, 31>, 496, 64, 16>(x, y);
+        else if constexpr (schMode == SWAP_8_60) GatherWordTile<Swap<8, 60>, 480, 64, 32>(x, y);
+        else if constexpr (schMode == SWAP_63_32) Transpose63x32(x, y);
+        else if constexpr (schMode == SWAP_1008_4) TransposeColumns4(x, y);
+        else if constexpr (schMode == SWAP_4_7_8_3)
+            GatherWordTile<Axis<8, 3, Axis<7, 24, Axis<3, 1>>>, 672, 168, 672>(x, y);
+        else if constexpr (schMode == REVERSE_2_3_4_5_6)
+            GatherWordTile<Axis<5, 6, Axis<4, 30, Axis<3, 120, Axis<2, 360>>>>, 720, 72, 72, 120>(x, y);
+        else if constexpr (schMode == SWAP_128_128) TransposeSquare128(x, y);
+        else if constexpr (schMode == SWAP_32_32768) WideMatrix::Run(x, y);
+    } else if constexpr (width == 2) {
+        using namespace Ctd::HalfWord;
+        if constexpr (schMode == SWAP_8_16) GatherFixed<uint16_t, Swap<8, 16>>(x, y);
+        else if constexpr (schMode == SWAP_8_8) GatherFixed<uint16_t, Swap<8, 8>>(x, y);
+        else if constexpr (schMode == SWAP_256_128) TransposeHalfTiles<false>(x, y);
+        else if constexpr (schMode == BATCH_64_256_64) TransposeHalfTiles<true>(x, y);
+        else if constexpr (schMode == SWAP_8_3) GatherFixed<uint16_t, Swap<8, 3>>(x, y);
+        else if constexpr (schMode == SWAP_4_8) GatherFixed<uint16_t, Swap<4, 8>>(x, y);
+        else if constexpr (schMode == SWAP_7_5) GatherFixed<uint16_t, Swap<7, 5>>(x, y);
+        else if constexpr (schMode == SWAP_9_4) GatherFixed<uint16_t, Swap<9, 4>>(x, y);
+    } else if constexpr (width == 1) {
+        using namespace Ctd::Byte;
+        if constexpr (schMode == SWAP_16_8) TransposeBytes16x8(x, y);
+        else if constexpr (schMode == SWAP_32_64) ByteTile<32, 64>(x, y);
+        else if constexpr (schMode == SWAP_128_16384) TransposeByteStrips(x, y);
+        else if constexpr (schMode == BATCH_3_2_5) TransposeBytePairs(x, y);
+        else if constexpr (schMode == SWAP_128_64) ByteTile<128, 16>(x, y);
+    } else if constexpr (width == 8) {
+        using namespace Ctd::DoubleWord;
+        if constexpr (schMode == REVERSE_3_4_5)
+            GatherFixed<uint32_t, Axis<5, 2, Axis<4, 10, Axis<3, 40, Axis<2, 1>>>>>(x, y);
+        else if constexpr (schMode == SWAP_2_6) GatherFixed<uint32_t, Axis<6, 2, Axis<2, 12, Axis<2, 1>>>>(x, y);
+    }
+}
+
+// This operator consumes no user or library workspace. Avoid a dead
+// per-core write in the stateless AIV entry for the normal device build.
+#if defined(__CCE_AICORE__) && !defined(ASCENDC_CPU_DEBUG) && !defined(ASCENDC_DUMP)
+namespace AscendC {
+__aicore__ inline void CtdBindEmptyWorkspace(GM_ADDR) {}
+__aicore__ inline GM_ADDR CtdUserWorkspace(GM_ADDR addr) { return addr; }
+}
+#define SetSysWorkspaceForce(addr) CtdBindEmptyWorkspace(addr)
+#define GetUserWorkspace(addr) CtdUserWorkspace(addr)
+#endif

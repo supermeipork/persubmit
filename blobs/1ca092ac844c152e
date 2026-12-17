@@ -1,0 +1,192 @@
+/*!
+ * \file p_relu_grad_update_tiling.cpp
+ * \brief PReluGradUpdate 算子 Tiling 实现
+ */
+
+#include "register/op_def_registry.h"
+#include "op_common/log/log.h"
+#include "op_common/op_host/util/math_util.h"
+#include "op_common/op_host/util/platform_util.h"
+#include "../op_kernel/p_relu_grad_update_tiling_data.h"
+#include "../op_kernel/p_relu_grad_update_tiling_key.h"
+
+#include <algorithm>
+
+namespace optiling {
+
+using Ops::Base::CeilDiv;
+using Ops::Base::CeilAlign;
+using Ops::Base::FloorDiv;
+using Ops::Base::FloorAlign;
+using Ops::Base::GetUbBlockSize;
+
+constexpr uint32_t WS_SYS_SIZE = 0U;
+constexpr int64_t MIN_SPLIT_THRESHOLD = 1024;
+
+// 单元素占用的 UB 字节数（输入 grads/features + 输出 dx/update + 中间 tmp/zero + mask）
+// 每元素：grads(T) + features(T) + dx(T) + update(T) + tmp(T) + zero(T) + mask(1B)
+template <typename T>
+constexpr int64_t BufferBytesPerElem()
+{
+    return 6 * sizeof(T) + 1;
+}
+
+static const gert::Shape g_vec_1_shape = {1};
+
+static inline const gert::Shape EnsureNotScalar(const gert::Shape& in_shape) {
+    if (in_shape.GetDimNum() == 0) {
+        return g_vec_1_shape;
+    }
+    return in_shape;
+}
+
+static ge::graphStatus GetPlatformInfo(gert::TilingContext* context, uint64_t& ubSize, int64_t& coreNum)
+{
+    fe::PlatFormInfos* platformInfoPtr = context->GetPlatformInfo();
+    OP_CHECK_NULL_WITH_CONTEXT(context, platformInfoPtr);
+    auto ascendcPlatform = platform_ascendc::PlatformAscendC(platformInfoPtr);
+    coreNum = ascendcPlatform.GetCoreNumAiv();
+    OP_CHECK_IF(coreNum == 0, OP_LOGE(context, "coreNum is 0"), return ge::GRAPH_FAILED);
+    ascendcPlatform.GetCoreMemSize(platform_ascendc::CoreMemType::UB, ubSize);
+    OP_CHECK_IF(ubSize == 0, OP_LOGE(context, "ubSize is 0"), return ge::GRAPH_FAILED);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus GetWorkspaceSize(gert::TilingContext* context)
+{
+    size_t* currentWorkspace = context->GetWorkspaceSizes(1);
+    OP_CHECK_NULL_WITH_CONTEXT(context, currentWorkspace);
+    currentWorkspace[0] = WS_SYS_SIZE;
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus PReluGradUpdateTilingFunc(gert::TilingContext* context)
+{
+    uint64_t ubSize;
+    int64_t coreNum;
+    OP_CHECK_IF(
+        GetPlatformInfo(context, ubSize, coreNum) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetPlatformInfo error"),
+        return ge::GRAPH_FAILED);
+
+    OP_CHECK_IF(
+        GetWorkspaceSize(context) != ge::GRAPH_SUCCESS,
+        OP_LOGE(context, "GetWorkspaceSize error"),
+        return ge::GRAPH_FAILED);
+
+    PReluGradUpdateTilingData* tiling = context->GetTilingData<PReluGradUpdateTilingData>();
+    OP_CHECK_NULL_WITH_CONTEXT(context, tiling);
+
+    // ---- 读取输入 shape ----
+    const gert::Shape* gradsShape = context->GetInputShape(0);
+    const gert::Shape* featuresShape = context->GetInputShape(1);
+    const gert::Shape* weightsShape = context->GetInputShape(2);
+    OP_CHECK_NULL_WITH_CONTEXT(context, gradsShape);
+    OP_CHECK_NULL_WITH_CONTEXT(context, featuresShape);
+    OP_CHECK_NULL_WITH_CONTEXT(context, weightsShape);
+
+    // 展平 features 总元素数
+    int64_t totalNum = 1;
+    for (size_t i = 0; i < featuresShape->GetDimNum(); i++) {
+        totalNum *= featuresShape->GetDim(i);
+    }
+    if (totalNum <= 0) {
+        OP_LOGE(context, "invalid totalNum");
+        return ge::GRAPH_FAILED;
+    }
+
+    // 通道数 C：weights 的长度（已归一化为至少 1-D）
+    const gert::Shape wShape = EnsureNotScalar(*weightsShape);
+    int64_t channels = (wShape.GetDimNum() > 0) ? wShape.GetDim(0) : 1;
+    if (channels <= 0) {
+        channels = 1;
+    }
+
+    // 通道维之后的元素数 innerSize = H*W*...
+    // features 布局为 [N, C, H, W, ...]（ND），C 是 dim1。
+    // 若 features 只有 2 维 [N, C]，则 innerSize = 1。
+    int64_t innerSize = 1;
+    size_t fDim = featuresShape->GetDimNum();
+    if (fDim >= 2) {
+        for (size_t i = 2; i < fDim; i++) {
+            innerSize *= featuresShape->GetDim(i);
+        }
+    }
+    if (innerSize <= 0) {
+        innerSize = 1;
+    }
+
+    // 总通道段数 = totalNum / innerSize
+    int64_t segNum = (totalNum + innerSize - 1) / innerSize;
+
+    // ---- 数据类型与 UB 预算 ----
+    auto inputDesc = context->GetInputDesc(0);
+    OP_CHECK_NULL_WITH_CONTEXT(context, inputDesc);
+    ge::DataType dtype = inputDesc->GetDataType();
+    int64_t elemBytes;
+    uint64_t tilingKey;
+    if (dtype == ge::DT_FLOAT16) {
+        elemBytes = 2;
+        tilingKey = GET_TPL_TILING_KEY(PRELUGRADUPDATE_TPL_SCH_MODE_0);
+    } else if (dtype == ge::DT_BF16) {
+        elemBytes = 2;
+        tilingKey = GET_TPL_TILING_KEY(PRELUGRADUPDATE_TPL_SCH_MODE_2);
+    } else {
+        elemBytes = 4;
+        tilingKey = GET_TPL_TILING_KEY(PRELUGRADUPDATE_TPL_SCH_MODE_1);
+    }
+
+    // UB 可容纳的每块最大元素数
+    int64_t bufferBytesPerElem = (dtype == ge::DT_FLOAT16 || dtype == ge::DT_BF16)
+                                     ? BufferBytesPerElem<half>()
+                                     : BufferBytesPerElem<float>();
+    // 预留权重 buffer（每核拷贝整 C 个权重的 UB 占用）
+    int64_t weightsBytes = channels * elemBytes;
+    int64_t ubAvail = (int64_t)ubSize > weightsBytes ? (int64_t)ubSize - weightsBytes : 1;
+    int64_t maxElemNum = ubAvail / bufferBytesPerElem;
+    // 按 256B 对齐（Vector 指令效率）
+    int64_t alignFactor = 256 / elemBytes;   // FP32:64, FP16/BF16:128
+    if (alignFactor < 1) {
+        alignFactor = 1;
+    }
+    int64_t ubFactor = (maxElemNum / alignFactor) * alignFactor;
+    if (ubFactor < 1) {
+        ubFactor = 1;
+    }
+
+    // ---- 多核切分（按通道段为单位） ----
+    // 实际使用的核数：不超过总段数，保证每核至少一个段
+    int64_t usedCore = std::min(coreNum, segNum);
+    if (usedCore < 1) {
+        usedCore = 1;
+    }
+    // 每个核处理的段数
+    int64_t blockSeg = (segNum + usedCore - 1) / usedCore;
+    if (blockSeg < 1) {
+        blockSeg = 1;
+    }
+
+    // ---- 填充 tiling 数据 ----
+    tiling->totalNum = totalNum;
+    tiling->blockFactor = blockSeg * innerSize;   // 每核元素数
+    tiling->ubFactor = ubFactor;
+    tiling->channels = channels;
+    tiling->innerSize = innerSize;
+    tiling->blockSeg = blockSeg;
+    tiling->totalSeg = segNum;
+
+    context->SetBlockDim(usedCore);
+    context->SetTilingKey(tilingKey);
+    return ge::GRAPH_SUCCESS;
+}
+
+static ge::graphStatus TilingParseForPReluGradUpdate([[maybe_unused]] gert::TilingParseContext* context)
+{
+    return ge::GRAPH_SUCCESS;
+}
+
+struct PReluGradUpdateCompileInfo {};
+
+IMPL_OP_OPTILING(PReluGradUpdate).Tiling(PReluGradUpdateTilingFunc).TilingParse<PReluGradUpdateCompileInfo>(TilingParseForPReluGradUpdate);
+
+} // namespace optiling

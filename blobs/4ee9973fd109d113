@@ -1,0 +1,24 @@
+/*!
+ * \file strided_slice_grad_tiling_data.h
+ * \brief tiling data struct
+ */
+
+#ifndef _STRIDEDSLICEGRAD_TILING_DATA_H_
+#define _STRIDEDSLICEGRAD_TILING_DATA_H_
+
+// kernel 需要 5 个 mask 才能还原 strided_slice 的 spec，而属性不会下发到 kernel，
+// 只能随 tiling 传；rank/specLen 决定 kernel 从 GM 读多少元素，同样必须下发。
+// 注意：字段顺序与 tests/ut/op_host 的 expectTilingData 逐字段对应，改动需同步。
+struct StridedSliceGradTilingData {
+    int64_t totalNum = 0;     // y 的元素总数
+    int64_t blockFactor = 1;  // 每个核处理的元素数
+    int64_t ubFactor = 0;     // 单次 UB 循环处理的元素数
+    int64_t rank = 0;         // y 的维数 R（= shape 输入的元素个数）
+    int64_t specLen = 0;      // begin/end/strides 长度 n（slice spec 长度）
+    int64_t beginMask = 0;    // begin_mask
+    int64_t endMask = 0;      // end_mask
+    int64_t ellipsisMask = 0; // ellipsis_mask
+    int64_t newAxisMask = 0;  // new_axis_mask
+    int64_t shrinkAxisMask = 0; // shrink_axis_mask
+};
+#endif

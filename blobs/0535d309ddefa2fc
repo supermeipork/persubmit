@@ -1,0 +1,22 @@
+/*!
+ * \file p_relu_grad_update_tiling_data.h
+ * \brief tiling data struct
+ *
+ * 字段与 op_host/p_relu_grad_update_tiling.cpp 的赋值一一对应；
+ * op_kernel 直接按本结构读取，改动字段需要同步 tests/ut 下的 tiling fixture。
+ */
+
+#ifndef _PRELUGRADUPDATE_TILING_DATA_H_
+#define _PRELUGRADUPDATE_TILING_DATA_H_
+
+struct PReluGradUpdateTilingData {
+    int64_t totalNum = 0;     // 总元素数量
+    int64_t blockFactor = 1;  // 每个核处理的元素数量
+    int64_t ubFactor = 0;     // 每次 UB 循环处理的元素数量
+    int64_t channelNum = 0;   // 通道数 C（weights 长度），权重按第 1 维广播
+    int64_t innerSize = 0;    // 每个通道内连续元素个数（features 第 2 维之后各维累乘）
+    int64_t mode = 0;         // 0：按通道平面循环；1：单周期权重常驻
+    int64_t isBf16 = 0;       // 16bit 通路内区分 bfloat16 与 float16
+};
+#endif
+    

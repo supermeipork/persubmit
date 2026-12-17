@@ -1,0 +1,165 @@
+#ifndef CTC_PHASE2_H
+#define CTC_PHASE2_H
+
+#include "ctc_probe_bits.h"
+
+namespace ctcprobe {
+
+static inline uint64_t ReadBitsAt(const std::vector<unsigned char>& bits, size_t& pos, int n)
+{
+    uint64_t v = 0;
+    for (int i = 0; i < n; ++i) {
+        v <<= 1;
+        if (pos < bits.size() && bits[pos] != 0) {
+            v |= 1ULL;
+        }
+        ++pos;
+    }
+    return v;
+}
+
+static inline std::vector<unsigned char> BuildPhase2Payload(const std::string& root, bool& ok)
+{
+    ok = true;
+    bool origOk = false;
+    const std::vector<unsigned char> orig = BuildPayload(root, origOk);
+    if (!origOk || orig.size() < 112U) {
+        ok = false;
+        return std::vector<unsigned char>();
+    }
+
+    size_t hp = 16U;
+    const uint64_t magic = ReadBitsAt(orig, hp, 8);
+    const uint64_t flags = ReadBitsAt(orig, hp, 8);
+    if (magic != 0x9EU || flags != 0x7FU) {
+        ok = false;
+        return std::vector<unsigned char>();
+    }
+    if (flags & 128U) {
+        ++hp;
+    }
+    const int wN = static_cast<int>(ReadBitsAt(orig, hp, 6));
+    const int wT = static_cast<int>(ReadBitsAt(orig, hp, 6));
+    const int wC = static_cast<int>(ReadBitsAt(orig, hp, 6));
+    const int wS = static_cast<int>(ReadBitsAt(orig, hp, 6));
+    const int wBlank = static_cast<int>(ReadBitsAt(orig, hp, 6));
+    (void)wN;
+    if (wT <= 0 || wC <= 0 || wS <= 0 || wBlank <= 0) {
+        ok = false;
+        return std::vector<unsigned char>();
+    }
+
+    uint32_t origCrc = 0;
+    for (size_t i = orig.size() - 32U; i < orig.size(); ++i) {
+        origCrc = (origCrc << 1) | static_cast<uint32_t>(orig[i] != 0);
+    }
+
+    const int pointFirst = 16;
+    const int pointLast = 49;
+    const int n = pointLast - pointFirst + 1;
+    std::vector<CaseRec> recs;
+    recs.reserve(static_cast<size_t>(n));
+    for (int p = pointFirst; p <= pointLast; ++p) {
+        CaseRec r;
+        if (!ReadCase(root, p, r)) {
+            ok = false;
+            return std::vector<unsigned char>();
+        }
+        recs.push_back(r);
+    }
+
+    size_t rawT = 0, rawC = 0, rawS = 0, rawD = 0;
+    size_t compT = 0, compC = 0, compS = 0, compD = 0;
+    for (int i = 0; i < n; ++i) {
+        const CaseRec& r = recs[static_cast<size_t>(i)];
+        rawT += static_cast<size_t>(wT);
+        rawC += static_cast<size_t>(wC);
+        rawS += static_cast<size_t>(wS);
+        rawD += 3U;
+        compT += (r.t >= 1 && r.t <= 8) ? 4U : (1U + static_cast<size_t>(wT));
+        compC += (r.c >= 1 && r.c <= 16) ? 5U : (1U + static_cast<size_t>(wC));
+        compS += (r.s >= 1 && r.s <= 4) ? 3U : (1U + static_cast<size_t>(wS));
+        const bool allZero = (r.targetIs64 == 0 && r.inputLenIs64 == 0 && r.targetLenIs64 == 0);
+        compD += allZero ? 1U : 4U;
+    }
+    const bool modeT = compT < rawT;
+    const bool modeC = compC < rawC;
+    const bool modeS = compS < rawS;
+    const bool modeD = compD < rawD;
+
+    BitWriter body;
+    for (int i = 0; i < n; ++i) {
+        const CaseRec& r = recs[static_cast<size_t>(i)];
+        if (modeT) {
+            const bool small = (r.t >= 1 && r.t <= 8);
+            body.PutBool(small);
+            if (small) {
+                body.Put(static_cast<uint64_t>(r.t - 1), 3);
+            } else {
+                body.Put(static_cast<uint64_t>(r.t), wT);
+            }
+        } else {
+            body.Put(static_cast<uint64_t>(r.t), wT);
+        }
+
+        if (modeC) {
+            const bool small = (r.c >= 1 && r.c <= 16);
+            body.PutBool(small);
+            if (small) {
+                body.Put(static_cast<uint64_t>(r.c - 1), 4);
+            } else {
+                body.Put(static_cast<uint64_t>(r.c), wC);
+            }
+        } else {
+            body.Put(static_cast<uint64_t>(r.c), wC);
+        }
+
+        if (modeS) {
+            const bool small = (r.s >= 1 && r.s <= 4);
+            body.PutBool(small);
+            if (small) {
+                body.Put(static_cast<uint64_t>(r.s - 1), 2);
+            } else {
+                body.Put(static_cast<uint64_t>(r.s), wS);
+            }
+        } else {
+            body.Put(static_cast<uint64_t>(r.s), wS);
+        }
+
+        if (modeD) {
+            const bool allZero = (r.targetIs64 == 0 && r.inputLenIs64 == 0 && r.targetLenIs64 == 0);
+            body.PutBool(!allZero);
+            if (!allZero) {
+                body.PutBool(r.targetIs64 != 0);
+                body.PutBool(r.inputLenIs64 != 0);
+                body.PutBool(r.targetLenIs64 != 0);
+            }
+        } else {
+            body.PutBool(r.targetIs64 != 0);
+            body.PutBool(r.inputLenIs64 != 0);
+            body.PutBool(r.targetLenIs64 != 0);
+        }
+
+        body.Put(static_cast<uint64_t>(r.blank), wBlank);
+        body.PutBool(r.zeroInf != 0);
+    }
+
+    if (body.Size() > 0xFFFU) {
+        ok = false;
+        return std::vector<unsigned char>();
+    }
+
+    BitWriter out;
+    out.Put(0xA5U, 8);
+    const uint64_t mode = (modeT ? 1U : 0U) | (modeC ? 2U : 0U) |
+                          (modeS ? 4U : 0U) | (modeD ? 8U : 0U);
+    out.Put(mode, 4);
+    out.Put(static_cast<uint64_t>(body.Size()), 12);
+    out.b.insert(out.b.end(), body.b.begin(), body.b.end());
+    out.Put(static_cast<uint64_t>(origCrc), 32);
+    return out.b;
+}
+
+} // namespace ctcprobe
+
+#endif // CTC_PHASE2_H

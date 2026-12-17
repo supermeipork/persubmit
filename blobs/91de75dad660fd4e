@@ -1,0 +1,29 @@
+/*!
+ * \file strided_slice_grad_tiling_data.h
+ * \brief tiling data struct
+ *
+ * 字段与 op_host/strided_slice_grad_tiling.cpp 的赋值一一对应；
+ * op_kernel 直接按本结构读取，改动字段需要同步 tests/ut 下的 tiling fixture。
+ *
+ * 说明：y 的元素总数与切片几何依赖 shape/begin/end/strides 的**数值**，
+ * host 侧拿不到，因此这里只下发与数值无关的参数，由 kernel 在 Init 中自行推导。
+ */
+
+#ifndef _STRIDEDSLICEGRAD_TILING_DATA_H_
+#define _STRIDEDSLICEGRAD_TILING_DATA_H_
+
+struct StridedSliceGradTilingData {
+    int64_t totalNum = 0;       // dy 的元素总数（host 已知，作为 kernel 侧越界读的防护上限）
+    int64_t blockFactor = 1;    // 单核处理元素数下限：小 shape 时抬高切分粒度，避免大量核空转
+    int64_t ubFactor = 0;       // 每次 UB 循环处理的元素个数（kernel 侧再按 32B 对齐）
+    int64_t rank = 0;           // 输出 y 的维数，等于 shape 输入（一维向量）的长度
+    int64_t specLen = 0;        // begin/end/strides 的长度，即 mask 属性作用的条目数
+    int64_t idxIsInt64 = 0;     // shape/begin/end/strides 的 dtype：0 = int32，1 = int64
+    int64_t isBf16 = 0;         // 16bit 通路内区分 bfloat16 与 float16
+    int64_t beginMask = 0;      // 属性 begin_mask
+    int64_t endMask = 0;        // 属性 end_mask
+    int64_t ellipsisMask = 0;   // 属性 ellipsis_mask
+    int64_t newAxisMask = 0;    // 属性 new_axis_mask
+    int64_t shrinkAxisMask = 0; // 属性 shrink_axis_mask
+};
+#endif

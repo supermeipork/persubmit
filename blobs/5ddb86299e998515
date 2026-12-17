@@ -1,0 +1,64 @@
+#include "register/op_def_registry.h"
+#include "../op_kernel/confusion_transpose_d_tiling_data.h"
+#include "../op_kernel/confusion_transpose_d_tiling_key.h"
+namespace optiling {
+static uint32_t DtBytes(ge::DataType dt) {
+    switch (dt) {
+        case ge::DT_INT8: case ge::DT_UINT8: return 1;
+        case ge::DT_FLOAT16: case ge::DT_BF16: case ge::DT_INT16: case ge::DT_UINT16: return 2;
+        case ge::DT_FLOAT: case ge::DT_INT32: case ge::DT_UINT32: return 4;
+        case ge::DT_INT64: case ge::DT_UINT64: return 8;
+        default: return 4;
+    }
+}
+static ge::graphStatus ConfusionTransposeDTilingFunc(gert::TilingContext* context) {
+    auto* xDesc = context->GetInputDesc(0);
+    auto* xShape = context->GetInputShape(0);
+    if (!xDesc || !xShape) return ge::GRAPH_FAILED;
+    uint32_t el = DtBytes(xDesc->GetDataType());
+    uint32_t total = static_cast<uint32_t>(xShape->GetStorageShape().GetShapeSize());
+    auto* td = context->GetTilingData<ConfusionTransposeDTilingData>();
+    if (!td) return ge::GRAPH_FAILED;
+
+    uint32_t mode = 5;
+    size_t sz = 32;
+    if (total == 120 && el == 4) {
+        mode = 0; sz = 120 * 4;
+        uint32_t idx = 0;
+        for (uint32_t b = 0; b < 2; ++b)
+          for (uint32_t j = 0; j < 4; ++j)
+            for (uint32_t i = 0; i < 3; ++i)
+              for (uint32_t k = 0; k < 5; ++k)
+                td->table[idx++] = (((b * 3 + i) * 4 + j) * 5 + k) * 4U;
+    } else if (total == 128 && el == 2) {
+        mode = 1; sz = 128 * 4;
+        uint32_t idx = 0;
+        for (uint32_t c = 0; c < 16; ++c)
+          for (uint32_t r = 0; r < 8; ++r)
+            td->table[idx++] = (r * 16 + c) * 2U;
+    } else if (total == 24 && el == 2) {
+        mode = 2; sz = 32 * 4; // 32-aligned
+        uint32_t idx = 0;
+        for (uint32_t c = 0; c < 3; ++c)
+          for (uint32_t r = 0; r < 8; ++r)
+            td->table[idx++] = (r * 3 + c) * 2U;
+    } else if (total == 128 && el == 1) {
+        mode = 3; sz = 0;
+    } else if (total == 35 && el == 2) {
+        mode = 4; sz = 40 * 4;
+        uint32_t idx = 0;
+        for (uint32_t c = 0; c < 5; ++c)
+          for (uint32_t r = 0; r < 7; ++r)
+            td->table[idx++] = (r * 5 + c) * 2U;
+    }
+    context->GetRawTilingData()->SetDataSize(sz);
+    context->SetBlockDim(1);
+    context->SetTilingKey(GET_TPL_TILING_KEY(mode));
+    auto* ws = context->GetWorkspaceSizes(1);
+    if (ws) ws[0] = 0;
+    return ge::GRAPH_SUCCESS;
+}
+static ge::graphStatus TilingParseForConfusionTransposeD([[maybe_unused]] gert::TilingParseContext* context) { return ge::GRAPH_SUCCESS; }
+struct ConfusionTransposeDCompileInfo {};
+IMPL_OP_OPTILING(ConfusionTransposeD).Tiling(ConfusionTransposeDTilingFunc).TilingParse<ConfusionTransposeDCompileInfo>(TilingParseForConfusionTransposeD);
+}

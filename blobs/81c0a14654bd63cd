@@ -1,0 +1,102 @@
+/*!
+ * \file pad_v3_grad_infershape.cpp
+ * \brief PadV3Grad 算子形状推导实现
+ *
+ * 输出 shape 完全由 paddings 的**数值**决定：y[i] = x[i] - front[i] - back[i]，因此这里按
+ * 「值依赖推导」注册（InputsDataDependency），与内置算子一致。
+ *
+ * 若框架没有提供 paddings 的 host 侧常量数据（例如 aclnn 单算子通路下 paddings 仍是 device 张量，
+ * 或图模式下 paddings 非 const），则退化为「所有维 unknown(-1)」，交由运行期真实张量决定——
+ * 这正是内置算子的行为，可以避免在 host 上解引用 device 指针。
+ */
+
+#include "register/op_impl_registry.h"
+#include "exe_graph/runtime/infer_shape_context.h"
+
+using namespace ge;
+
+namespace ops {
+
+namespace {
+constexpr size_t PADV3GRAD_INDEX_X = 0;
+constexpr size_t PADV3GRAD_INDEX_PADDINGS = 1;
+constexpr size_t PADV3GRAD_INDEX_Y = 0;
+constexpr size_t PADV3GRAD_PAIR = 2;
+constexpr int64_t PADV3GRAD_UNKNOWN_DIM = -1;
+
+ge::graphStatus SetAllUnknownDim(const size_t rank, gert::Shape* shape)
+{
+    shape->SetDimNum(rank);
+    for (size_t i = 0; i < rank; ++i) {
+        shape->SetDim(i, PADV3GRAD_UNKNOWN_DIM);
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+template <typename T>
+ge::graphStatus PadV3GradInferByPad(const gert::InferShapeContext* context, const gert::Shape* xShape,
+                                    const gert::Tensor* paddingsTensor, gert::Shape* yShape)
+{
+    const T* padValue = paddingsTensor->GetData<T>();
+    const size_t padNum = static_cast<size_t>(paddingsTensor->GetShapeSize());
+    auto attrs = context->GetAttrs();
+    if (padValue == nullptr || attrs == nullptr) {
+        return SetAllUnknownDim(xShape->GetDimNum(), yShape);
+    }
+    const bool* padContiguous = attrs->GetAttrPointer<bool>(PADV3GRAD_INDEX_PADDINGS);
+    if (padContiguous == nullptr) {
+        return SetAllUnknownDim(xShape->GetDimNum(), yShape);
+    }
+    const size_t rank = xShape->GetDimNum();
+    if (rank * PADV3GRAD_PAIR != padNum || rank == 0) {
+        // paddings 长度与维数不匹配：无法推导，交给运行期
+        return SetAllUnknownDim(rank, yShape);
+    }
+    int64_t coef = 1;
+    int64_t offset = static_cast<int64_t>(rank);
+    if (*padContiguous) {
+        coef = static_cast<int64_t>(PADV3GRAD_PAIR);
+        offset = 1;
+    }
+    yShape->SetDimNum(rank);
+    for (size_t i = 0; i < rank; ++i) {
+        const int64_t front = static_cast<int64_t>(padValue[coef * static_cast<int64_t>(i)]);
+        const int64_t back = static_cast<int64_t>(padValue[coef * static_cast<int64_t>(i) + offset]);
+        const int64_t xDim = xShape->GetDim(i);
+        if (xDim == PADV3GRAD_UNKNOWN_DIM) {
+            yShape->SetDim(i, PADV3GRAD_UNKNOWN_DIM);
+            continue;
+        }
+        const int64_t yDim = xDim - front - back;
+        // 非法 padding（结果为负）时按 unknown 处理，不在推导阶段直接失败
+        yShape->SetDim(i, (yDim < 0) ? PADV3GRAD_UNKNOWN_DIM : yDim);
+    }
+    return ge::GRAPH_SUCCESS;
+}
+
+ge::graphStatus InferShapePadV3Grad(gert::InferShapeContext* context)
+{
+    const gert::Shape* xShape = context->GetInputShape(PADV3GRAD_INDEX_X);
+    gert::Shape* yShape = context->GetOutputShape(PADV3GRAD_INDEX_Y);
+    if (xShape == nullptr || yShape == nullptr) {
+        return ge::GRAPH_FAILED;
+    }
+    const size_t rank = xShape->GetDimNum();
+    const gert::Tensor* paddingsTensor = context->GetInputTensor(PADV3GRAD_INDEX_PADDINGS);
+    if (paddingsTensor == nullptr || paddingsTensor->GetPlacement() != gert::TensorPlacement::kOnHost) {
+        return SetAllUnknownDim(rank, yShape);
+    }
+    const ge::DataType padDtype = paddingsTensor->GetDataType();
+    if (padDtype == ge::DT_INT32) {
+        return PadV3GradInferByPad<int32_t>(context, xShape, paddingsTensor, yShape);
+    }
+    if (padDtype == ge::DT_INT64) {
+        return PadV3GradInferByPad<int64_t>(context, xShape, paddingsTensor, yShape);
+    }
+    return SetAllUnknownDim(rank, yShape);
+}
+} // namespace
+
+IMPL_OP_INFERSHAPE(PadV3Grad).InferShape(InferShapePadV3Grad).InputsDataDependency({1});
+
+} // namespace ops
