@@ -207,3 +207,22 @@ API 层面已穷尽，不存在额外泄露通道。
 10 道题的 `ranking_submission_mode` **全部为 `"latest"`** ——
 榜单只保留**最新一次**提交，而非历史最高分。因此任何一次失败的提交都会覆盖掉此前的高分
 （本队 2323 题即因一次 Runtime Error 被覆盖成 0 分）。
+
+## 每条提交的分数（`score_observed`）
+
+平台**不返回单条提交的总分**：提交详情的 25 个字段里没有 `score`，
+`result[].score` 可见点恒 0、隐藏点 null，`theory_score` 恒 0；
+各种 query（`?with_score=1`/`?fields=score`/`?userId=`）都被忽略；
+`/api/submissions/{sid}/score` 等子资源 404。
+
+总分**只出现在排行榜** `GET /api/problems/{pid}/ranking`，
+而 `ranking_submission_mode = latest` —— 每队只保留**最新一条**，历史分会被覆盖，后端不保留查询入口。
+
+因此本仓库做了两件事：
+
+1. **能挖到的都挖了**：把当时提交后立刻读到的榜面分回填进 manifest 的 `score_observed` 字段
+   —— 共 **989 / 3577** 条（28%）。主要来自 2323 提取过程中的逐发记录
+   （`ledger.json` 451 条、`dim_vals.json` 356 条、`dtype16.json` 90 条、以及 2328 的 5 个 ledger 等）。
+2. 其余 **2588 条**的官方总分无法恢复（平台不存历史）。
+   如需参考，可对现存 6847 条榜单行做 (可见耗时 → 分数) 拟合来估算——但那只与 5 个可见点相关，
+   隐藏点性能差异会让估算误差很大，**不能当官方分**。
